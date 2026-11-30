@@ -3,7 +3,7 @@
 // block list holds ONE block, the embedding; layers 6 and 12 append in every pass; a pass >= 2 restarts from (h_pre,
 // B_pre) and its messages attend over [the block appended at layer 12 of the previous pass, that pass's output]).
 //
-// RunChunk (T <= prefill_chunk <= 256 rows) walks the 48-entry visit table (Inkling2Config::Visits) once per chunk. The
+// RunChunk (T <= prefill_chunk <= 4096 rows) walks the 48-entry visit table (Inkling2Config::Visits) once per chunk. The
 // residual h, the block states B and the messages are fp32 [T, H] buffers from a small pool (the attention residual is
 // per position, so a chunk needs nothing from the previous chunk but the caches). Per visit (stored layer i, slot s):
 //   a     = i ? AttnRes(attn_query[i], B + [h]) : h                  (full layers: 3 queries -> aq, ak, av)
@@ -52,10 +52,11 @@ namespace r4dx::model {
 class SpanAccumulator;  // profile_span.h
 
 struct Inkling2ModelOptions {
+  static constexpr int kMaxPrefillChunk = 4096;
   std::string container_path;
   Layout layout = Layout::kMxfp8;
   int64_t max_ctx = 0;        // <= 0: Inkling2Config::ResolveMaxCtx default (131072)
-  int prefill_chunk = 256;    // [1, 256]
+  int prefill_chunk = 0;      // <= 0: auto / R4DX_INK_PREFILL_CHUNK; 1..4096: explicit
   bool prompt_checkpoint = false;
   bool enable_vision = true;
   std::string dspark_path;    // optional path to mtp.safetensors (or "auto" for bundled dspark.*)
@@ -133,13 +134,18 @@ class Inkling2Model {
                 bool graph_long_ctx = true, bool capture_conv_hist = false);
   void Attention(const Inkling2Visit& v, const uint16_t* xq, const uint16_t* xk, const uint16_t* xv, uint16_t* out,
                  int64_t T, SpanAccumulator* prof, bool use_pos_dev = false, bool graph_long_ctx = true,
-                 bool capture_conv_hist = false, float* out_f32 = nullptr);
+                 bool capture_conv_hist = false, float* out_f32 = nullptr, const uint8_t* xq_fp8 = nullptr,
+                 const float* xq_sc = nullptr, const uint8_t* xk_fp8 = nullptr, const float* xk_sc = nullptr,
+                 const uint8_t* xv_fp8 = nullptr, const float* xv_sc = nullptr);
   void Moe(int64_t layer, const uint16_t* x, uint16_t* out, int64_t T, int visit, SpanAccumulator* prof,
-           float* out_f32 = nullptr);
+           float* out_f32 = nullptr, const uint8_t* x_fp8 = nullptr, const float* x_sc = nullptr);
   void MsgGate(const Inkling2MsgGateWeights& g, const float* x, const float* m, float* out, int64_t T);
   void MsgGate3AttnNormBf16(const Inkling2LayerWeights& w, const float* a_src, const float* m_all, uint16_t* xq,
-                            uint16_t* xk, uint16_t* xv, int64_t T);
+                            uint16_t* xk, uint16_t* xv, int64_t T, uint8_t* xq_fp8 = nullptr, float* xq_sc = nullptr,
+                            uint8_t* xk_fp8 = nullptr, float* xk_sc = nullptr, uint8_t* xv_fp8 = nullptr,
+                            float* xv_sc = nullptr);
   void Lin(const QuantLinear& w, const uint16_t* x, uint16_t* y, int64_t M);
+  void LinFp8(const QuantLinear& w, const uint8_t* x_fp8, const float* x_sc, uint16_t* y, int64_t M);
   float* ConvState(int slot, int which);  // which: 0 k, 1 v, 2 post-attention, 3 post-MLP
   float* ConvHist(int slot, int which);
   int32_t LmHeadArgmaxFromBf16(const uint16_t* h_bf16);

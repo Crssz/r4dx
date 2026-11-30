@@ -79,7 +79,9 @@ Inkling2ModelOptions MakeInkling2ModelOptions(const ModelOptions& opts) {
   const ModelOptions defaults;
   o.max_ctx = opts.max_ctx != defaults.max_ctx ? opts.max_ctx : 0;
   o.prompt_checkpoint = opts.prompt_checkpoint;
-  if (opts.prefill_chunk >= 1 && opts.prefill_chunk <= 256) o.prefill_chunk = opts.prefill_chunk;
+  if (opts.prefill_chunk >= 1 && opts.prefill_chunk <= Inkling2ModelOptions::kMaxPrefillChunk) {
+    o.prefill_chunk = opts.prefill_chunk;
+  }
   if (opts.layer_limit >= 0)
     throw std::invalid_argument("LoadTextModel: --layers is not supported for inkling2_loop (the looped stack runs whole)");
   if (opts.mtp_draft_k > 0) throw std::invalid_argument(std::string("LoadTextModel: ") + kNoMtp);

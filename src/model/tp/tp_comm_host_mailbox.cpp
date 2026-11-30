@@ -61,8 +61,8 @@ class HostMailboxComm final : public TpEndpoint {
         L_(group->Layout()),
         seq_(2 * static_cast<size_t>(kR4dxTpNbMax)),
         status_(sizeof(R4dxTpStatus)),
-        selftest_(kMaxAllReduceBytes / 2),
-        selftest_host_(kMaxAllReduceBytes / 2),
+        selftest_(kSelfTestMaxBytes / 2),
+        selftest_host_(kSelfTestMaxBytes / 2),
         seq_host_(2 * static_cast<size_t>(kR4dxTpNbMax)),
         status_host_(1) {
     R4DX_HIP_CHECK(hipGetDevice(&device_));
@@ -166,6 +166,39 @@ class HostMailboxComm final : public TpEndpoint {
     stats_.ar_bytes[ch] += static_cast<uint64_t>(bytes);
     ++calls_[static_cast<size_t>(ch)];
     if (hb_ != nullptr) hb_->fetch_add(1, std::memory_order_relaxed);
+  }
+
+  void AllReduceSumBf16RowsFp8(uint16_t* buf, int64_t rows, int64_t row_elems, hipStream_t stream) override {
+    if (rows <= 0 || row_elems <= 0) return;
+    if (buf == nullptr || (row_elems % 16) != 0 || fault_at_ > 0) {
+      AllReduceSumBf16Rows(buf, rows, row_elems, stream);
+      return;
+    }
+    const int64_t row_bytes = row_elems + 16;
+    const int nb_ch = L_.ch[1].nb;
+    const int64_t max_rpb = static_cast<int64_t>(L_.ch[1].blk_stride) / row_bytes;
+    const int64_t max_rows = max_rpb * nb_ch;
+    if (max_rows < 1) {
+      AllReduceSumBf16Rows(buf, rows, row_elems, stream);
+      return;
+    }
+    for (int64_t r0 = 0; r0 < rows; r0 += max_rows) {
+      const int64_t n = std::min(max_rows, rows - r0);
+      const int nb_eff = static_cast<int>(std::min<int64_t>(nb_ch, n));
+      const int64_t rpb = (n + nb_eff - 1) / nb_eff;
+      R4dxTpArArgs a = args_[1];
+      a.buf = reinterpret_cast<int64_t>(buf + r0 * row_elems);
+      a.nb = nb_eff;
+      a.n16 = static_cast<int>((n * row_bytes) / 16);
+      a.w = static_cast<int>((rpb * row_bytes) / 16);
+      if (stream != last_stream_) TrackStream(stream);
+      r4dx_tp_ar_flag_bf16_fp8_rows(&a, kArThreads, static_cast<int>(n), static_cast<int>(row_elems),
+                                    reinterpret_cast<int64_t>(stream));
+      ++stats_.ar_calls[1];
+      stats_.ar_bytes[1] += static_cast<uint64_t>(n * row_bytes);
+      ++calls_[1];
+      if (hb_ != nullptr) hb_->fetch_add(1, std::memory_order_relaxed);
+    }
   }
 
   bool AllReduceSumBf16ToF32(const uint16_t* src_bf16, float* dst_f32, int64_t n, hipStream_t stream) override {

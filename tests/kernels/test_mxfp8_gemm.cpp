@@ -52,7 +52,7 @@ void Check(bool c, const std::string& what) {
 }
 int64_t P(const void* p) { return reinterpret_cast<int64_t>(p); }
 
-constexpr int kRows = 256;  // A rows
+constexpr int kRows = 512;  // A rows (covers M up to 512)
 
 struct Geo {
   int WV, SK, MB, NPW, NT;
@@ -354,7 +354,7 @@ void TestHandActivations() {
 }
 
 void TestIllegal() {
-  DeviceBuffer<uint16_t> a(256 * 256), c(256 * 64);
+  DeviceBuffer<uint16_t> a(512 * 256), c(512 * 64);
   DeviceBuffer<uint8_t> wq(64 * 256), ws(64 * 8);
   auto throws = [&](int M, int K, int N, int WV, int SK, int MB, int NPW, int NT, bool null_a = false) {
     try {
@@ -365,7 +365,7 @@ void TestIllegal() {
     return false;
   };
   Check(throws(0, 256, 64, 1, 1, 1, 1, 1), "illegal: M = 0 throws");
-  Check(throws(257, 256, 64, 1, 1, 1, 1, 1), "illegal: M = 257 throws");
+  Check(throws(4097, 256, 64, 1, 1, 1, 1, 1), "illegal: M = 4097 throws");
   Check(throws(1, 256, 24, 1, 1, 1, 1, 1), "illegal: N = 24 (not % 16) throws");
   Check(throws(1, 96, 64, 1, 2, 1, 1, 1), "illegal: K 96 % (SK 2 * 32) throws");
   Check(throws(1, 80, 64, 1, 1, 1, 1, 1), "illegal: K 80 % 32 throws");
@@ -377,8 +377,9 @@ void TestIllegal() {
   Check(throws(1, 256, 64, 8, 4, 1, 4, 1), "illegal: LDS WV 8 * NPW 4 * SK 4 = 128 KiB throws");
   Check(throws(1, 256, 64, 1, 1, 1, 1, 1, true), "illegal: null A throws");
   Check(!throws(256, 256, 64, 1, 8, 4, 4, 0), "legal: M 256 K 256 SK 8 MB 4 NPW 4 runs");
+  Check(!throws(512, 256, 64, 1, 8, 4, 4, 0), "legal: M 512 K 256 SK 8 MB 4 NPW 4 runs");
   R4DX_HIP_CHECK(hipDeviceSynchronize());
-  Check(r4dx_gemm_mxfp8_group() == 32 && r4dx_gemm_mxfp8_max_m() == 256, "exports: group 32, max_m 256");
+  Check(r4dx_gemm_mxfp8_group() == 32 && r4dx_gemm_mxfp8_max_m() == 4096, "exports: group 32, max_m 4096");
 
   DeviceBuffer<uint64_t> ptrs(8);
   DeviceBuffer<int32_t> ids(16);
@@ -393,7 +394,7 @@ void TestIllegal() {
     return false;
   };
   Check(throws_moe(0, 1, 8, 256, 64, 1, 1, 1, 1), "illegal moe_decode: n_pairs = 0 throws");
-  Check(throws_moe(16385, 1, 8, 256, 64, 1, 1, 1, 1), "illegal moe_decode: n_pairs = 16385 throws");
+  Check(throws_moe(65537, 1, 8, 256, 64, 1, 1, 1, 1), "illegal moe_decode: n_pairs = 65537 throws");
   Check(throws_moe(8, 3, 8, 256, 64, 1, 1, 1, 1), "illegal moe_decode: a_row_group 3 not dividing 8 throws");
   Check(throws_moe(8, 0, 8, 256, 64, 1, 1, 1, 1), "illegal moe_decode: a_row_group = 0 throws");
   Check(throws_moe(8, 1, 0, 256, 64, 1, 1, 1, 1), "illegal moe_decode: n_experts = 0 throws");
@@ -402,6 +403,28 @@ void TestIllegal() {
   Check(throws_moe(8, 1, 8, 256, 24, 1, 1, 1, 1), "illegal moe_decode: N % 16 != 0 throws");
   Check(throws_moe(8, 1, 8, 256, 64, 1, 1, 2, 1), "illegal moe_decode: NPW = 2 throws");
   Check(throws_moe(8, 1, 8, 256, 64, 1, 1, 1, 1, true), "illegal moe_decode: null ids throws");
+
+  DeviceBuffer<float> fac(8);
+  auto throws_mx_pf_mb = [&](int mb) {
+    try {
+      r4dx_gemm_mxfp8_moe_prefill_mb(P(a.data()), P(ptrs.data()), P(ptrs.data()), P(ids.data()), P(c.data()), 8, 8,
+                                     256, 64, 1, 1, mb, 1, 0, 0);
+    } catch (const std::exception&) {
+      return true;
+    }
+    return false;
+  };
+  auto throws_nv4_pf_mb = [&](int mb) {
+    try {
+      r4dx_gemm_nvfp4_moe_prefill_mb(P(a.data()), P(ptrs.data()), P(ptrs.data()), P(fac.data()), P(ids.data()),
+                                      P(c.data()), 8, 8, 256, 64, 1, 1, mb, 1, 0, 0);
+    } catch (const std::exception&) {
+      return true;
+    }
+    return false;
+  };
+  Check(throws_mx_pf_mb(0) && throws_mx_pf_mb(5), "illegal moe_prefill_mb: MB 0 and 5 throw");
+  Check(throws_nv4_pf_mb(0) && throws_nv4_pf_mb(5), "illegal nvfp4_moe_prefill_mb: MB 0 and 5 throw");
 }
 
 void TestMoeDecode(std::mt19937& rng, bool quick) {
@@ -506,8 +529,8 @@ void TestMoePrefill(std::mt19937& rng, bool quick) {
       {"tp2.gate_up", 1152, 2304},
       {"tp2.down", 2304, 576},
   };
-  // Counts per expert covering 0, 1, 7, 16, 17, 35 rows (empty, partial tile, exact tile, multi-tile).
-  const std::vector<int> counts = {0, 1, 0, 7, 16, 0, 17, 35, 3, 0};
+  // Counts per expert covering 0, 1, 7, 16, 17, 35, 65, 130 rows (empty, partial, exact, multi-tile for MB=1..4).
+  const std::vector<int> counts = {0, 1, 0, 7, 16, 0, 17, 35, 65, 130, 3, 0};
   const int n_experts = static_cast<int>(counts.size());
   std::vector<int32_t> off_h(static_cast<size_t>(n_experts + 1), 0);
   for (int e = 0; e < n_experts; ++e) off_h[static_cast<size_t>(e + 1)] = off_h[static_cast<size_t>(e)] + counts[static_cast<size_t>(e)];
@@ -549,10 +572,7 @@ void TestMoePrefill(std::mt19937& rng, bool quick) {
       }
     }
     for (const Geo& g : geos) {
-      R4DX_HIP_CHECK(hipMemset(c_grp.data(), 0x5A, c_grp.bytes()));
       R4DX_HIP_CHECK(hipMemset(c_ref.data(), 0x5A, c_ref.bytes()));
-      r4dx_gemm_mxfp8_moe_prefill(P(a_d.data()), P(wq_ptrs.data()), P(ws_ptrs.data()), P(off_d.data()), P(c_grp.data()),
-                                  n_pairs, n_experts, s.K, s.N, g.WV, g.SK, g.NPW, g.NT, 0);
       for (int e = 0; e < n_experts; ++e) {
         const int r0 = off_h[static_cast<size_t>(e)], cnt = counts[static_cast<size_t>(e)];
         if (cnt == 0) continue;
@@ -562,10 +582,17 @@ void TestMoePrefill(std::mt19937& rng, bool quick) {
                            cp, cnt, s.K, s.N, g.WV, g.SK, std::min(4, (cnt + 15) / 16), g.NPW, g.NT, 0);
       }
       R4DX_HIP_CHECK(hipDeviceSynchronize());
-      const auto got = c_grp.CopyToHost();
       const auto ref = c_ref.CopyToHost();
-      Check(got == ref, std::string("moe_prefill ") + s.name + " [" + std::to_string(s.N) + "x" + std::to_string(s.K) +
-                            "] pairs=" + std::to_string(n_pairs) + " " + GeoStr(g) + ": bit-identical to per-expert nt");
+      for (int mb : {1, 2, 3, 4}) {
+        R4DX_HIP_CHECK(hipMemset(c_grp.data(), 0x5A, c_grp.bytes()));
+        r4dx_gemm_mxfp8_moe_prefill_mb(P(a_d.data()), P(wq_ptrs.data()), P(ws_ptrs.data()), P(off_d.data()),
+                                       P(c_grp.data()), n_pairs, n_experts, s.K, s.N, g.WV, g.SK, mb, g.NPW, g.NT, 0);
+        R4DX_HIP_CHECK(hipDeviceSynchronize());
+        const auto got = c_grp.CopyToHost();
+        Check(got == ref, std::string("moe_prefill ") + s.name + " [" + std::to_string(s.N) + "x" +
+                              std::to_string(s.K) + "] pairs=" + std::to_string(n_pairs) + " mb=" +
+                              std::to_string(mb) + " " + GeoStr(g) + ": bit-identical to per-expert nt");
+      }
     }
   }
 }
@@ -709,9 +736,9 @@ void TestNvfp4Moe(std::mt19937& rng, bool quick) {
                     "] max_rel=" + std::to_string(max_rel));
     }
 
-    // 2. Prefill test (empty, 1, 7, 16, 19, 0 rows across experts).
+    // 2. Prefill test (empty, 1, 7, 16, 33, 65 rows across experts; sweeps MB = 1..4).
     {
-      const std::vector<int> counts = {0, 1, 7, 16, 19, 0};
+      const std::vector<int> counts = {0, 1, 7, 16, 33, 65};
       std::vector<int32_t> off_h(static_cast<size_t>(n_experts + 1), 0);
       for (int e = 0; e < n_experts; ++e) off_h[static_cast<size_t>(e + 1)] = off_h[static_cast<size_t>(e)] + counts[static_cast<size_t>(e)];
       const int n_pairs = off_h[static_cast<size_t>(n_experts)];
@@ -722,35 +749,218 @@ void TestNvfp4Moe(std::mt19937& rng, bool quick) {
       DeviceBuffer<uint16_t> a_d(a_h.size());
       a_d.CopyFromHost(a_h);
       DeviceBuffer<uint16_t> c_d(static_cast<size_t>(n_pairs) * s.N);
-      R4DX_HIP_CHECK(hipMemset(c_d.data(), 0x5A, c_d.bytes()));
       const int sk = ((s.K / 32) % 2 == 0) ? 2 : 1;
       const int npw = (s.N >= 64) ? 4 : 1;
-      r4dx_gemm_nvfp4_moe_prefill(P(a_d.data()), P(wq_ptrs.data()), P(ws_ptrs.data()), P(fac_d.data()), P(off_d.data()),
-                                  P(c_d.data()), n_pairs, n_experts, s.K, s.N, 1, sk, npw, 0, 0);
-      R4DX_HIP_CHECK(hipDeviceSynchronize());
-      const auto got = c_d.CopyToHost();
-      bool ok = true;
-      double max_rel = 0.0;
-      for (int e = 0; e < n_experts; ++e) {
-        for (int r = off_h[static_cast<size_t>(e)]; r < off_h[static_cast<size_t>(e + 1)]; ++r) {
-          std::vector<float> ref;
-          cpu_dot(a_h.data() + static_cast<size_t>(r) * s.K, w_raws[static_cast<size_t>(e)],
-                  s_raws[static_cast<size_t>(e)], fac_h[static_cast<size_t>(e)], s.N, s.K, ref);
-          double num = 0.0, den = 0.0;
-          for (int n = 0; n < s.N; ++n) {
-            const double d = static_cast<double>(Bf16ToFloat(got[static_cast<size_t>(r) * s.N + n])) - ref[static_cast<size_t>(n)];
-            num += d * d;
-            den += static_cast<double>(ref[static_cast<size_t>(n)]) * ref[static_cast<size_t>(n)];
+      std::vector<uint16_t> mb1_ref;
+      for (int mb : {1, 2, 3, 4}) {
+        R4DX_HIP_CHECK(hipMemset(c_d.data(), 0x5A, c_d.bytes()));
+        r4dx_gemm_nvfp4_moe_prefill_mb(P(a_d.data()), P(wq_ptrs.data()), P(ws_ptrs.data()), P(fac_d.data()),
+                                       P(off_d.data()), P(c_d.data()), n_pairs, n_experts, s.K, s.N, 1, sk, mb, npw, 0,
+                                       0);
+        R4DX_HIP_CHECK(hipDeviceSynchronize());
+        const auto got = c_d.CopyToHost();
+        if (mb == 1) {
+          mb1_ref = got;
+          bool ok = true;
+          double max_rel = 0.0;
+          for (int e = 0; e < n_experts; ++e) {
+            for (int r = off_h[static_cast<size_t>(e)]; r < off_h[static_cast<size_t>(e + 1)]; ++r) {
+              std::vector<float> ref;
+              cpu_dot(a_h.data() + static_cast<size_t>(r) * s.K, w_raws[static_cast<size_t>(e)],
+                      s_raws[static_cast<size_t>(e)], fac_h[static_cast<size_t>(e)], s.N, s.K, ref);
+              double num = 0.0, den = 0.0;
+              for (int n = 0; n < s.N; ++n) {
+                const double d =
+                    static_cast<double>(Bf16ToFloat(got[static_cast<size_t>(r) * s.N + n])) - ref[static_cast<size_t>(n)];
+                num += d * d;
+                den += static_cast<double>(ref[static_cast<size_t>(n)]) * ref[static_cast<size_t>(n)];
+              }
+              const double rel = std::sqrt(num / std::max(den, 1e-12));
+              if (rel > max_rel) max_rel = rel;
+              if (rel > 1e-2) ok = false;
+            }
           }
-          const double rel = std::sqrt(num / std::max(den, 1e-12));
-          if (rel > max_rel) max_rel = rel;
-          if (rel > 1e-2) ok = false;
+          Check(ok, std::string("nvfp4_moe_prefill ") + s.name + " [" + std::to_string(s.N) + "x" +
+                        std::to_string(s.K) + "] mb=1 max_rel=" + std::to_string(max_rel));
+        } else {
+          Check(got == mb1_ref, std::string("nvfp4_moe_prefill ") + s.name + " [" + std::to_string(s.N) + "x" +
+                                    std::to_string(s.K) + "] mb=" + std::to_string(mb) + ": bit-identical to mb=1");
         }
       }
-      Check(ok, std::string("nvfp4_moe_prefill ") + s.name + " [" + std::to_string(s.N) + "x" + std::to_string(s.K) +
-                    "] max_rel=" + std::to_string(max_rel));
+      // 3. Native FP8 WMMA prefill test against cpu_dot (mb=1 and mb=4 bit-exact).
+      DeviceBuffer<uint8_t> afp8_d(static_cast<size_t>(n_pairs) * s.K);
+      DeviceBuffer<float> asc_d(static_cast<size_t>(n_pairs));
+      r4dx_quantize_rows_bf16_to_fp8(P(a_d.data()), P(afp8_d.data()), P(asc_d.data()), n_pairs, s.K, 0);
+      std::vector<uint16_t> fp8_mb1_ref;
+      for (int mb : {1, 4}) {
+        R4DX_HIP_CHECK(hipMemset(c_d.data(), 0x5A, c_d.bytes()));
+        r4dx_gemm_nvfp4_moe_prefill_fp8_mb(P(afp8_d.data()), P(asc_d.data()), P(wq_ptrs.data()), P(ws_ptrs.data()),
+                                           P(fac_d.data()), P(off_d.data()), P(c_d.data()), n_pairs, n_experts, s.K,
+                                           s.N, 1, sk, mb, npw, 0, 0);
+        R4DX_HIP_CHECK(hipDeviceSynchronize());
+        const auto got = c_d.CopyToHost();
+        if (mb == 1) {
+          fp8_mb1_ref = got;
+          bool ok = true;
+          double max_rel = 0.0;
+          for (int e = 0; e < n_experts; ++e) {
+            for (int r = off_h[static_cast<size_t>(e)]; r < off_h[static_cast<size_t>(e + 1)]; ++r) {
+              std::vector<float> ref;
+              cpu_dot(a_h.data() + static_cast<size_t>(r) * s.K, w_raws[static_cast<size_t>(e)],
+                      s_raws[static_cast<size_t>(e)], fac_h[static_cast<size_t>(e)], s.N, s.K, ref);
+              double num = 0.0, den = 0.0;
+              for (int n = 0; n < s.N; ++n) {
+                const double d =
+                    static_cast<double>(Bf16ToFloat(got[static_cast<size_t>(r) * s.N + n])) - ref[static_cast<size_t>(n)];
+                num += d * d;
+                den += static_cast<double>(ref[static_cast<size_t>(n)]) * ref[static_cast<size_t>(n)];
+              }
+              const double rel = std::sqrt(num / std::max(den, 1e-12));
+              if (!std::isfinite(rel) || rel > 0.05) ok = false;
+              if (rel > max_rel) max_rel = rel;
+            }
+          }
+          Check(ok, std::string("nvfp4_moe_prefill_fp8 ") + s.name + " [" + std::to_string(s.N) + "x" +
+                        std::to_string(s.K) + "] mb=1 max_rel=" + std::to_string(max_rel));
+        } else {
+          Check(got == fp8_mb1_ref, std::string("nvfp4_moe_prefill_fp8 ") + s.name + " [" + std::to_string(s.N) +
+                                        "x" + std::to_string(s.K) + "] mb=" + std::to_string(mb) +
+                                        ": bit-identical to mb=1");
+        }
+      }
+      if ((s.N % (2 * npw * 16)) == 0) {
+        std::vector<uint16_t> sk1_ref;
+        for (int mb : {1, 4}) {
+          R4DX_HIP_CHECK(hipMemset(c_d.data(), 0x5A, c_d.bytes()));
+          r4dx_gemm_nvfp4_moe_prefill_fp8_mb(P(afp8_d.data()), P(asc_d.data()), P(wq_ptrs.data()), P(ws_ptrs.data()),
+                                             P(fac_d.data()), P(off_d.data()), P(c_d.data()), n_pairs, n_experts, s.K,
+                                             s.N, 2, 1, mb, npw, 0, 0);
+          R4DX_HIP_CHECK(hipDeviceSynchronize());
+          const auto got = c_d.CopyToHost();
+          if (mb == 1) {
+            sk1_ref = got;
+            bool ok = true;
+            for (int e = 0; e < n_experts; ++e) {
+              for (int r = off_h[static_cast<size_t>(e)]; r < off_h[static_cast<size_t>(e + 1)]; ++r) {
+                std::vector<float> ref;
+                cpu_dot(a_h.data() + static_cast<size_t>(r) * s.K, w_raws[static_cast<size_t>(e)],
+                        s_raws[static_cast<size_t>(e)], fac_h[static_cast<size_t>(e)], s.N, s.K, ref);
+                double num = 0.0, den = 0.0;
+                for (int n = 0; n < s.N; ++n) {
+                  const double d = static_cast<double>(Bf16ToFloat(got[static_cast<size_t>(r) * s.N + n])) -
+                                   ref[static_cast<size_t>(n)];
+                  num += d * d;
+                  den += static_cast<double>(ref[static_cast<size_t>(n)]) * ref[static_cast<size_t>(n)];
+                }
+                const double rel = std::sqrt(num / std::max(den, 1e-12));
+                if (!std::isfinite(rel) || rel > 0.05) ok = false;
+              }
+            }
+            Check(ok, std::string("nvfp4_moe_prefill_fp8_sk1 ") + s.name + " [" + std::to_string(s.N) + "x" +
+                          std::to_string(s.K) + "] mb=1");
+          } else {
+            Check(got == sk1_ref, std::string("nvfp4_moe_prefill_fp8_sk1 ") + s.name + " [" + std::to_string(s.N) +
+                                      "x" + std::to_string(s.K) + "] mb=4 bit-identical to mb=1");
+          }
+        }
+      }
     }
   }
+}
+
+void TestFp8WmmaGemms(std::mt19937& rng) {
+  std::normal_distribution<float> nd(0.0f, 1.0f);
+  auto l2_rel = [](const std::vector<uint16_t>& got, const std::vector<uint16_t>& ref) -> double {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+      const double g = Bf16ToFloat(got[i]);
+      const double r = Bf16ToFloat(ref[i]);
+      if (!std::isfinite(g)) return 1e30;
+      const double d = g - r;
+      num += d * d;
+      den += r * r;
+    }
+    return std::sqrt(num / std::max(den, 1e-12));
+  };
+
+  struct DShape {
+    const char* name;
+    int M, N, K;
+  };
+  const DShape dshapes[] = {
+      {"attn.q/gate", 64, 3072, 2304},
+      {"expert.gate_up", 137, 2304, 2304},
+  };
+  for (const auto& s : dshapes) {
+    Problem p;
+    p.N = s.N;
+    p.K = s.K;
+    p.cols = {0};
+    MakeWeight(rng, p);
+    std::vector<uint16_t> a_h(static_cast<size_t>(s.M) * s.K);
+    for (auto& v : a_h) v = FloatToBf16Rne(std::clamp(nd(rng), -3.0f, 3.0f));
+    DeviceBuffer<uint16_t> a_d(a_h.size()), c_ref(static_cast<size_t>(s.M) * s.N),
+        c_fp8(static_cast<size_t>(s.M) * s.N);
+    a_d.CopyFromHost(a_h);
+    DeviceBuffer<uint8_t> afp8_d(a_h.size());
+    DeviceBuffer<float> asc_d(static_cast<size_t>(s.M));
+    r4dx_quantize_rows_bf16_to_fp8(P(a_d.data()), P(afp8_d.data()), P(asc_d.data()), s.M, s.K, 0);
+    const int fsk = FallbackSk(s.K, 64, s.N);
+    const Geo g = Fallback(64, s.N, fsk);
+    r4dx_gemm_mxfp8_nt(P(a_d.data()), P(p.wq.data()), P(p.ws.data()), P(c_ref.data()), s.M, s.K, s.N, g.WV, g.SK, 4,
+                       g.NPW, g.NT, 0);
+    r4dx_gemm_mxfp8_fp8_nt(P(afp8_d.data()), P(asc_d.data()), P(p.wq.data()), P(p.ws.data()), P(c_fp8.data()), s.M,
+                           s.K, s.N, g.WV, g.SK, 4, g.NPW, g.NT, 0);
+    R4DX_HIP_CHECK(hipDeviceSynchronize());
+    const double rel = l2_rel(c_fp8.CopyToHost(), c_ref.CopyToHost());
+    Check(rel < 0.05, std::string("mxfp8_fp8_nt ") + s.name + " M=" + std::to_string(s.M) +
+                          " rel=" + std::to_string(rel));
+  }
+
+  // Grouped MXFP8 MoE FP8 WMMA prefill (MB = 1 and MB = 4 bit-exact)
+  const std::vector<int> counts = {0, 1, 7, 16, 33, 65};
+  const int n_experts = static_cast<int>(counts.size());
+  std::vector<int32_t> off_h(static_cast<size_t>(n_experts + 1), 0);
+  for (int e = 0; e < n_experts; ++e)
+    off_h[static_cast<size_t>(e + 1)] = off_h[static_cast<size_t>(e)] + counts[static_cast<size_t>(e)];
+  const int n_pairs = off_h[static_cast<size_t>(n_experts)];
+  const int N = 2304, K = 1152;
+  std::vector<Problem> experts(static_cast<size_t>(n_experts));
+  std::vector<uint64_t> wq_h(static_cast<size_t>(n_experts)), ws_h(static_cast<size_t>(n_experts));
+  for (int e = 0; e < n_experts; ++e) {
+    experts[static_cast<size_t>(e)].N = N;
+    experts[static_cast<size_t>(e)].K = K;
+    experts[static_cast<size_t>(e)].cols = {0};
+    MakeWeight(rng, experts[static_cast<size_t>(e)]);
+    wq_h[static_cast<size_t>(e)] = static_cast<uint64_t>(P(experts[static_cast<size_t>(e)].wq.data()));
+    ws_h[static_cast<size_t>(e)] = static_cast<uint64_t>(P(experts[static_cast<size_t>(e)].ws.data()));
+  }
+  DeviceBuffer<int32_t> off_d(off_h.size());
+  off_d.CopyFromHost(off_h);
+  DeviceBuffer<uint64_t> wq_ptrs(wq_h.size()), ws_ptrs(ws_h.size());
+  wq_ptrs.CopyFromHost(wq_h);
+  ws_ptrs.CopyFromHost(ws_h);
+  std::vector<uint16_t> a_h(static_cast<size_t>(n_pairs) * K);
+  for (auto& v : a_h) v = FloatToBf16Rne(std::clamp(nd(rng), -3.0f, 3.0f));
+  DeviceBuffer<uint16_t> a_d(a_h.size()), c_ref(static_cast<size_t>(n_pairs) * N),
+      c_mb1(static_cast<size_t>(n_pairs) * N), c_mb4(static_cast<size_t>(n_pairs) * N);
+  a_d.CopyFromHost(a_h);
+  DeviceBuffer<uint8_t> afp8_d(a_h.size());
+  DeviceBuffer<float> asc_d(static_cast<size_t>(n_pairs));
+  r4dx_quantize_rows_bf16_to_fp8(P(a_d.data()), P(afp8_d.data()), P(asc_d.data()), n_pairs, K, 0);
+  const Geo g = Fallback(64, N, FallbackSk(K, 64, N));
+  r4dx_gemm_mxfp8_moe_prefill_mb(P(a_d.data()), P(wq_ptrs.data()), P(ws_ptrs.data()), P(off_d.data()), P(c_ref.data()),
+                                 n_pairs, n_experts, K, N, g.WV, g.SK, 4, g.NPW, g.NT, 0);
+  r4dx_gemm_mxfp8_moe_prefill_fp8_mb(P(afp8_d.data()), P(asc_d.data()), P(wq_ptrs.data()), P(ws_ptrs.data()),
+                                     P(off_d.data()), P(c_mb1.data()), n_pairs, n_experts, K, N, g.WV, g.SK, 1, g.NPW,
+                                     g.NT, 0);
+  r4dx_gemm_mxfp8_moe_prefill_fp8_mb(P(afp8_d.data()), P(asc_d.data()), P(wq_ptrs.data()), P(ws_ptrs.data()),
+                                     P(off_d.data()), P(c_mb4.data()), n_pairs, n_experts, K, N, g.WV, g.SK, 4, g.NPW,
+                                     g.NT, 0);
+  R4DX_HIP_CHECK(hipDeviceSynchronize());
+  const auto got1 = c_mb1.CopyToHost(), got4 = c_mb4.CopyToHost();
+  const double rel = l2_rel(got1, c_ref.CopyToHost());
+  Check(rel < 0.05 && got1 == got4, "mxfp8_moe_prefill_fp8 mb=1/4 rel=" + std::to_string(rel));
 }
 
 }  // namespace
@@ -764,7 +974,7 @@ int main(int argc, char** argv) {
     TestHandActivations();
     std::mt19937 rng(20261122);
     const std::vector<int> Ms =
-        quick ? std::vector<int>{1, 17, 256} : std::vector<int>{1, 2, 3, 8, 16, 17, 63, 64, 65, 255, 256};
+        quick ? std::vector<int>{1, 17, 256} : std::vector<int>{1, 2, 3, 8, 16, 17, 63, 64, 65, 255, 256, 512};
     struct S {
       const char* name;
       int N, K;
@@ -779,6 +989,7 @@ int main(int argc, char** argv) {
     TestMoeDecode(rng, quick);
     TestMoePrefill(rng, quick);
     TestNvfp4Moe(rng, quick);
+    TestFp8WmmaGemms(rng);
   } catch (const std::exception& e) {
     std::printf("EXCEPTION: %s\n", e.what());
     return 1;

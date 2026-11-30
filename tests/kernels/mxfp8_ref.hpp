@@ -34,7 +34,7 @@ using w8a16_ref::WqK;
 using w8a16_ref::WqRow;
 
 inline constexpr int kGroup = fmt::kGroup;  // 32
-inline constexpr int kMaxM = 256;
+inline constexpr int kMaxM = 4096;
 static_assert(kGroup == w8a16_ref::kKBlock, "an mxfp8 scale group is one packed 32-K block");
 
 inline size_t WsIndex(int K, int t, int g, int r) { return (static_cast<size_t>(t) * (K / kGroup) + g) * 16 + r; }

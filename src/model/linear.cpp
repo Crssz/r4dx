@@ -23,10 +23,27 @@
 #include "r4dx/core/error.hpp"
 #include "r4dx/core/r4d.hpp"
 #include "r4dx/kernels/kernels.h"
+#include "r4dx/kernels/mxfp8_gemm.h"
 
 namespace r4dx::model {
 
 namespace {
+
+bool Mxfp8GemmFp8Enabled() {
+  static const bool kEnabled = []() {
+    auto parse = [](const char* name, int& out) -> bool {
+      const char* v = std::getenv(name);
+      if (v == nullptr || *v == '\0') return false;
+      out = !(std::string(v) == "0" || std::string(v) == "false" || std::string(v) == "off");
+      return true;
+    };
+    int val = 0;
+    if (parse("R4DX_INK_GEMM_FP8", val)) return val != 0;
+    if (parse("R4DX_INK_FP8_PREFILL", val)) return val != 0;
+    return false;
+  }();
+  return kEnabled;
+}
 
 constexpr int64_t kMaxChunkM = 64;
 
@@ -994,21 +1011,37 @@ void ApplyLinear(hipStream_t stream, core::Arena& arena, const QuantLinear& w, c
         "made it)");
   }
   if (w.layout == Layout::kMxfp8) {
-    // docs/inkling2-plan.md 4.1: one r4dx_gemm_mxfp8_nt launch per <= 256-row chunk, A read as bf16 straight from x
+    // docs/inkling2-plan.md 4.1: one r4dx_gemm_mxfp8_nt launch per <= 4096-row chunk, A read as bf16 straight from x
     // (converted to f16 in registers), no scratch, no tickets. EpilogueForLayout is none, so `pre` never reaches here.
     // The tuning is asked at min(m, 64) rows (the cache key's M field; every M > 16 resolves to one pick).
     if (w.mx_wq.size() != static_cast<size_t>(N * K) || w.mx_ws.size() != static_cast<size_t>(N * K / 32)) {
       throw std::runtime_error("r4dx::model::ApplyLinear: mxfp8 weight [" + std::to_string(N) + ", " +
                                std::to_string(K) + "] is not a loaded one (wq N*K, ws N*K/32 bytes)");
     }
-    constexpr int64_t kMxfp8ChunkM = 256;
+    constexpr int64_t kMxfp8ChunkM = 4096;
+    const bool use_fp8 = Mxfp8GemmFp8Enabled() && (K % 32) == 0;
     for (int64_t m0 = 0; m0 < M; m0 += kMxfp8ChunkM) {
       const int m = static_cast<int>(std::min(kMxfp8ChunkM, M - m0));
       const LinearTuning t = PickTuning(Layout::kMxfp8, N, K, std::min<int64_t>(m, kMaxChunkM));
-      r4dx_gemm_mxfp8_nt(reinterpret_cast<int64_t>(x + m0 * K), reinterpret_cast<int64_t>(w.mx_wq.data()),
-                         reinterpret_cast<int64_t>(w.mx_ws.data()), reinterpret_cast<int64_t>(y + m0 * N), m,
-                         static_cast<int>(K), static_cast<int>(N), t.WV, t.SK, t.MB, t.NPW, t.NT,
-                         reinterpret_cast<int64_t>(s));
+      if (use_fp8 && m >= 16) {
+        const size_t mark = arena.Mark();
+        uint8_t* a_fp8 = arena.Alloc<uint8_t>(static_cast<size_t>(m) * static_cast<size_t>(K), 16);
+        float* a_sc = arena.Alloc<float>(static_cast<size_t>(m), 16);
+        const int64_t fp8_p = reinterpret_cast<int64_t>(a_fp8);
+        const int64_t sc_p = reinterpret_cast<int64_t>(a_sc);
+        r4dx_quantize_rows_bf16_to_fp8(reinterpret_cast<int64_t>(x + m0 * K), fp8_p, sc_p, m,
+                                       static_cast<int>(K), reinterpret_cast<int64_t>(s));
+        r4dx_gemm_mxfp8_fp8_nt(fp8_p, sc_p, reinterpret_cast<int64_t>(w.mx_wq.data()),
+                               reinterpret_cast<int64_t>(w.mx_ws.data()), reinterpret_cast<int64_t>(y + m0 * N), m,
+                               static_cast<int>(K), static_cast<int>(N), t.WV, t.SK, t.MB, t.NPW, t.NT,
+                               reinterpret_cast<int64_t>(s));
+        arena.Rewind(mark);
+      } else {
+        r4dx_gemm_mxfp8_nt(reinterpret_cast<int64_t>(x + m0 * K), reinterpret_cast<int64_t>(w.mx_wq.data()),
+                           reinterpret_cast<int64_t>(w.mx_ws.data()), reinterpret_cast<int64_t>(y + m0 * N), m,
+                           static_cast<int>(K), static_cast<int>(N), t.WV, t.SK, t.MB, t.NPW, t.NT,
+                           reinterpret_cast<int64_t>(s));
+      }
     }
     return;
   }

@@ -16,6 +16,7 @@
 // order). So a slot is never overwritten while it is still being read -- provided every push
 // follows the protocol, hence the sticky local abort (an aborted rank pushes nothing more).
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -474,6 +475,174 @@ __global__ void __launch_bounds__(256) r4dx_tp_ar_flag_f32_kernel(ArArgs a) {
 #pragma unroll
         for (int j = 0; j < 4; ++j)
           if (k0 + j * nt < cnt) out[k0 + j * nt] = add_f32x4(x[j], p[j]);
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ u32 Pack4Fp8Hw(float f0, float f1, float f2, float f3) {
+  const u32 lo = static_cast<u32>(__builtin_amdgcn_cvt_pk_fp8_f32(f0, f1, 0, true)) >> 16;
+  return static_cast<u32>(__builtin_amdgcn_cvt_pk_fp8_f32(f2, f3, static_cast<int>(lo), true));
+}
+__device__ __forceinline__ void fp8x2_to_f32_d256(u32 d, float& f0, float& f1) {
+  const u32 x = __builtin_amdgcn_perm(0u, d, 0x010C000Cu);
+  const u32 u = ((x >> 1) & 0x3F803F80u) | (x & 0x80008000u);
+  f0 = __half2float(__ushort_as_half(static_cast<u16>(u & 0xFFFFu)));
+  f1 = __half2float(__ushort_as_half(static_cast<u16>(u >> 16)));
+}
+__device__ __forceinline__ u32 add_bf16x2_f32(u32 bf_pair, float p0, float p1) {
+  const float a0 = __uint_as_float(bf_pair << 16);
+  const float a1 = __uint_as_float(bf_pair & 0xFFFF0000u);
+  return f2bf(a0 + p0) | (f2bf(a1 + p1) << 16);
+}
+__device__ __forceinline__ float wave_max32(float v) {
+  for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor(v, o, 32));
+  return v;
+}
+__device__ __forceinline__ float max_bf16_u4(const uint4& v) {
+  float m = fabsf(__uint_as_float(v.x << 16));
+  m = fmaxf(m, fabsf(__uint_as_float(v.x & 0xFFFF0000u)));
+  m = fmaxf(m, fabsf(__uint_as_float(v.y << 16)));
+  m = fmaxf(m, fabsf(__uint_as_float(v.y & 0xFFFF0000u)));
+  m = fmaxf(m, fabsf(__uint_as_float(v.z << 16)));
+  m = fmaxf(m, fabsf(__uint_as_float(v.z & 0xFFFF0000u)));
+  m = fmaxf(m, fabsf(__uint_as_float(v.w << 16)));
+  m = fmaxf(m, fabsf(__uint_as_float(v.w & 0xFFFF0000u)));
+  return m;
+}
+__device__ __forceinline__ uint4 pack16_bf16_to_fp8(const uint4& v0, const uint4& v1, float inv) {
+  uint4 p;
+  p.x = Pack4Fp8Hw(__uint_as_float(v0.x << 16) * inv, __uint_as_float(v0.x & 0xFFFF0000u) * inv,
+                   __uint_as_float(v0.y << 16) * inv, __uint_as_float(v0.y & 0xFFFF0000u) * inv);
+  p.y = Pack4Fp8Hw(__uint_as_float(v0.z << 16) * inv, __uint_as_float(v0.z & 0xFFFF0000u) * inv,
+                   __uint_as_float(v0.w << 16) * inv, __uint_as_float(v0.w & 0xFFFF0000u) * inv);
+  p.z = Pack4Fp8Hw(__uint_as_float(v1.x << 16) * inv, __uint_as_float(v1.x & 0xFFFF0000u) * inv,
+                   __uint_as_float(v1.y << 16) * inv, __uint_as_float(v1.y & 0xFFFF0000u) * inv);
+  p.w = Pack4Fp8Hw(__uint_as_float(v1.z << 16) * inv, __uint_as_float(v1.z & 0xFFFF0000u) * inv,
+                   __uint_as_float(v1.w << 16) * inv, __uint_as_float(v1.w & 0xFFFF0000u) * inv);
+  return p;
+}
+
+__global__ void __launch_bounds__(256) r4dx_tp_ar_flag_bf16_fp8_rows_kernel(ArArgs a, int rows, int row_elems) {
+  const int b = blockIdx.x, tid = threadIdx.x;
+  __shared__ u32 s_seq;
+  __shared__ int s_fail;
+  __shared__ float red[8];
+  if (tid == 0) {
+    u32 s0 = 0;
+    s_fail = ar_entry(a, b, &s0) ? 4 : 0;
+    s_seq = s0;
+  }
+  lds_barrier();
+  if (s_fail != 0) return;
+
+  const u32 s = s_seq;
+  const u32 slot = s & 1u;
+  const int nb = static_cast<int>(gridDim.x);
+  const int rpb = (rows + nb - 1) / nb;
+  const int r0 = b * rpb;
+  const int r1 = (r0 + rpb < rows) ? (r0 + rpb) : rows;
+  const size_t row_bytes = static_cast<size_t>(row_elems) + 16u;
+  const int n_bf16_u4 = row_elems >> 3;
+  const int n_fp8_u4 = row_elems >> 4;
+  char* dst_blk = a.peer_mbox + (size_t)slot * a.slot_stride + (size_t)b * a.blk_stride;
+  const char* src_blk = a.my_mbox + (size_t)slot * a.slot_stride + (size_t)b * a.blk_stride;
+
+  if (n_fp8_u4 <= 256) {
+    for (int r = r0; r < r1; ++r) {
+      const uint4* in_row = a.buf + (size_t)r * n_bf16_u4;
+      uint4* dst_row = reinterpret_cast<uint4*>(dst_blk + (size_t)(r - r0) * row_bytes);
+      uint4 v0{}, v1{};
+      float lmax = 0.0f;
+      if (tid < n_fp8_u4) {
+        v0 = in_row[2 * tid];
+        v1 = in_row[2 * tid + 1];
+        lmax = fmaxf(max_bf16_u4(v0), max_bf16_u4(v1));
+      }
+      const float wmax = wave_max32(lmax);
+      if ((tid & 31) == 0) red[tid >> 5] = wmax;
+      lds_barrier();
+      float rmax = red[0];
+#pragma unroll
+      for (int i = 1; i < 8; ++i) rmax = fmaxf(rmax, red[i]);
+      lds_barrier();
+      const float sc = fmaxf(rmax, 1e-6f) * (1.0f / 256.0f);
+      const float inv = 1.0f / sc;
+      if (tid == 0) dst_row[0] = make_uint4(fbits(sc), 0u, 0u, 0u);
+      if (tid < n_fp8_u4) dst_row[1 + tid] = pack16_bf16_to_fp8(v0, v1, inv);
+    }
+  } else {
+    for (int r = r0; r < r1; ++r) {
+      const uint4* in_row = a.buf + (size_t)r * n_bf16_u4;
+      uint4* dst_row = reinterpret_cast<uint4*>(dst_blk + (size_t)(r - r0) * row_bytes);
+      float lmax = 0.0f;
+      for (int k = tid; k < n_fp8_u4; k += 256) {
+        lmax = fmaxf(lmax, fmaxf(max_bf16_u4(in_row[2 * k]), max_bf16_u4(in_row[2 * k + 1])));
+      }
+      const float wmax = wave_max32(lmax);
+      if ((tid & 31) == 0) red[tid >> 5] = wmax;
+      lds_barrier();
+      float rmax = red[0];
+#pragma unroll
+      for (int i = 1; i < 8; ++i) rmax = fmaxf(rmax, red[i]);
+      lds_barrier();
+      const float sc = fmaxf(rmax, 1e-6f) * (1.0f / 256.0f);
+      const float inv = 1.0f / sc;
+      if (tid == 0) dst_row[0] = make_uint4(fbits(sc), 0u, 0u, 0u);
+      for (int k = tid; k < n_fp8_u4; k += 256) {
+        dst_row[1 + k] = pack16_bf16_to_fp8(in_row[2 * k], in_row[2 * k + 1], inv);
+      }
+    }
+  }
+
+  asm volatile("s_wait_storecnt 0x0" ::: "memory");
+  __syncthreads();
+
+  if (tid == 0) {
+    st_rel_sys(&a.peer_flags[(size_t)b * kFlagStride], s);
+    u32 seen = 0;
+    int rc = spin_flag_ge<0>(&a.my_flags[(size_t)b * kFlagStride], s, a.my_abort, a.peer_abort, a.timeout, 0, &seen);
+    if (rc == 0 && (int)(seen - s) >= 2) {
+      if ((ld_rlx_sys(a.my_abort) | ld_rlx_sys(a.peer_abort)) != 0u) rc = 2;
+      else {
+        note_failure(a.my_abort, a.st, ABORT_PROTOCOL, (u32)b, s, PH_FLAG_WAIT, a.channel, seen);
+        rc = 3;
+      }
+    }
+    if (rc == 1) note_failure(a.my_abort, a.st, ABORT_TIMEOUT, (u32)b, s, PH_FLAG_WAIT, a.channel, seen);
+    else if (rc == 2) note_abort_exit(a.st, s);
+    s_fail = rc;
+  }
+  __syncthreads();
+
+  if (s_fail == 0) {
+    for (int r = r0; r < r1; ++r) {
+      const uint4* src_row = reinterpret_cast<const uint4*>(src_blk + (size_t)(r - r0) * row_bytes);
+      uint4* io_row = a.buf + (size_t)r * n_bf16_u4;
+      const float psc256 = __uint_as_float(src_row[0].x) * 256.0f;
+      for (int k = tid; k < n_fp8_u4; k += 256) {
+        const uint4 pf = src_row[1 + k];
+        uint4 lv0 = io_row[2 * k];
+        uint4 lv1 = io_row[2 * k + 1];
+        float p0, p1;
+        fp8x2_to_f32_d256(pf.x & 0xFFFFu, p0, p1);
+        lv0.x = add_bf16x2_f32(lv0.x, p0 * psc256, p1 * psc256);
+        fp8x2_to_f32_d256(pf.x >> 16, p0, p1);
+        lv0.y = add_bf16x2_f32(lv0.y, p0 * psc256, p1 * psc256);
+        fp8x2_to_f32_d256(pf.y & 0xFFFFu, p0, p1);
+        lv0.z = add_bf16x2_f32(lv0.z, p0 * psc256, p1 * psc256);
+        fp8x2_to_f32_d256(pf.y >> 16, p0, p1);
+        lv0.w = add_bf16x2_f32(lv0.w, p0 * psc256, p1 * psc256);
+        fp8x2_to_f32_d256(pf.z & 0xFFFFu, p0, p1);
+        lv1.x = add_bf16x2_f32(lv1.x, p0 * psc256, p1 * psc256);
+        fp8x2_to_f32_d256(pf.z >> 16, p0, p1);
+        lv1.y = add_bf16x2_f32(lv1.y, p0 * psc256, p1 * psc256);
+        fp8x2_to_f32_d256(pf.w & 0xFFFFu, p0, p1);
+        lv1.z = add_bf16x2_f32(lv1.z, p0 * psc256, p1 * psc256);
+        fp8x2_to_f32_d256(pf.w >> 16, p0, p1);
+        lv1.w = add_bf16x2_f32(lv1.w, p0 * psc256, p1 * psc256);
+        io_row[2 * k] = lv0;
+        io_row[2 * k + 1] = lv1;
       }
     }
   }
@@ -953,6 +1122,25 @@ void r4dx_tp_ar_flag_bf16_to_f32(const R4dxTpArArgs* a, int n_threads, int64_t d
   hipLaunchKernelGGL(r4dx_tp_ar_flag_bf16_to_f32_kernel, dim3(static_cast<unsigned>(a->nb)),
                      dim3(static_cast<unsigned>(n_threads)), 0, (hipStream_t)stream, typed_args(*a),
                      (float*)dst_f32);
+  R4DX_HIP_CHECK(hipGetLastError());
+}
+
+void r4dx_tp_ar_flag_bf16_fp8_rows(const R4dxTpArArgs* a, int nt, int rows, int row_elems, int64_t stream) {
+  static const char* kWho = "r4dx_tp_ar_flag_bf16_fp8_rows";
+  if (nt != 256 || rows < 1 || row_elems < 16 || (row_elems % 16) != 0)
+    Bad(std::string(kWho) + ": need nt=256, rows>=1, row_elems%16==0");
+  if (a == nullptr || a->buf == 0 || a->peer_mbox == 0 || a->my_mbox == 0 || a->peer_flags == 0 ||
+      a->my_flags == 0 || a->my_abort == 0 || a->peer_abort == 0 || a->seq == 0 || a->status == 0 ||
+      a->nb < 1 || a->nb > static_cast<int>(kR4dxTpNbMax) || (a->blk_stride % kR4dxTpLineBytes) != 0 ||
+      a->timeout_ticks == 0)
+    Bad(std::string(kWho) + ": invalid argument");
+  const int rpb = (rows + a->nb - 1) / a->nb;
+  const size_t row_bytes = static_cast<size_t>(row_elems) + 16u;
+  if (static_cast<size_t>(rpb) * row_bytes > a->blk_stride ||
+      static_cast<size_t>(a->nb) * a->blk_stride > a->slot_stride)
+    Bad(std::string(kWho) + ": mailbox stride overflow");
+  hipLaunchKernelGGL(r4dx_tp_ar_flag_bf16_fp8_rows_kernel, dim3(static_cast<unsigned>(a->nb)), dim3(256), 0,
+                     (hipStream_t)stream, typed_args(*a), rows, row_elems);
   R4DX_HIP_CHECK(hipGetLastError());
 }
 

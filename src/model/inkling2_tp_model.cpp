@@ -322,8 +322,17 @@ std::unique_ptr<Inkling2TpModel> Inkling2TpModel::Load(const ModelOptions& opts,
   if (noop) {
     m->Run(m->AllSlots(), [&](RankSlot& s) { s.noop = tp::MakeNoopComm(tp.world, s.rank); }, CmdKind::kPlain, kNoStall);
   } else {
+    int nb_large = tp.ar_nb_large;
+    if (real && nb_large == TpOptions{}.ar_nb_large) {
+      nb_large = 32;
+      if (const char* e = std::getenv("R4DX_INK_TP_AR_NB_LARGE"); e != nullptr && *e != '\0') {
+        char* end = nullptr;
+        const long parsed = std::strtol(e, &end, 10);
+        if (end != e && *end == '\0' && parsed >= 1 && parsed <= 64) nb_large = static_cast<int>(parsed);
+      }
+    }
     m->group_ = tp::TpGroup::Create(real ? tp::TpGroup::Mode::kReal : tp::TpGroup::Mode::kEmulate, tp.world,
-                                    tp::TpGroup::Geometry{tp.ar_nb_small, tp.ar_nb_large}, tp.ar_timeout_ms);
+                                    tp::TpGroup::Geometry{tp.ar_nb_small, nb_large}, tp.ar_timeout_ms);
     tp::TpGroup* const group = m->group_.get();
     if (real) {
       m->Run({0}, [group](RankSlot&) { group->AllocateMailbox(); }, CmdKind::kPlain, kNoStall);

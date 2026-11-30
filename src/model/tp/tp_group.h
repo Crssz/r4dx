@@ -58,8 +58,9 @@ inline uint32_t HostU32Load(const volatile uint32_t* p) { return __atomic_load_n
 inline void HostU32Store(volatile uint32_t* p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 
 // ---- protocol constants (docs/tp.md 6.3.2 - 6.3.5) ----------------------------------------------
-constexpr size_t kChannel0MaxBytes = 174080;   // decode T=1, DFlash verify T<=8, MTP verify T<=17
-constexpr size_t kMaxAllReduceBytes = 655360;  // one 64-row prefill chunk
+constexpr size_t kChannel0MaxBytes = 174080;         // decode T=1, DFlash verify T<=8, MTP verify T<=17
+constexpr size_t kSelfTestMaxBytes = 655360;        // 640 KiB SelfTest buffer ceiling
+constexpr size_t kMaxAllReduceBytes = 8u * 1024u * 1024u;  // 8 MiB large prefill channel
 constexpr int kArThreads = 256;                // nt
 constexpr uint32_t kInitialSeqBase = 0x00001000;
 constexpr int kArTimeoutMinMs = 10, kArTimeoutMaxMs = 1500, kArTimeoutDefaultMs = 500;

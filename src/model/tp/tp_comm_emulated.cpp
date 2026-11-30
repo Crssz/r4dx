@@ -78,8 +78,8 @@ class EmulatedComm final : public TpEndpoint {
         rank_(rank),
         world_(group->World()),
         hb_(heartbeat),
-        selftest_(kMaxAllReduceBytes / 2),
-        selftest_host_(kMaxAllReduceBytes / 2) {
+        selftest_(kSelfTestMaxBytes / 2),
+        selftest_host_(kSelfTestMaxBytes / 2) {
     if (world_ != 2) throw std::invalid_argument("tp::EmulatedComm: world must be 2");
     R4DX_HIP_CHECK(hipGetDevice(&device_));
     int rate = 0;

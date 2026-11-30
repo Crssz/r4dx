@@ -80,6 +80,9 @@ class TpComm {
       AllReduceSumBf16(buf + r0 * row_elems, n * row_elems, stream);
     }
   }
+  virtual void AllReduceSumBf16RowsFp8(uint16_t* buf, int64_t rows, int64_t row_elems, hipStream_t stream) {
+    AllReduceSumBf16Rows(buf, rows, row_elems, stream);
+  }
   // Blocking host rendezvous: out[r*bytes .. (r+1)*bytes) = rank r's `mine`, for every r, in rank
   // order. Same `bytes` on every rank. Call only with this rank's device work synchronized.
   virtual void HostAllGather(const void* mine, size_t bytes, void* out) = 0;
@@ -89,7 +92,7 @@ class TpComm {
   virtual void CheckHealthy() = 0;
   virtual void Abort(uint32_t code, const std::string& why) noexcept = 0;
   virtual bool Aborted() const noexcept = 0;
-  virtual size_t MaxAllReduceBytes() const = 0;  // 655360
+  virtual size_t MaxAllReduceBytes() const = 0;  // 8 MiB
   virtual void SelfTest() = 0;                   // docs/tp.md 6.3.9; throws on failure
   virtual TpCommStats Stats() const = 0;
   // Spin timeout for later AllReduceSumBf16 calls (a kernel argument; no device work). Warm-up
@@ -126,6 +129,15 @@ class TpComm {
   }
   // Optional device-side fp32 all-reduce (returns false if unsupported, e.g. EmulatedComm/NoopComm).
   virtual bool AllReduceSumF32(float* /*buf*/, int64_t /*n*/, hipStream_t /*stream*/) { return false; }
+  bool AllReduceSumF32Rows(float* buf, int64_t rows, int64_t row_elems, hipStream_t stream) {
+    const int64_t max_rows = (static_cast<int64_t>(MaxAllReduceBytes()) / 4) / row_elems;
+    const int64_t per = max_rows > 0 ? max_rows : 1;
+    for (int64_t r0 = 0; r0 < rows; r0 += per) {
+      const int64_t n = rows - r0 < per ? rows - r0 : per;
+      if (!AllReduceSumF32(buf + r0 * row_elems, n * row_elems, stream)) return false;
+    }
+    return true;
+  }
   // Optional device-side argmax-pair merge across ranks (zero host sync; returns false if unsupported).
   virtual bool AllReduceArgmaxPair(int32_t* /*pair_dev*/, int32_t /*row_offset*/, int32_t* /*out_tok_dev*/,
                                    hipStream_t /*stream*/) {

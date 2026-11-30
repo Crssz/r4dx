@@ -12,7 +12,7 @@ namespace {
 // the same per-channel accounting and argument checks as the real transport, so a caller that
 // passes a size the real one would refuse fails here first.
 constexpr size_t kChannel0MaxBytes = 174080;
-constexpr size_t kMaxAllReduceBytes = 655360;
+constexpr size_t kMaxAllReduceBytes = 8u * 1024u * 1024u;
 
 class NoopComm final : public core::TpComm {
  public:

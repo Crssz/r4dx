@@ -109,6 +109,10 @@ void r4dx_tp_ar_argmax_rows(const R4dxTpArArgs* a, int32_t row_offset, int rows,
 // into dst_f32.
 void r4dx_tp_ar_flag_bf16_to_f32(const R4dxTpArArgs* a, int n_threads, int64_t dst_f32, int64_t stream);
 
+// Opt-in FP8-compressed row-wise two-rank bf16 all-reduce over channel 1 (prefill T >= 64, row_elems % 16 == 0):
+// pushes [float sc, 0,0,0][fp8_row(row_elems B)] per row (row_elems + 16 bytes) and adds dequantized peer back into buf.
+void r4dx_tp_ar_flag_bf16_fp8_rows(const R4dxTpArArgs* a, int nt, int rows, int row_elems, int64_t stream);
+
 // EmulatedComm's add (docs/tp.md 6.5): inout[i] = bf16_rne(f32(inout[i]) + f32(peer[i])), the SAME
 // add_bf16x8 as the all-reduce, operand order (mine, peer). n bf16 elements, n % 8 == 0.
 void r4dx_tp_add_bf16(int64_t inout, int64_t peer, int64_t n, int64_t stream);

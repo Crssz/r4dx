@@ -229,7 +229,6 @@ int main(int argc, char** argv) {
                 for (int NT : {0, 1}) {
                   if (bit_identical && SK != pinned_sk) continue;
                   if (M == 1 && MB != 1) continue;
-                  if (is_expert && M > 1 && MB != fb.MB) continue;  // moe_prefill ignores MB
                   const Geo g{WV, SK, MB, NPW, NT};
                   if (!LegalMx(g, M, K)) continue;
                   double us = -1.0;
@@ -245,9 +244,9 @@ int main(int argc, char** argv) {
                   } else if (is_expert && M > 1) {
                     us = TimeUs(
                         [&](size_t) {
-                          r4dx_gemm_mxfp8_moe_prefill(P(pf_a.data()), P(pf_wq_ptrs.data()), P(pf_ws_ptrs.data()),
-                                                      P(pf_offsets.data()), P(pf_c.data()), kPrefillPairs, kPrefillE, K,
-                                                      N, WV, SK, NPW, NT, 0);
+                          r4dx_gemm_mxfp8_moe_prefill_mb(P(pf_a.data()), P(pf_wq_ptrs.data()), P(pf_ws_ptrs.data()),
+                                                         P(pf_offsets.data()), P(pf_c.data()), kPrefillPairs, kPrefillE,
+                                                         K, N, WV, SK, MB, NPW, NT, 0);
                         },
                         reps);
                   } else {

@@ -683,8 +683,32 @@ void TestBatchFlags() {
   CHECK(throws({"--batch", "abc"}));
 }
 
+void TestLayoutAutoAndNvfp4Flags() {
+  auto parse = [](std::string layout) {
+    std::vector<std::string> storage = {"r4dx-server", "--model", "m.r4dx", "--layout", std::move(layout)};
+    auto argv = ToArgv(storage);
+    return r4dx::server::ParseServerArgs(static_cast<int>(argv.size()), argv.data());
+  };
+  {
+    const auto a = parse("auto");
+    CHECK(a.layout == "auto" && a.layout_given);
+  }
+  {
+    const auto a = parse("nvfp4");
+    CHECK(a.layout == "nvfp4" && a.layout_given);
+  }
+  bool threw = false;
+  try {
+    (void)parse("bogus");
+  } catch (const r4dx::server::ServerUsageError&) {
+    threw = true;
+  }
+  CHECK(threw);
+}
+
 int main() {
   TestBatchFlags();
+  TestLayoutAutoAndNvfp4Flags();
   TestDefaults();
   TestAllFlags();
   TestMissingModelThrows();

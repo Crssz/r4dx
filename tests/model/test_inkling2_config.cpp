@@ -236,6 +236,82 @@ void CheckMaxCtxAndArch() {
   fs::remove(p, ec);
 }
 
+void CheckDefaultLayoutDetection() {
+  const fs::path p = fs::temp_directory_path() / "r4dx_test_default_layout.r4dx";
+  const auto write_hdr = [&](const json& hdr_json) {
+    const std::string hdr = hdr_json.dump();
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    const uint64_t n = hdr.size();
+    f.write(reinterpret_cast<const char*>(&n), 8);
+    f.write(hdr.data(), static_cast<std::streamsize>(n));
+  };
+  const auto zero_tensor = json::object();
+
+  // 1. Inkling2 NVFP4 (.mxfp8.wq + .moe.nvfp4.)
+  write_hdr({{"__metadata__", {{"model_arch", "inkling2_loop"}}},
+             {"text.layers.0.attn.q.mxfp8.wq", zero_tensor},
+             {"text.layers.0.moe.nvfp4.w13_weight", zero_tensor}});
+  Check(r4dx::model::DetectDefaultLayout(p.string()) == std::optional<std::string>("mxfp8"),
+        "DetectDefaultLayout: inkling2 NVFP4 -> mxfp8");
+  Check(r4dx::model::ContainerHasNvfp4Experts(p.string()),
+        "ContainerHasNvfp4Experts: inkling2 NVFP4 -> true");
+
+  // 2. Inkling2 MXFP8 (.mxfp8.wq only)
+  write_hdr({{"__metadata__", {{"model_arch", "inkling2_loop"}}},
+             {"text.layers.0.attn.q.mxfp8.wq", zero_tensor}});
+  Check(r4dx::model::DetectDefaultLayout(p.string()) == std::optional<std::string>("mxfp8"),
+        "DetectDefaultLayout: inkling2 MXFP8 -> mxfp8");
+  Check(!r4dx::model::ContainerHasNvfp4Experts(p.string()),
+        "ContainerHasNvfp4Experts: inkling2 MXFP8 -> false");
+
+  // 3. Inkling2 BF16 (.bf16.w only)
+  write_hdr({{"__metadata__", {{"model_arch", "inkling2_loop"}}},
+             {"text.layers.0.attn.q.bf16.w", zero_tensor}});
+  Check(!r4dx::model::DetectDefaultLayout(p.string()).has_value(),
+        "DetectDefaultLayout: inkling2 BF16 -> nullopt");
+  Check(!r4dx::model::ContainerHasNvfp4Experts(p.string()),
+        "ContainerHasNvfp4Experts: inkling2 BF16 -> false");
+
+  // 4. Trellis (quant.trellis + .trellis.w)
+  write_hdr({{"__metadata__", {{"model_arch", "qwen3_5"}, {"quant", {{"trellis", json::object()}}}}},
+             {"text.layers.0.attn.qg.trellis.w", zero_tensor}});
+  Check(r4dx::model::DetectDefaultLayout(p.string()) == std::optional<std::string>("trellis"),
+        "DetectDefaultLayout: trellis -> trellis");
+
+  // 5. W8A16 with BF16 lm_head (2 .w8a16.wq + 1 .bf16.w)
+  write_hdr({{"__metadata__", {{"model_arch", "lfm2_moe"}}},
+             {"text.layers.0.attn.q.w8a16.wq", zero_tensor},
+             {"text.layers.0.attn.o.w8a16.wq", zero_tensor},
+             {"lm_head.bf16.w", zero_tensor}});
+  Check(r4dx::model::DetectDefaultLayout(p.string()) == std::optional<std::string>("w8a16"),
+        "DetectDefaultLayout: w8a16 body + bf16 head -> w8a16");
+
+  // 6. Hy-V3 style W4A16 body + W8A16 lm_head (3 .w4a16.wq + 1 .w8a16.wq)
+  write_hdr({{"__metadata__", {{"model_arch", "hy_v3"}}},
+             {"text.layers.0.attn.q.w4a16.wq", zero_tensor},
+             {"text.layers.0.attn.k.w4a16.wq", zero_tensor},
+             {"text.layers.0.attn.o.w4a16.wq", zero_tensor},
+             {"lm_head.w8a16.wq", zero_tensor}});
+  Check(r4dx::model::DetectDefaultLayout(p.string()) == std::optional<std::string>("w4a16"),
+        "DetectDefaultLayout: hy_v3 w4a16 body + w8a16 head -> w4a16");
+
+  // 7. Dual BF16 + W4A16 (equal .bf16.w and .w4a16.wq) -> nullopt
+  write_hdr({{"__metadata__", {{"model_arch", "qwen3_5"}}},
+             {"text.layers.0.attn.q.bf16.w", zero_tensor},
+             {"text.layers.0.attn.q.w4a16.wq", zero_tensor}});
+  Check(!r4dx::model::DetectDefaultLayout(p.string()).has_value(),
+        "DetectDefaultLayout: dual bf16+w4a16 -> nullopt");
+
+  // 8. Missing file -> nullopt / false
+  std::error_code ec;
+  fs::remove(p, ec);
+  const fs::path missing = fs::temp_directory_path() / "r4dx_does_not_exist_layout.r4dx";
+  Check(!r4dx::model::DetectDefaultLayout(missing.string()).has_value(),
+        "DetectDefaultLayout: missing file -> nullopt");
+  Check(!r4dx::model::ContainerHasNvfp4Experts(missing.string()),
+        "ContainerHasNvfp4Experts: missing file -> false");
+}
+
 }  // namespace
 
 int main() {
@@ -251,6 +327,7 @@ int main() {
     CheckTiny(ReadJson(kData / "inkling2_tiny" / "config.json"));
     CheckRefusals(real);
     CheckMaxCtxAndArch();
+    CheckDefaultLayoutDetection();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL: unexpected exception: %s\n", e.what());
     return 1;

@@ -7,6 +7,7 @@
 #include "llama_config.h"
 
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -55,6 +56,27 @@ bool IsHyV3Name(const nlohmann::json& v) {
   if (!v.is_string()) return false;
   const std::string s = v.get<std::string>();
   return s == "hy_v3" || s == "HYV3ForCausalLM" || s == "HYV3SpeechForCausalLM";
+}
+
+bool EndsWith(const std::string& s, const char* suffix) {
+  const size_t n = std::strlen(suffix);
+  return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+nlohmann::json ReadContainerHeader(const std::string& container_path) {
+  std::ifstream f(container_path, std::ios::binary);
+  if (!f) return nullptr;
+  uint64_t header_len = 0;
+  f.read(reinterpret_cast<char*>(&header_len), 8);
+  // A safetensors header is a JSON object of a few hundred KB at most here (Gemma 12B: ~90 KB). A
+  // length past 1 GiB is not one: leave the file to the Qwen loader's own diagnostics.
+  if (!f || header_len == 0 || header_len > (uint64_t{1} << 30)) return nullptr;
+  std::string header_json(static_cast<size_t>(header_len), '\0');
+  f.read(header_json.data(), static_cast<std::streamsize>(header_len));
+  if (!f) return nullptr;
+  nlohmann::json header = nlohmann::json::parse(header_json, nullptr, /*allow_exceptions=*/false);
+  if (!header.is_object()) return nullptr;
+  return header;
 }
 
 }  // namespace
@@ -106,17 +128,7 @@ Arch DetectArchFromMetadata(const nlohmann::json& metadata) {
 }
 
 nlohmann::json ReadContainerMetadata(const std::string& container_path) {
-  std::ifstream f(container_path, std::ios::binary);
-  if (!f) return nullptr;
-  uint64_t header_len = 0;
-  f.read(reinterpret_cast<char*>(&header_len), 8);
-  // A safetensors header is a JSON object of a few hundred KB at most here (Gemma 12B: ~90 KB). A
-  // length past 1 GiB is not one: leave the file to the Qwen loader's own diagnostics.
-  if (!f || header_len == 0 || header_len > (uint64_t{1} << 30)) return nullptr;
-  std::string header_json(static_cast<size_t>(header_len), '\0');
-  f.read(header_json.data(), static_cast<std::streamsize>(header_len));
-  if (!f) return nullptr;
-  nlohmann::json header = nlohmann::json::parse(header_json, nullptr, /*allow_exceptions=*/false);
+  const nlohmann::json header = ReadContainerHeader(container_path);
   if (!header.is_object() || !header.contains("__metadata__")) return nullptr;
   return header.at("__metadata__");
 }
@@ -134,6 +146,44 @@ bool Qwen4ExpDefaultsToTrellis(const std::string& container_path) {
   if (arch != Arch::kQwen4Exp && arch != Arch::kQwen35Moe) return false;  // qwen3_5_moe follows the same rule
   return meta.is_object() && meta.contains("quant") && meta.at("quant").is_object() &&
          meta.at("quant").contains("trellis");
+}
+
+std::optional<std::string> DetectDefaultLayout(const std::string& container_path) {
+  const nlohmann::json hdr = ReadContainerHeader(container_path);
+  if (!hdr.is_object() || !hdr.contains("__metadata__")) return std::nullopt;
+  const nlohmann::json& meta = hdr.at("__metadata__");
+  const Arch arch = DetectArchFromMetadata(meta);
+  const bool quant_trellis = meta.is_object() && meta.contains("quant") && meta.at("quant").is_object() &&
+                             meta.at("quant").contains("trellis");
+  int n_trellis = 0;
+  int n_mxfp8 = 0;
+  int n_w8a16 = 0;
+  int n_w4a16 = 0;
+  int n_bf16 = 0;
+  for (const auto& [k, _] : hdr.items()) {
+    if (k == "__metadata__") continue;
+    if (EndsWith(k, ".trellis.w")) ++n_trellis;
+    else if (EndsWith(k, ".mxfp8.wq")) ++n_mxfp8;
+    else if (EndsWith(k, ".w8a16.wq")) ++n_w8a16;
+    else if (EndsWith(k, ".w4a16.wq")) ++n_w4a16;
+    else if (EndsWith(k, ".bf16.w")) ++n_bf16;
+  }
+  if (quant_trellis || n_trellis > 0) return std::string("trellis");
+  if (arch == Arch::kInkling2Loop && n_mxfp8 > 0) return std::string("mxfp8");
+  if (n_w8a16 > n_bf16 && n_w8a16 >= n_w4a16) return std::string("w8a16");
+  if (n_w4a16 > n_bf16 && n_w4a16 > n_w8a16) return std::string("w4a16");
+  return std::nullopt;
+}
+
+bool ContainerHasNvfp4Experts(const std::string& container_path) {
+  const nlohmann::json hdr = ReadContainerHeader(container_path);
+  if (!hdr.is_object() || !hdr.contains("__metadata__")) return false;
+  if (DetectArchFromMetadata(hdr.at("__metadata__")) != Arch::kInkling2Loop) return false;
+  for (const auto& [k, _] : hdr.items()) {
+    if (k == "__metadata__") continue;
+    if (k.find(".moe.nvfp4.") != std::string::npos) return true;
+  }
+  return false;
 }
 
 int64_t ResolveContainerMaxCtx(const std::string& container_path, Arch arch, bool requested_given,

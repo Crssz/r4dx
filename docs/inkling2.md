@@ -12,7 +12,8 @@ container), the 23-layer Vision Tower (TP=1/TP=2 + server), bundled DSpark specu
 ## Convert
 
 The checkpoint stores the routed experts pre-quantized (NVFP4 in layers 0-19, MXFP8 in layers 20-23; everything else
-bf16). Both containers run with `--layout mxfp8`:
+bf16). `--layout` is auto-detected from the container header (so it can be omitted, or passed explicitly as
+`--layout auto`, `--layout mxfp8`, or `--layout nvfp4` for native NVFP4 expert containers):
 - **Native NVFP4 expert container (`16.6 GiB` all-in-one `.r4dx`)**: layers 0-19 are stored directly as native NVFP4
   experts (`27.4 GB -> 16.6 GiB`), layers 20-23 as MXFP8, and the container can optionally bundle the vision tower and
   DSpark drafter (`--dflash auto`).
@@ -39,9 +40,9 @@ build\win-hip\src\server\r4dx-server.exe --model E:\models\r4dx\inkling2\inkling
 ```
 
 ```powershell
-# NVFP4 + FP8 prefill + DSpark on dual R9700
+# NVFP4 + FP8 prefill + DSpark on dual R9700 (--layout auto-detected, or pass --layout nvfp4 / mxfp8)
 $env:R4DX_INK_PREFILL_CHUNK='4096'; $env:R4DX_INK_FP8_PREFILL='1'
-build\win-hip\src\cli\r4dx-cli.exe --model E:\models\r4dx\inkling2\inkling2-mini-nvfp4.r4dx --layout mxfp8 --tokenizer-dir E:\models\thinkingmachines\Inkling-2-Mini --dialect inkling2 --tp 2 --tp-devices 1,0 --dflash auto --max-ctx 131072 --prompt "Explain why the sky is blue in two sentences."
+build\win-hip\src\cli\r4dx-cli.exe --model E:\models\r4dx\inkling2\inkling2-mini-nvfp4.r4dx --tokenizer-dir E:\models\thinkingmachines\Inkling-2-Mini --dialect inkling2 --tp 2 --tp-devices 1,0 --dflash auto --max-ctx 131072 --prompt "Explain why the sky is blue in two sentences."
 ```
 
 - **Memory.**

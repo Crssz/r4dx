@@ -6,6 +6,7 @@
 // real mode puts one rank on each GPU and needs HIP_VISIBLE_DEVICES unset.
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 
 #include "arch.h"
 #include "engine.h"
@@ -57,13 +58,31 @@ int main(int argc, char** argv) {
     }
   }
   opts.model_opts.container_path = args.model_path;
-  // qwen4_exp (docs/qwen4exp.md): a container with a trellis payload and no explicit --layout runs the trellis
-  // layout; every other arch and every explicit --layout keeps exactly what was asked for.
-  if (!args.layout_given && r4dx::model::Qwen4ExpDefaultsToTrellis(args.model_path)) {
-    args.layout = "trellis";
-    std::fprintf(stderr, "[r4dx-server] MoE container with a trellis payload: --layout defaults to trellis\n");
-  }
   try {
+    if (!args.layout_given || args.layout == "auto") {
+      if (auto detected = r4dx::model::DetectDefaultLayout(args.model_path)) {
+        args.layout = *detected;
+        if (args.layout == "mxfp8" && r4dx::model::ContainerHasNvfp4Experts(args.model_path)) {
+          std::fprintf(stderr, "[r4dx-server] auto-detected --layout mxfp8 (native NVFP4 experts)\n");
+        } else {
+          std::fprintf(stderr, "[r4dx-server] auto-detected --layout %s\n", args.layout.c_str());
+        }
+      } else if (args.layout == "auto") {
+        args.layout = "bf16";
+      }
+    } else if (args.layout == "nvfp4") {
+      const char* ext_nv4 = std::getenv("R4DX_INK_NVFP4_EXPERTS");
+      const bool has_nv4 =
+          r4dx::model::ContainerHasNvfp4Experts(args.model_path) ||
+          (r4dx::model::DetectArch(args.model_path) == r4dx::model::Arch::kInkling2Loop && ext_nv4 != nullptr &&
+           ext_nv4[0] != '\0');
+      if (!has_nv4) {
+        std::fprintf(stderr, "error: --layout nvfp4 requires an inkling2_loop container with native NVFP4 experts\n");
+        return 2;
+      }
+      args.layout = "mxfp8";
+      std::fprintf(stderr, "[r4dx-server] --layout nvfp4: using mxfp8 dense/tail weights + native NVFP4 experts\n");
+    }
     opts.model_opts.layout = r4dx::model::LayoutFromName(args.layout);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());

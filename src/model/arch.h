@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "nlohmann/json.hpp"
@@ -79,6 +80,14 @@ nlohmann::json ReadContainerMetadata(const std::string& container_path);
 // --layout was not given; every other arch (and a qwen4_exp container without the payload) is false. Throws what
 // DetectArchFromMetadata throws for an unknown `model_arch`.
 bool Qwen4ExpDefaultsToTrellis(const std::string& container_path);
+
+// Auto-detect the default --layout for `container_path` when --layout is omitted or "auto".
+// Returns std::nullopt when the container defaults to bf16 (e.g. bf16-only or dual bf16+w4a16)
+// or cannot be read. Throws what DetectArchFromMetadata throws for an unknown `model_arch`.
+std::optional<std::string> DetectDefaultLayout(const std::string& container_path);
+
+// True for an inkling2_loop container whose header contains native NVFP4 expert tensors (".moe.nvfp4.").
+bool ContainerHasNvfp4Experts(const std::string& container_path);
 
 // The `max_ctx` a run on `container_path` gets (docs/gemma4-plan.md section 9.1, task M1-14), shared by
 // r4dx-cli and r4dx-server so the two cannot drift:

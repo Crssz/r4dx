@@ -562,7 +562,19 @@ Inkling2Container Inkling2Container::Load(const std::string& path, const Inkling
   const bool bf16_head = TakeMxfp8Bf16Head(meta, c.lm_head_, fb_body, &fb);
   c.fallbacks_ = fb;
   if (o.tp_rank == 0) {
-    if (meta.mxfp8) LogMxfp8(*meta.mxfp8, path);
+    int nvfp4_layers = 0;
+    for (const auto& lw : c.layers_) {
+      if (lw.nvfp4_experts) ++nvfp4_layers;
+    }
+    if (meta.mxfp8) {
+      if (nvfp4_layers > 0) {
+        std::fprintf(stderr,
+                     "r4dx: %s is an mxfp8+nvfp4 container: e4m3fn dense/tail weights (E8M0 per %d) + native NVFP4 experts (%d/%zu layers)\n",
+                     path.c_str(), meta.mxfp8->group, nvfp4_layers, c.layers_.size());
+      } else {
+        LogMxfp8(*meta.mxfp8, path);
+      }
+    }
     if (bf16_head) std::fprintf(stderr, "r4dx: %s stores lm_head as bf16 only -- loaded bf16\n", path.c_str());
     if (fb > 0)
       std::fprintf(stderr, "r4dx: %d linear(s) in %s do not carry the requested layout (%s) and were loaded as bf16\n", fb,

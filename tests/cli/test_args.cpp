@@ -1,4 +1,4 @@
-﻿// tests/cli/test_args.cpp -- pure CPU unit test for r4dx::cli::ParseArgs (src/cli/cli_args.h).
+// tests/cli/test_args.cpp -- pure CPU unit test for r4dx::cli::ParseArgs (src/cli/cli_args.h).
 // No HIP device needed (registered as a plain CTest COMMAND, not ENVIRONMENT-gated to a device).
 #include <cstdio>
 #include <cstring>
@@ -635,10 +635,34 @@ void TestPromptFile() {
   std::remove(path.c_str());
 }
 
+void TestLayoutAutoAndNvfp4Flags() {
+  auto parse = [](std::string layout) {
+    std::vector<std::string> storage = {"r4dx-cli", "--model", "m.r4dx", "--layout", std::move(layout), "--prompt", "hi"};
+    auto argv = ToArgv(storage);
+    return r4dx::cli::ParseArgs(static_cast<int>(argv.size()), argv.data());
+  };
+  {
+    const auto a = parse("auto");
+    CHECK(a.layout == "auto" && a.layout_given);
+  }
+  {
+    const auto a = parse("nvfp4");
+    CHECK(a.layout == "nvfp4" && a.layout_given);
+  }
+  bool threw = false;
+  try {
+    (void)parse("bogus");
+  } catch (const r4dx::cli::CliUsageError&) {
+    threw = true;
+  }
+  CHECK(threw);
+}
+
 }  // namespace
 
 int main() {
   TestPromptFile();
+  TestLayoutAutoAndNvfp4Flags();
   TestMinimalPrompt();
   TestChatAndOptions();
   TestMissingModelThrows();

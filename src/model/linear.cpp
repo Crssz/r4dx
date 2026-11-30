@@ -1022,7 +1022,10 @@ void ApplyLinear(hipStream_t stream, core::Arena& arena, const QuantLinear& w, c
     const bool use_fp8 = Mxfp8GemmFp8Enabled() && (K % 32) == 0;
     for (int64_t m0 = 0; m0 < M; m0 += kMxfp8ChunkM) {
       const int m = static_cast<int>(std::min(kMxfp8ChunkM, M - m0));
-      const LinearTuning t = PickTuning(Layout::kMxfp8, N, K, std::min<int64_t>(m, kMaxChunkM));
+      const LinearTuning t =
+          (use_fp8 && m >= 64 && N >= 64 && (N % 64) == 0 && (K % 32) == 0)
+              ? LinearTuning{/*WV=*/((N % 128) == 0 ? 2 : 1), /*SK=*/1, /*MB=*/4, /*NPW=*/4, /*NT=*/0}
+              : PickTuning(Layout::kMxfp8, N, K, std::min<int64_t>(m, kMaxChunkM));
       if (use_fp8 && m >= 16) {
         const size_t mark = arena.Mark();
         uint8_t* a_fp8 = arena.Alloc<uint8_t>(static_cast<size_t>(m) * static_cast<size_t>(K), 16);

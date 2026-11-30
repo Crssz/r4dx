@@ -1013,7 +1013,7 @@ __device__ __forceinline__ void group_step_fp8(v8f (&acc)[NPW][MT], const uint4v
   }
 }
 
-template <int MT, int NPW, bool NT>
+template <int MT, int NPW, bool NT, bool kSk1>
 __global__ __launch_bounds__(1024) void mxfp8_gemm_fp8_nt_kernel(
     const uint8_t* __restrict__ A, const float* __restrict__ A_scale, const unsigned char* __restrict__ Wq,
     const unsigned char* __restrict__ Ws, __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK) {
@@ -1033,7 +1033,7 @@ __global__ __launch_bounds__(1024) void mxfp8_gemm_fp8_nt_kernel(
 #pragma unroll
     for (int i = 0; i < MT; i++) acc[j][i] = (v8f)(0.f);
 
-  if (n0 < N) {
+  if (n0 < N && groups > 0) {
     gu1 pa[MT];
 #pragma unroll
     for (int i = 0; i < MT; i++) {
@@ -1050,38 +1050,77 @@ __global__ __launch_bounds__(1024) void mxfp8_gemm_fp8_nt_kernel(
       pw[j] = (gw4)(const uint4v*)(Wq) + (size_t)(t * (size_t)kpb + kbase / kGroup) * kWave + lane;
       ps[j] = (gub)(Ws) + (size_t)(t * (size_t)kpb + kbase / kGroup) * 16 + (lane & 15);
     }
-    constexpr bool kPair = MT * NPW <= 8;
-    int g = 0;
-    for (; kPair && g + 1 < groups; g += 2) {
-      uint4v wv0[NPW], wv1[NPW];
-      float sc0[NPW], sc1[NPW];
-#pragma unroll
-      for (int j = 0; j < NPW; j++) {
-        const size_t o = (size_t)g * kWave;
-        wv0[j] = NT ? __builtin_nontemporal_load(&pw[j][o]) : pw[j][o];
-        wv1[j] = NT ? __builtin_nontemporal_load(&pw[j][o + kWave]) : pw[j][o + kWave];
-        sc0[j] = e8m0_value_m8(ps[j][(size_t)g * 16]);
-        sc1[j] = e8m0_value_m8(ps[j][(size_t)(g + 1) * 16]);
-      }
-      group_step_fp8<MT, NPW>(acc, wv0, sc0, pa, 2 * g);
-      group_step_fp8<MT, NPW>(acc, wv1, sc1, pa, 2 * g + 2);
-    }
-    auto single = [&](int gg) {
-      uint4v wv0[NPW];
-      float sc0[NPW];
+    auto load_g = [&](int gg, uint4v (&wv)[NPW], float (&sc)[NPW]) __attribute__((always_inline)) {
 #pragma unroll
       for (int j = 0; j < NPW; j++) {
         const size_t o = (size_t)gg * kWave;
-        wv0[j] = NT ? __builtin_nontemporal_load(&pw[j][o]) : pw[j][o];
-        sc0[j] = e8m0_value_m8(ps[j][(size_t)gg * 16]);
+        wv[j] = NT ? __builtin_nontemporal_load(&pw[j][o]) : pw[j][o];
+        sc[j] = e8m0_value_m8(ps[j][(size_t)gg * 16]);
       }
-      group_step_fp8<MT, NPW>(acc, wv0, sc0, pa, 2 * gg);
     };
-    if constexpr (kPair) {
-      if (g < groups) single(g);
+    if constexpr (kSk1 || !(MT * NPW <= 8)) {
+      uint4v wv_cur[NPW];
+      float sc_cur[NPW];
+      load_g(0, wv_cur, sc_cur);
+      for (int g = 0; g + 1 < groups; ++g) {
+        uint4v wv_nxt[NPW];
+        float sc_nxt[NPW];
+        load_g(g + 1, wv_nxt, sc_nxt);
+        group_step_fp8<MT, NPW>(acc, wv_cur, sc_cur, pa, 2 * g);
+#pragma unroll
+        for (int j = 0; j < NPW; j++) {
+          wv_cur[j] = wv_nxt[j];
+          sc_cur[j] = sc_nxt[j];
+        }
+      }
+      group_step_fp8<MT, NPW>(acc, wv_cur, sc_cur, pa, 2 * (groups - 1));
     } else {
-      for (; g < groups; ++g) single(g);
+      int g = 0;
+      for (; g + 1 < groups; g += 2) {
+        uint4v wv0[NPW], wv1[NPW];
+        float sc0[NPW], sc1[NPW];
+        load_g(g, wv0, sc0);
+        load_g(g + 1, wv1, sc1);
+        group_step_fp8<MT, NPW>(acc, wv0, sc0, pa, 2 * g);
+        group_step_fp8<MT, NPW>(acc, wv1, sc1, pa, 2 * g + 2);
+      }
+      if (g < groups) {
+        uint4v wv0[NPW];
+        float sc0[NPW];
+        load_g(g, wv0, sc0);
+        group_step_fp8<MT, NPW>(acc, wv0, sc0, pa, 2 * g);
+      }
     }
+  }
+
+  if constexpr (kSk1) {
+    if (n0 < N) {
+      const int m_base = 8 * (lane >> 4);
+      const int n_lane = lane & 15;
+#pragma unroll
+      for (int i = 0; i < MT; ++i) {
+        const int m_tile0 = (mt0 + i) * 16;
+        if (m_tile0 >= M) break;
+        float rsc[8];
+#pragma unroll
+        for (int e_idx = 0; e_idx < 8; ++e_idx) {
+          const int m = m_tile0 + m_base + e_idx;
+          rsc[e_idx] = (m < M) ? (A_scale[m] * 256.0f) : 0.0f;
+        }
+#pragma unroll
+        for (int j = 0; j < NPW; ++j) {
+          const int n = (nt0 + j) * 16 + n_lane;
+          if (n < N) {
+#pragma unroll
+            for (int e_idx = 0; e_idx < 8; ++e_idx) {
+              const int m = m_tile0 + m_base + e_idx;
+              if (m < M) C[(size_t)m * N + n] = __float2bfloat16(acc[j][i][e_idx] * rsc[e_idx]);
+            }
+          }
+        }
+      }
+    }
+    return;
   }
 
   const int ncols = WV * NPW;
@@ -1108,7 +1147,7 @@ __global__ __launch_bounds__(1024) void mxfp8_gemm_fp8_nt_kernel(
   }
 }
 
-template <int MT, int NPW, bool NT>
+template <int MT, int NPW, bool NT, bool kSk1>
 __global__ __launch_bounds__(1024) void mxfp8_gemm_moe_prefill_fp8_kernel(
     const uint8_t* __restrict__ A, const float* __restrict__ A_scale, const uint64_t* __restrict__ wq_ptrs,
     const uint64_t* __restrict__ ws_ptrs, const int32_t* __restrict__ offsets, __hip_bfloat16* __restrict__ C,
@@ -1140,7 +1179,7 @@ __global__ __launch_bounds__(1024) void mxfp8_gemm_moe_prefill_fp8_kernel(
 #pragma unroll
     for (int i = 0; i < MT; i++) acc[j][i] = (v8f)(0.f);
 
-  if (n0 < N) {
+  if (n0 < N && groups > 0) {
     gu1 pa[MT];
 #pragma unroll
     for (int i = 0; i < MT; i++) {
@@ -1157,38 +1196,58 @@ __global__ __launch_bounds__(1024) void mxfp8_gemm_moe_prefill_fp8_kernel(
       pw[j] = (gw4)(const uint4v*)(Wq) + (size_t)(t * (size_t)kpb + kbase / kGroup) * kWave + lane;
       ps[j] = (gub)(Ws) + (size_t)(t * (size_t)kpb + kbase / kGroup) * 16 + (lane & 15);
     }
-    constexpr bool kPair = MT * NPW <= 8;
-    int g = 0;
-    for (; kPair && g + 1 < groups; g += 2) {
-      uint4v wv0[NPW], wv1[NPW];
-      float sc0[NPW], sc1[NPW];
-#pragma unroll
-      for (int j = 0; j < NPW; j++) {
-        const size_t o = (size_t)g * kWave;
-        wv0[j] = NT ? __builtin_nontemporal_load(&pw[j][o]) : pw[j][o];
-        wv1[j] = NT ? __builtin_nontemporal_load(&pw[j][o + kWave]) : pw[j][o + kWave];
-        sc0[j] = e8m0_value_m8(ps[j][(size_t)g * 16]);
-        sc1[j] = e8m0_value_m8(ps[j][(size_t)(g + 1) * 16]);
-      }
-      group_step_fp8<MT, NPW>(acc, wv0, sc0, pa, 2 * g);
-      group_step_fp8<MT, NPW>(acc, wv1, sc1, pa, 2 * g + 2);
-    }
-    auto single = [&](int gg) {
-      uint4v wv0[NPW];
-      float sc0[NPW];
+    auto load_g = [&](int gg, uint4v (&wv)[NPW], float (&sc)[NPW]) __attribute__((always_inline)) {
 #pragma unroll
       for (int j = 0; j < NPW; j++) {
         const size_t o = (size_t)gg * kWave;
-        wv0[j] = NT ? __builtin_nontemporal_load(&pw[j][o]) : pw[j][o];
-        sc0[j] = e8m0_value_m8(ps[j][(size_t)gg * 16]);
+        wv[j] = NT ? __builtin_nontemporal_load(&pw[j][o]) : pw[j][o];
+        sc[j] = e8m0_value_m8(ps[j][(size_t)gg * 16]);
       }
-      group_step_fp8<MT, NPW>(acc, wv0, sc0, pa, 2 * gg);
     };
-    if constexpr (kPair) {
-      if (g < groups) single(g);
-    } else {
-      for (; g < groups; ++g) single(g);
+    uint4v wv_cur[NPW];
+    float sc_cur[NPW];
+    load_g(0, wv_cur, sc_cur);
+    for (int g = 0; g + 1 < groups; ++g) {
+      uint4v wv_nxt[NPW];
+      float sc_nxt[NPW];
+      load_g(g + 1, wv_nxt, sc_nxt);
+      group_step_fp8<MT, NPW>(acc, wv_cur, sc_cur, pa, 2 * g);
+#pragma unroll
+      for (int j = 0; j < NPW; j++) {
+        wv_cur[j] = wv_nxt[j];
+        sc_cur[j] = sc_nxt[j];
+      }
     }
+    group_step_fp8<MT, NPW>(acc, wv_cur, sc_cur, pa, 2 * (groups - 1));
+  }
+
+  if constexpr (kSk1) {
+    if (n0 < N) {
+      const int m_base = 8 * (lane >> 4);
+      const int n_lane = lane & 15;
+#pragma unroll
+      for (int i = 0; i < MT; ++i) {
+        if (i * 16 >= m_rows) break;
+        float rsc[8];
+#pragma unroll
+        for (int e_idx = 0; e_idx < 8; ++e_idx) {
+          const int m = i * 16 + m_base + e_idx;
+          rsc[e_idx] = (m < m_rows) ? (As_p[m] * 256.0f) : 0.0f;
+        }
+#pragma unroll
+        for (int j = 0; j < NPW; ++j) {
+          const int n = (nt0 + j) * 16 + n_lane;
+          if (n < N) {
+#pragma unroll
+            for (int e_idx = 0; e_idx < 8; ++e_idx) {
+              const int m = i * 16 + m_base + e_idx;
+              if (m < m_rows) Cp[(size_t)m * N + n] = __float2bfloat16(acc[j][i][e_idx] * rsc[e_idx]);
+            }
+          }
+        }
+      }
+    }
+    return;
   }
 
   const int ncols = WV * NPW;
@@ -1473,6 +1532,7 @@ void r4dx_quantize_rows_bf16_to_fp8(int64_t x_bf16, int64_t out_fp8, int64_t out
 
 void r4dx_gemm_mxfp8_fp8_nt(int64_t a_fp8, int64_t a_scale_f32, int64_t wq, int64_t ws, int64_t c, int M, int K,
                             int N, int WV, int SK, int MB, int NPW, int NT, int64_t stream) {
+  const size_t smem = (SK == 1) ? 0u : (size_t)WV * NPW * SK * 256 * sizeof(float);
   if (M < 1 || M > kMaxM) Fail("M must be 1.." + std::to_string(kMaxM) + " (got " + std::to_string(M) + ")");
   if (N < 16 || N % 16) Fail("N must be a positive multiple of 16 (got " + std::to_string(N) + ")");
   if (WV < 1 || SK < 1) Fail("WV and SK must be >= 1");
@@ -1481,33 +1541,40 @@ void r4dx_gemm_mxfp8_fp8_nt(int64_t a_fp8, int64_t a_scale_f32, int64_t wq, int6
   if (WV * SK * kWave > 1024) Fail("WV*SK*32 > 1024 threads per block");
   if (MB < 1 || MB > 4) Fail("MB must be 1..4");
   if (NPW != 1 && NPW != 4) Fail("NPW must be 1 or 4");
-  if ((size_t)WV * NPW * SK * 256 * sizeof(float) > 64 * 1024) Fail("LDS WV*NPW*SK KiB > 64");
+  if (smem > 64 * 1024) Fail("LDS WV*NPW*SK KiB > 64");
   if (!a_fp8 || !a_scale_f32 || !wq || !ws || !c) Fail("null pointer");
 
   const int ntiles = N / 16, mtiles = (M + 15) / 16;
   const int ncols = WV * NPW;
   dim3 grid((ntiles + ncols - 1) / ncols, (mtiles + MB - 1) / MB), block(WV * SK * kWave);
-  const size_t smem = (size_t)ncols * SK * 256 * sizeof(float);
   auto Ap = reinterpret_cast<const uint8_t*>(a_fp8);
   auto Asp = reinterpret_cast<const float*>(a_scale_f32);
   auto Wp = reinterpret_cast<const unsigned char*>(wq);
   auto Sp = reinterpret_cast<const unsigned char*>(ws);
   auto Cp = reinterpret_cast<__hip_bfloat16*>(c);
   hipStream_t st = reinterpret_cast<hipStream_t>(stream);
-#define MX8_FP8_LAUNCH(MT, NP, TT)                                                                          \
-  hipLaunchKernelGGL((mxfp8_gemm_fp8_nt_kernel<MT, NP, TT>), grid, block, smem, st, Ap, Asp, Wp, Sp, Cp, M, \
+#define MX8_FP8_LAUNCH(MT, NP, TT, S1)                                                                          \
+  hipLaunchKernelGGL((mxfp8_gemm_fp8_nt_kernel<MT, NP, TT, S1>), grid, block, smem, st, Ap, Asp, Wp, Sp, Cp, M, \
                      K, N, WV, SK)
-#define MX8_FP8_LAUNCH_MB(NP, TT)             \
-  switch (MB) {                               \
-    case 1: MX8_FP8_LAUNCH(1, NP, TT); break; \
-    case 2: MX8_FP8_LAUNCH(2, NP, TT); break; \
-    case 3: MX8_FP8_LAUNCH(3, NP, TT); break; \
-    default: MX8_FP8_LAUNCH(4, NP, TT); break; \
+#define MX8_FP8_LAUNCH_MB(NP, TT, S1)             \
+  switch (MB) {                                   \
+    case 1: MX8_FP8_LAUNCH(1, NP, TT, S1); break; \
+    case 2: MX8_FP8_LAUNCH(2, NP, TT, S1); break; \
+    case 3: MX8_FP8_LAUNCH(3, NP, TT, S1); break; \
+    default: MX8_FP8_LAUNCH(4, NP, TT, S1); break; \
   }
-  if (NPW == 1) {
-    if (NT) { MX8_FP8_LAUNCH_MB(1, true); } else { MX8_FP8_LAUNCH_MB(1, false); }
+  if (SK == 1) {
+    if (NPW == 1) {
+      if (NT) { MX8_FP8_LAUNCH_MB(1, true, true); } else { MX8_FP8_LAUNCH_MB(1, false, true); }
+    } else {
+      if (NT) { MX8_FP8_LAUNCH_MB(4, true, true); } else { MX8_FP8_LAUNCH_MB(4, false, true); }
+    }
   } else {
-    if (NT) { MX8_FP8_LAUNCH_MB(4, true); } else { MX8_FP8_LAUNCH_MB(4, false); }
+    if (NPW == 1) {
+      if (NT) { MX8_FP8_LAUNCH_MB(1, true, false); } else { MX8_FP8_LAUNCH_MB(1, false, false); }
+    } else {
+      if (NT) { MX8_FP8_LAUNCH_MB(4, true, false); } else { MX8_FP8_LAUNCH_MB(4, false, false); }
+    }
   }
 #undef MX8_FP8_LAUNCH_MB
 #undef MX8_FP8_LAUNCH
@@ -1519,9 +1586,10 @@ void r4dx_gemm_mxfp8_fp8_nt(int64_t a_fp8, int64_t a_scale_f32, int64_t wq, int6
 void r4dx_gemm_mxfp8_moe_prefill_fp8_mb(int64_t a_fp8, int64_t a_scale_f32, int64_t wq_ptrs, int64_t ws_ptrs,
                                         int64_t expert_offsets, int64_t c, int n_pairs, int n_experts, int K, int N,
                                         int WV, int SK, int MB, int NPW, int NT, int64_t stream) {
+  const size_t smem = (SK == 1) ? 1024u : (size_t)WV * NPW * SK * 256 * sizeof(float);
   if (n_pairs < 1 || n_pairs > kMaxMoePairs || n_experts < 1 || n_experts > kMaxMoeExperts || N < 16 || N % 16 ||
       WV < 1 || SK < 1 || MB < 1 || MB > 4 || K < 1 || K % (SK * kGroup) || WV * SK * kWave > 1024 ||
-      (NPW != 1 && NPW != 4) || (size_t)WV * NPW * SK * 256 * sizeof(float) > 64 * 1024 || !a_fp8 || !a_scale_f32 ||
+      (NPW != 1 && NPW != 4) || smem > 64 * 1024 || !a_fp8 || !a_scale_f32 ||
       !wq_ptrs || !ws_ptrs || !expert_offsets || !c) {
     FailMoePrefill("r4dx_gemm_mxfp8_moe_prefill_fp8_mb: invalid args");
   }
@@ -1529,7 +1597,6 @@ void r4dx_gemm_mxfp8_moe_prefill_fp8_mb(int64_t a_fp8, int64_t a_scale_f32, int6
   const int max_tiles =
       n_pairs < ((n_pairs + kTileM - 1) / kTileM + n_experts) ? n_pairs : ((n_pairs + kTileM - 1) / kTileM + n_experts);
   dim3 grid((ntiles + ncols - 1) / ncols, max_tiles), block(WV * SK * kWave);
-  const size_t smem = (size_t)ncols * SK * 256 * sizeof(float);
   auto Ap = reinterpret_cast<const uint8_t*>(a_fp8);
   auto Asp = reinterpret_cast<const float*>(a_scale_f32);
   auto Wqp = reinterpret_cast<const uint64_t*>(wq_ptrs);
@@ -1537,20 +1604,28 @@ void r4dx_gemm_mxfp8_moe_prefill_fp8_mb(int64_t a_fp8, int64_t a_scale_f32, int6
   auto Ofp = reinterpret_cast<const int32_t*>(expert_offsets);
   auto Cp = reinterpret_cast<__hip_bfloat16*>(c);
   hipStream_t st = reinterpret_cast<hipStream_t>(stream);
-#define MX8_MOE_FP8_LAUNCH(MT, NP, TT)                                                                               \
-  hipLaunchKernelGGL((mxfp8_gemm_moe_prefill_fp8_kernel<MT, NP, TT>), grid, block, smem, st, Ap, Asp, Wqp, Wsp, Ofp, \
+#define MX8_MOE_FP8_LAUNCH(MT, NP, TT, S1)                                                                               \
+  hipLaunchKernelGGL((mxfp8_gemm_moe_prefill_fp8_kernel<MT, NP, TT, S1>), grid, block, smem, st, Ap, Asp, Wqp, Wsp, Ofp, \
                      Cp, n_pairs, n_experts, K, N, WV, SK)
-#define MX8_MOE_FP8_LAUNCH_MB(NP, TT)             \
-  switch (MB) {                                   \
-    case 1: MX8_MOE_FP8_LAUNCH(1, NP, TT); break; \
-    case 2: MX8_MOE_FP8_LAUNCH(2, NP, TT); break; \
-    case 3: MX8_MOE_FP8_LAUNCH(3, NP, TT); break; \
-    default: MX8_MOE_FP8_LAUNCH(4, NP, TT); break; \
+#define MX8_MOE_FP8_LAUNCH_MB(NP, TT, S1)             \
+  switch (MB) {                                       \
+    case 1: MX8_MOE_FP8_LAUNCH(1, NP, TT, S1); break; \
+    case 2: MX8_MOE_FP8_LAUNCH(2, NP, TT, S1); break; \
+    case 3: MX8_MOE_FP8_LAUNCH(3, NP, TT, S1); break; \
+    default: MX8_MOE_FP8_LAUNCH(4, NP, TT, S1); break; \
   }
-  if (NPW == 1) {
-    if (NT) { MX8_MOE_FP8_LAUNCH_MB(1, true); } else { MX8_MOE_FP8_LAUNCH_MB(1, false); }
+  if (SK == 1) {
+    if (NPW == 1) {
+      if (NT) { MX8_MOE_FP8_LAUNCH_MB(1, true, true); } else { MX8_MOE_FP8_LAUNCH_MB(1, false, true); }
+    } else {
+      if (NT) { MX8_MOE_FP8_LAUNCH_MB(4, true, true); } else { MX8_MOE_FP8_LAUNCH_MB(4, false, true); }
+    }
   } else {
-    if (NT) { MX8_MOE_FP8_LAUNCH_MB(4, true); } else { MX8_MOE_FP8_LAUNCH_MB(4, false); }
+    if (NPW == 1) {
+      if (NT) { MX8_MOE_FP8_LAUNCH_MB(1, true, false); } else { MX8_MOE_FP8_LAUNCH_MB(1, false, false); }
+    } else {
+      if (NT) { MX8_MOE_FP8_LAUNCH_MB(4, true, false); } else { MX8_MOE_FP8_LAUNCH_MB(4, false, false); }
+    }
   }
 #undef MX8_MOE_FP8_LAUNCH_MB
 #undef MX8_MOE_FP8_LAUNCH

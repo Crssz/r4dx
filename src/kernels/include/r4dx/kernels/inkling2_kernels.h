@@ -255,6 +255,7 @@ struct R4dxInkling2AttnFusedArgs {
   int64_t kv_fp8_scratch;   // optional dense [n_kv, kv_heads, 2, 128] uint8 pre-quantized K/V (0 = use paged kv)
   int64_t kv_fp8_scale;     // optional dense [n_kv, kv_heads, 2] fp32 per-(k, kv_head) K/V scales
   int kv_fp8_k0;            // starting global key position corresponding to index 0 of kv_fp8_scratch
+  int kv_identity_table;    // 1 = block_table[b] == b (skip block_table loads); 0 = read block_table
 };
 int r4dx_inkling2_attn_fused_bf16kv(const R4dxInkling2AttnFusedArgs* a, int64_t stream);
 
@@ -452,6 +453,11 @@ void r4dx_inkling2_kv_paged_to_fp8_scaled(int64_t kv_bf16, int64_t block_table, 
                                           int64_t kv_block_stride, int64_t kv_head_stride, int k_begin, int k_end,
                                           int kv_heads, int64_t kv_fp8_out, int64_t kv_scale_out, int64_t stream);
 
+// Stage paged unscaled FP8 KV slice [k_begin, k_end) into dense contiguous [n_kv, kv_heads, 256] FP8 scratch.
+void r4dx_inkling2_kv_fp8_paged_to_flat(int64_t kv_fp8, int64_t block_table, int block_size,
+                                        int64_t kv_block_stride, int64_t kv_head_stride, int k_begin, int k_end,
+                                        int kv_heads, int kv_identity_table, int64_t kv_fp8_out, int64_t stream);
+
 // AttnRes prenorm + RMSNorm -> optional bf16 + optional dynamic FP8 (scale ceiling 1/256).
 void r4dx_inkling2_attnres_prenorm_fp8_f32(const int64_t* states, const int64_t* inv_rms, int n_states,
                                            int64_t queries, int nq, int64_t out, int64_t norm_weight, int64_t out_bf16,
@@ -464,6 +470,21 @@ void r4dx_inkling2_rmsnorm3_f32in_bf16_fp8(int64_t x_all, int64_t w0, int64_t w1
                                            int T, int H, float eps, int64_t stream);
 void r4dx_inkling2_rmsnorm_f32in_bf16_fp8(int64_t x, int64_t w, int64_t out_bf16, int64_t out_fp8, int64_t out_sc,
                                           int T, int H, float eps, int64_t stream);
+
+// Fast BF16-x-BF16 WMMA MsgGate apply (single BF16 g pass -> BF16 output) & BF16-in RMSNorm -> bf16 + FP8.
+void r4dx_inkling2_msg_gate_apply3_bf16w_bf16_fast(int64_t x, int64_t x_gate_stride, int64_t m_all, int64_t g_all,
+                                                  int64_t forget0, int64_t forget1, int64_t forget2, int64_t gain0,
+                                                  int64_t gain1, int64_t gain2, int64_t out_all_bf16, int T, int H,
+                                                  int R, int64_t stream);
+void r4dx_inkling2_msg_gate_apply_bf16w_bf16_fast(int64_t x, int64_t m, int64_t g, int64_t forget, int64_t gain,
+                                                 int64_t out_bf16, int T, int H, int R, int64_t stream);
+void r4dx_inkling2_rmsnorm3_bf16in_bf16_fp8(int64_t x_all_bf16, int64_t w0, int64_t w1, int64_t w2,
+                                            int64_t out_bf16_0, int64_t out_bf16_1, int64_t out_bf16_2,
+                                            int64_t out_fp8_0, int64_t out_fp8_1, int64_t out_fp8_2, int64_t out_sc_0,
+                                            int64_t out_sc_1, int64_t out_sc_2, int T, int H, float eps,
+                                            int64_t stream);
+void r4dx_inkling2_rmsnorm_bf16in_bf16_fp8(int64_t x_bf16, int64_t w, int64_t out_bf16, int64_t out_fp8,
+                                           int64_t out_sc, int T, int H, float eps, int64_t stream);
 
 // Strided sigmoid-gate multiply -> dynamic FP8 (scale ceiling 1/256).
 void r4dx_inkling2_sigmoid_gate_mul_strided_fp8(int64_t o, int64_t g, int64_t g_row_stride, int64_t out_fp8,

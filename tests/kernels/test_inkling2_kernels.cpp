@@ -761,6 +761,23 @@ void TestFusedAttention() {
     std::snprintf(buf, sizeof(buf), "fused_attn fp8_wmma kv_scratch ctx %d q_len %d win %d bit-exact", c.ctx,
                   c.q_len, c.window);
     Check(rc_s == 0 && got_s == got_bfkv, buf);
+
+    // 4) Unscaled FP8 KV flat staging matches direct paged FP8 KV attention bit-for-bit
+    r4dx_inkling2_kv_fp8_paged_to_flat(P(kvd8.data()), P(td.data()), bs, blk_stride, head_stride, k_begin, c.ctx, kvh,
+                                       0, P(kv_fp8_s.data()), 0);
+    R4dxInkling2AttnFusedArgs af_f8s = af;
+    af_f8s.kv = P(kvd8.data());
+    af_f8s.kv_fp8 = 1;
+    af_f8s.fp8_wmma = 1;
+    af_f8s.out = P(o_fp8.data());
+    af_f8s.kv_fp8_scratch = P(kv_fp8_s.data());
+    af_f8s.kv_fp8_scale = 0;
+    af_f8s.kv_fp8_k0 = k_begin;
+    const int rc_f8s = r4dx_inkling2_attn_fused_bf16kv(&af_f8s, 0);
+    const std::vector<float> got_f8s = HostBf16(o_fp8, static_cast<size_t>(c.q_len * qh * d));
+    std::snprintf(buf, sizeof(buf), "fused_attn fp8_wmma kv_fp8_flat ctx %d q_len %d win %d bit-exact", c.ctx,
+                  c.q_len, c.window);
+    Check(rc_f8s == 0 && got_f8s == got_f8kv, buf);
   }
   g_rng = saved_rng;
   R4dxInkling2AttnFusedArgs bad{};
@@ -1623,6 +1640,95 @@ void TestSpeedupKernels() {
         Check(rel < 0.08, "sigmoid_gate_mul_strided_fp8 T=" + std::to_string(T) + " n=" + std::to_string(rn) +
                               " rel=" + std::to_string(rel));
       }
+    }
+    {
+      auto l2_rel = [](const std::vector<float>& got, const std::vector<float>& want) {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+          const double d = static_cast<double>(got[i]) - want[i];
+          num += d * d;
+          den += static_cast<double>(want[i]) * want[i];
+        }
+        return std::sqrt(num / std::max(den, 1e-12));
+      };
+      // TP=2 wave-per-row SwiGLU FP8 path (inter = 576)
+      {
+        const int rows = 137, inter_tp2 = 576;
+        const std::vector<uint16_t> gu576 = ToBf16(Rand(rows * 2 * inter_tp2, 1.5f));
+        DeviceBuffer<uint16_t> dgu576 = Dev(gu576), dsw576_ref(rows * inter_tp2);
+        DeviceBuffer<uint8_t> dsw576_fp8(rows * inter_tp2);
+        DeviceBuffer<float> dsw576_sc(rows);
+        r4dx_inkling2_swiglu_softcap_bf16(P(dgu576.data()), P(dsw576_ref.data()), rows, inter_tp2, 2 * inter_tp2, 0);
+        r4dx_inkling2_swiglu_softcap_fp8(P(dgu576.data()), P(dsw576_fp8.data()), P(dsw576_sc.data()), rows, inter_tp2,
+                                         2 * inter_tp2, 0);
+        const std::vector<float> sw576_ref = HostBf16(dsw576_ref, rows * inter_tp2);
+        const std::vector<float> sw576_dq = dequant_fp8(Host(dsw576_fp8, rows * inter_tp2), Host(dsw576_sc, rows),
+                                                        rows, inter_tp2);
+        const double rel576 = RelErr(sw576_dq, sw576_ref, 0.25);
+        Check(rel576 < 0.08, "swiglu_softcap_fp8 rows=137 inter=576 wave (rel=" + std::to_string(rel576) + ")");
+      }
+      // msg_gate_apply{,3}_bf16w_bf16_fast + rmsnorm{,3}_bf16in_bf16_fp8 (T=137, H=256, R=64)
+      const int T = 137, H = 256, R = 64;
+      const float eps = 1e-6f;
+      DeviceBuffer<float> dx = Dev(Rand(3 * T * H, 0.5f)), dm = Dev(Rand(3 * T * H, 0.5f)),
+                          dg = Dev(Rand(3 * T * R, 0.5f));
+      std::array<DeviceBuffer<uint16_t>, 3> dfg{Dev(ToBf16(Rand(H * R, 0.2f))), Dev(ToBf16(Rand(H * R, 0.2f))),
+                                                Dev(ToBf16(Rand(H * R, 0.2f)))};
+      std::array<DeviceBuffer<uint16_t>, 3> dgn{Dev(ToBf16(Rand(H * R, 0.2f))), Dev(ToBf16(Rand(H * R, 0.2f))),
+                                                Dev(ToBf16(Rand(H * R, 0.2f)))};
+      std::array<DeviceBuffer<uint16_t>, 3> dnw{Dev(ToBf16(Rand(H, 1.0f))), Dev(ToBf16(Rand(H, 1.0f))),
+                                                Dev(ToBf16(Rand(H, 1.0f)))};
+      DeviceBuffer<float> tmp_f32(3 * T * H);
+      DeviceBuffer<uint16_t> tmp_bf16(3 * T * H);
+      r4dx_inkling2_msg_gate_apply3_bf16w_f32(P(dx.data()), T * H, P(dm.data()), P(dg.data()), P(dfg[0].data()),
+                                              P(dfg[1].data()), P(dfg[2].data()), P(dgn[0].data()), P(dgn[1].data()),
+                                              P(dgn[2].data()), P(tmp_f32.data()), T, H, R, 0);
+      r4dx_inkling2_msg_gate_apply3_bf16w_bf16_fast(
+          P(dx.data()), T * H, P(dm.data()), P(dg.data()), P(dfg[0].data()), P(dfg[1].data()), P(dfg[2].data()),
+          P(dgn[0].data()), P(dgn[1].data()), P(dgn[2].data()), P(tmp_bf16.data()), T, H, R, 0);
+      // Direct check on tmp_bf16 vs tmp_f32 before RMSNorm amplification:
+      const double tmp_l2 = l2_rel(HostBf16(tmp_bf16, 3 * T * H), Host(tmp_f32, 3 * T * H));
+      DeviceBuffer<uint16_t> rbf0(T * H), rbf1(T * H), rbf2(T * H), fbf0(T * H), fbf1(T * H), fbf2(T * H);
+      DeviceBuffer<uint8_t> rf0(T * H), rf1(T * H), rf2(T * H), ff0(T * H), ff1(T * H), ff2(T * H);
+      DeviceBuffer<float> rsc0(T), rsc1(T), rsc2(T), fsc0(T), fsc1(T), fsc2(T);
+      r4dx_inkling2_rmsnorm3_f32in_bf16_fp8(P(tmp_f32.data()), P(dnw[0].data()), P(dnw[1].data()), P(dnw[2].data()),
+                                            P(rbf0.data()), P(rbf1.data()), P(rbf2.data()), P(rf0.data()),
+                                            P(rf1.data()), P(rf2.data()), P(rsc0.data()), P(rsc1.data()),
+                                            P(rsc2.data()), T, H, eps, 0);
+      r4dx_inkling2_rmsnorm3_bf16in_bf16_fp8(P(tmp_bf16.data()), P(dnw[0].data()), P(dnw[1].data()), P(dnw[2].data()),
+                                             P(fbf0.data()), P(fbf1.data()), P(fbf2.data()), P(ff0.data()),
+                                             P(ff1.data()), P(ff2.data()), P(fsc0.data()), P(fsc1.data()),
+                                             P(fsc2.data()), T, H, eps, 0);
+      const std::vector<float> rb0 = HostBf16(rbf0, T * H), rb1 = HostBf16(rbf1, T * H), rb2 = HostBf16(rbf2, T * H);
+      const std::vector<float> fb0 = HostBf16(fbf0, T * H), fb1 = HostBf16(fbf1, T * H), fb2 = HostBf16(fbf2, T * H);
+      const double b_l2 = std::max({l2_rel(fb0, rb0), l2_rel(fb1, rb1), l2_rel(fb2, rb2)});
+      const double f_l2 = std::max({
+          l2_rel(dequant_fp8(Host(ff0, T * H), Host(fsc0, T), T, H), rb0),
+          l2_rel(dequant_fp8(Host(ff1, T * H), Host(fsc1, T), T, H), rb1),
+          l2_rel(dequant_fp8(Host(ff2, T * H), Host(fsc2, T), T, H), rb2),
+      });
+      Check(tmp_l2 < 0.01 && b_l2 < 0.01 && f_l2 < 0.04,
+            "msg_gate3 + rmsnorm3 fast bf16->fp8 (tmp_l2=" + std::to_string(tmp_l2) +
+                ", b_l2=" + std::to_string(b_l2) + ", f_l2=" + std::to_string(f_l2) + ")");
+
+      // Single-gate MLP path
+      DeviceBuffer<uint16_t> sbf_out(T * H), sbf_ref(T * H), sfbf(T * H);
+      DeviceBuffer<uint8_t> sf8(T * H);
+      DeviceBuffer<float> sf32_out(T * H), ssc(T);
+      r4dx_inkling2_msg_gate_apply_bf16w_f32(P(dx.data()), P(dm.data()), P(dg.data()), 0, P(dfg[0].data()),
+                                             P(dgn[0].data()), P(sf32_out.data()), T, H, R, 0);
+      r4dx_inkling2_msg_gate_apply_bf16w_bf16_fast(P(dx.data()), P(dm.data()), P(dg.data()), P(dfg[0].data()),
+                                                   P(dgn[0].data()), P(sbf_out.data()), T, H, R, 0);
+      r4dx_rmsnorm_plain_f32in_bf16(P(sf32_out.data()), P(dnw[0].data()), P(sbf_ref.data()), T, H, eps, 0);
+      r4dx_inkling2_rmsnorm_bf16in_bf16_fp8(P(sbf_out.data()), P(dnw[0].data()), P(sfbf.data()), P(sf8.data()),
+                                            P(ssc.data()), T, H, eps, 0);
+      const std::vector<float> sref = HostBf16(sbf_ref, T * H);
+      const double stmp_l2 = l2_rel(HostBf16(sbf_out, T * H), Host(sf32_out, T * H));
+      const double sb_l2 = l2_rel(HostBf16(sfbf, T * H), sref);
+      const double sf_l2 = l2_rel(dequant_fp8(Host(sf8, T * H), Host(ssc, T), T, H), sref);
+      Check(stmp_l2 < 0.01 && sb_l2 < 0.01 && sf_l2 < 0.04,
+            "msg_gate1 + rmsnorm fast bf16->fp8 (tmp_l2=" + std::to_string(stmp_l2) +
+                ", b_l2=" + std::to_string(sb_l2) + ", f_l2=" + std::to_string(sf_l2) + ")");
     }
     g_rng = saved_rng_fp8;
   }

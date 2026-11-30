@@ -911,10 +911,18 @@ void TestFp8WmmaGemms(std::mt19937& rng) {
                        g.NPW, g.NT, 0);
     r4dx_gemm_mxfp8_fp8_nt(P(afp8_d.data()), P(asc_d.data()), P(p.wq.data()), P(p.ws.data()), P(c_fp8.data()), s.M,
                            s.K, s.N, g.WV, g.SK, 4, g.NPW, g.NT, 0);
+    DeviceBuffer<uint16_t> c_sk1_mb1(static_cast<size_t>(s.M) * s.N), c_sk1_mb4(static_cast<size_t>(s.M) * s.N);
+    r4dx_gemm_mxfp8_fp8_nt(P(afp8_d.data()), P(asc_d.data()), P(p.wq.data()), P(p.ws.data()), P(c_sk1_mb1.data()),
+                           s.M, s.K, s.N, 2, 1, 1, 4, 0, 0);
+    r4dx_gemm_mxfp8_fp8_nt(P(afp8_d.data()), P(asc_d.data()), P(p.wq.data()), P(p.ws.data()), P(c_sk1_mb4.data()),
+                           s.M, s.K, s.N, 2, 1, 4, 4, 0, 0);
     R4DX_HIP_CHECK(hipDeviceSynchronize());
-    const double rel = l2_rel(c_fp8.CopyToHost(), c_ref.CopyToHost());
-    Check(rel < 0.05, std::string("mxfp8_fp8_nt ") + s.name + " M=" + std::to_string(s.M) +
-                          " rel=" + std::to_string(rel));
+    const auto ref_h = c_ref.CopyToHost();
+    const double rel = l2_rel(c_fp8.CopyToHost(), ref_h);
+    const double rel_sk1 = l2_rel(c_sk1_mb1.CopyToHost(), ref_h);
+    Check(rel < 0.05 && rel_sk1 < 0.05 && c_sk1_mb1.CopyToHost() == c_sk1_mb4.CopyToHost(),
+          std::string("mxfp8_fp8_nt ") + s.name + " M=" + std::to_string(s.M) + " rel=" + std::to_string(rel) +
+              " sk1_rel=" + std::to_string(rel_sk1));
   }
 
   // Grouped MXFP8 MoE FP8 WMMA prefill (MB = 1 and MB = 4 bit-exact)
@@ -957,10 +965,19 @@ void TestFp8WmmaGemms(std::mt19937& rng) {
   r4dx_gemm_mxfp8_moe_prefill_fp8_mb(P(afp8_d.data()), P(asc_d.data()), P(wq_ptrs.data()), P(ws_ptrs.data()),
                                      P(off_d.data()), P(c_mb4.data()), n_pairs, n_experts, K, N, g.WV, g.SK, 4, g.NPW,
                                      g.NT, 0);
+  DeviceBuffer<uint16_t> c_sk1_mb1(static_cast<size_t>(n_pairs) * N), c_sk1_mb4(static_cast<size_t>(n_pairs) * N);
+  r4dx_gemm_mxfp8_moe_prefill_fp8_mb(P(afp8_d.data()), P(asc_d.data()), P(wq_ptrs.data()), P(ws_ptrs.data()),
+                                     P(off_d.data()), P(c_sk1_mb1.data()), n_pairs, n_experts, K, N, 2, 1, 1, 4, 0, 0);
+  r4dx_gemm_mxfp8_moe_prefill_fp8_mb(P(afp8_d.data()), P(asc_d.data()), P(wq_ptrs.data()), P(ws_ptrs.data()),
+                                     P(off_d.data()), P(c_sk1_mb4.data()), n_pairs, n_experts, K, N, 2, 1, 4, 4, 0, 0);
   R4DX_HIP_CHECK(hipDeviceSynchronize());
   const auto got1 = c_mb1.CopyToHost(), got4 = c_mb4.CopyToHost();
-  const double rel = l2_rel(got1, c_ref.CopyToHost());
-  Check(rel < 0.05 && got1 == got4, "mxfp8_moe_prefill_fp8 mb=1/4 rel=" + std::to_string(rel));
+  const auto got_sk1_1 = c_sk1_mb1.CopyToHost(), got_sk1_4 = c_sk1_mb4.CopyToHost();
+  const auto ref_moe = c_ref.CopyToHost();
+  const double rel = l2_rel(got1, ref_moe);
+  const double rel_sk1 = l2_rel(got_sk1_1, ref_moe);
+  Check(rel < 0.05 && got1 == got4 && rel_sk1 < 0.05 && got_sk1_1 == got_sk1_4,
+        "mxfp8_moe_prefill_fp8 mb=1/4 rel=" + std::to_string(rel) + " sk1_rel=" + std::to_string(rel_sk1));
 }
 
 }  // namespace

@@ -96,6 +96,16 @@ LinearTuning PickNvfp4MoeTuning(int64_t N, int64_t K, int64_t M, bool is_down) {
     return t;
 }
 
+constexpr size_t kMaxFp8FlatScratchBytes = 64ull * 1024 * 1024;
+
+LinearTuning PickMxfp8Fp8PrefillTuning(int64_t N, int64_t K, int64_t M) {
+    if (M >= 64 && N >= 64 && (N % 64) == 0 && (K % 32) == 0) {
+        return LinearTuning{/*WV=*/((N % 128) == 0 ? 2 : 1), /*SK=*/1, /*MB=*/4, /*NPW=*/4,
+                            /*NT=*/0};
+    }
+    return PickTuning(Layout::kMxfp8, N, K, std::min<int64_t>(M, 64));
+}
+
 int64_t MoeDecodeMaxT() {
     static const int64_t v = []() -> int64_t {
         const char* e = std::getenv("R4DX_INK_MOE_DECODE_MAX_T");
@@ -627,9 +637,18 @@ Inkling2Model Inkling2Model::Load(const Inkling2ModelOptions& opts) {
     for (int64_t l = 0; l < cfg.num_hidden_layers; ++l) {
         max_rel_ext = std::max(max_rel_ext, cfg.RelExtent(l));
     }
+    const size_t sw_bytes =
+        static_cast<size_t>(std::min<int64_t>(m.max_ctx_, cfg.sliding_window + rows)) *
+        static_cast<size_t>(kvl) * static_cast<size_t>(2 * hd + 8);
+    const size_t full_flat_bytes =
+        std::min<size_t>(static_cast<size_t>(m.max_ctx_) * static_cast<size_t>(kvl * 2 * hd),
+                         kMaxFp8FlatScratchBytes);
     const size_t kv_fp8_scratch_bytes =
         AttnFp8WmmaEnabled()
-            ? static_cast<size_t>(m.max_ctx_) * static_cast<size_t>(kvl) * static_cast<size_t>(2 * hd + 8)
+            ? (want_kv_fp8
+                   ? std::max(sw_bytes, full_flat_bytes)
+                   : static_cast<size_t>(m.max_ctx_) * static_cast<size_t>(kvl) *
+                         static_cast<size_t>(2 * hd + 8))
             : 0;
     const size_t attn_peak =
         static_cast<size_t>(rows) *
@@ -781,7 +800,7 @@ void Inkling2Model::LinFp8(const QuantLinear& w, const uint8_t* x_fp8, const flo
     const int64_t s = P(stream_.get());
     for (int64_t m0 = 0; m0 < M; m0 += kMxfp8ChunkM) {
         const int m = static_cast<int>(std::min(kMxfp8ChunkM, M - m0));
-        const LinearTuning t = PickTuning(Layout::kMxfp8, w.N, w.K, std::min<int64_t>(m, 64));
+        const LinearTuning t = PickMxfp8Fp8PrefillTuning(w.N, w.K, m);
         r4dx_gemm_mxfp8_fp8_nt(P(x_fp8 + m0 * w.K), P(x_sc + m0), P(w.mx_wq.data()),
                                P(w.mx_ws.data()), P(y + m0 * w.N), m, static_cast<int>(w.K),
                                static_cast<int>(w.N), t.WV, t.SK, t.MB, t.NPW, t.NT, s);
@@ -818,33 +837,55 @@ void Inkling2Model::MsgGate3AttnNormBf16(const Inkling2LayerWeights& w, const fl
     const float eps = static_cast<float>(cfg.rms_norm_eps);
     const int64_t x_stride = (w.full && w.n_attn_queries == 3) ? (T * H) : 0;
     const size_t arena_mark = arena_.Mark();
+    const bool fast_bf16_msg =
+        xq_fp8 != nullptr && xq_sc != nullptr && xk_fp8 != nullptr && xk_sc != nullptr &&
+        xv_fp8 != nullptr && xv_sc != nullptr && T >= 16 && (H % 16) == 0 && (R % 16) == 0 &&
+        R <= 64 &&
+        ((P(w.msg[0].forget.data()) | P(w.msg[1].forget.data()) | P(w.msg[2].forget.data()) |
+          P(w.msg[0].gain.data()) | P(w.msg[1].gain.data()) | P(w.msg[2].gain.data())) &
+         7) == 0;
     uint16_t* cat = arena_.Alloc<uint16_t>(static_cast<size_t>(3 * T * 2 * H), 16);
     float* gv = arena_.Alloc<float>(static_cast<size_t>(3 * T * R), 16);
-    float* tmp = arena_.Alloc<float>(static_cast<size_t>(3 * T * H), 16);
     r4dx_inkling2_msg_gate_prep3_bf16(P(a_src), x_stride, P(m_all), P(cat), static_cast<int>(T),
                                       static_cast<int>(H), eps, s);
     r4dx_inkling2_dense3_bf16(P(cat), P(w.msg[0].down.data()), P(w.msg[1].down.data()),
                               P(w.msg[2].down.data()), P(gv), static_cast<int>(T),
                               static_cast<int>(R), static_cast<int>(2 * H), s);
-    r4dx_inkling2_msg_gate_apply3_bf16w_f32(
-        P(a_src), x_stride, P(m_all), P(gv), P(w.msg[0].forget.data()), P(w.msg[1].forget.data()),
-        P(w.msg[2].forget.data()), P(w.msg[0].gain.data()), P(w.msg[1].gain.data()),
-        P(w.msg[2].gain.data()), P(tmp), static_cast<int>(T), static_cast<int>(H),
-        static_cast<int>(R), s);
     const uint16_t* nw0 = w.full ? w.q_norm.data() : w.attn_norm.data();
     const uint16_t* nw1 = w.full ? w.k_norm.data() : w.attn_norm.data();
     const uint16_t* nw2 = w.full ? w.v_norm.data() : w.attn_norm.data();
-    if (xq_fp8 != nullptr && xq_sc != nullptr && xk_fp8 != nullptr && xk_sc != nullptr &&
-        xv_fp8 != nullptr && xv_sc != nullptr) {
+    if (fast_bf16_msg) {
+        uint16_t* tmp_bf16 = arena_.Alloc<uint16_t>(static_cast<size_t>(3 * T * H), 16);
+        r4dx_inkling2_msg_gate_apply3_bf16w_bf16_fast(
+            P(a_src), x_stride, P(m_all), P(gv), P(w.msg[0].forget.data()), P(w.msg[1].forget.data()),
+            P(w.msg[2].forget.data()), P(w.msg[0].gain.data()), P(w.msg[1].gain.data()),
+            P(w.msg[2].gain.data()), P(tmp_bf16), static_cast<int>(T), static_cast<int>(H),
+            static_cast<int>(R), s);
         const int64_t xk_bf16 = w.full ? P(xk) : 0;
         const int64_t xv_bf16 = w.full ? P(xv) : 0;
-        r4dx_inkling2_rmsnorm3_f32in_bf16_fp8(P(tmp), P(nw0), P(nw1), P(nw2), P(xq), xk_bf16,
-                                              xv_bf16, P(xq_fp8), P(xk_fp8), P(xv_fp8), P(xq_sc),
-                                              P(xk_sc), P(xv_sc), static_cast<int>(T),
-                                              static_cast<int>(H), eps, s);
+        r4dx_inkling2_rmsnorm3_bf16in_bf16_fp8(
+            P(tmp_bf16), P(nw0), P(nw1), P(nw2), P(xq), xk_bf16, xv_bf16, P(xq_fp8), P(xk_fp8),
+            P(xv_fp8), P(xq_sc), P(xk_sc), P(xv_sc), static_cast<int>(T), static_cast<int>(H), eps,
+            s);
     } else {
-        r4dx_inkling2_rmsnorm3_f32in_bf16(P(tmp), P(nw0), P(nw1), P(nw2), P(xq), P(xk), P(xv),
-                                          static_cast<int>(T), static_cast<int>(H), eps, s);
+        float* tmp = arena_.Alloc<float>(static_cast<size_t>(3 * T * H), 16);
+        r4dx_inkling2_msg_gate_apply3_bf16w_f32(
+            P(a_src), x_stride, P(m_all), P(gv), P(w.msg[0].forget.data()), P(w.msg[1].forget.data()),
+            P(w.msg[2].forget.data()), P(w.msg[0].gain.data()), P(w.msg[1].gain.data()),
+            P(w.msg[2].gain.data()), P(tmp), static_cast<int>(T), static_cast<int>(H),
+            static_cast<int>(R), s);
+        if (xq_fp8 != nullptr && xq_sc != nullptr && xk_fp8 != nullptr && xk_sc != nullptr &&
+            xv_fp8 != nullptr && xv_sc != nullptr) {
+            const int64_t xk_bf16 = w.full ? P(xk) : 0;
+            const int64_t xv_bf16 = w.full ? P(xv) : 0;
+            r4dx_inkling2_rmsnorm3_f32in_bf16_fp8(P(tmp), P(nw0), P(nw1), P(nw2), P(xq), xk_bf16,
+                                                  xv_bf16, P(xq_fp8), P(xk_fp8), P(xv_fp8), P(xq_sc),
+                                                  P(xk_sc), P(xv_sc), static_cast<int>(T),
+                                                  static_cast<int>(H), eps, s);
+        } else {
+            r4dx_inkling2_rmsnorm3_f32in_bf16(P(tmp), P(nw0), P(nw1), P(nw2), P(xq), P(xk), P(xv),
+                                              static_cast<int>(T), static_cast<int>(H), eps, s);
+        }
     }
     arena_.Rewind(arena_mark);
 }
@@ -1173,21 +1214,35 @@ void Inkling2Model::Attention(const Inkling2Visit& v, const uint16_t* xq, const 
             uint8_t* kv_fp8_s = nullptr;
             float* kv_sc_s = nullptr;
             int kv_k0 = 0;
-            if (AttnFp8WmmaEnabled() && T > 16 && !use_pos_dev && !slot_fp8 && hd == 128 &&
-                drel <= 16) {
+            if (AttnFp8WmmaEnabled() && T > 16 && !use_pos_dev && hd == 128 && drel <= 16) {
                 const int64_t win = cfg.Window(v.layer);
                 const int64_t k_begin = (win > 0) ? std::max<int64_t>(0, pos0 - win + 1) : 0;
                 const int64_t k_end = pos0 + T;
                 const int64_t n_kv = k_end - k_begin;
                 if (n_kv > 0) {
-                    kv_fp8_s = arena_.Alloc<uint8_t>(static_cast<size_t>(n_kv * kvl * 2 * hd), 16);
-                    kv_sc_s = arena_.Alloc<float>(static_cast<size_t>(n_kv * kvl * 2), 16);
-                    kv_k0 = static_cast<int>(k_begin);
-                    r4dx_inkling2_kv_paged_to_fp8_scaled(kv_ptr, P(table), bs, kvl * bs * 2 * hd,
-                                                         static_cast<int64_t>(bs) * 2 * hd, kv_k0,
-                                                         static_cast<int>(k_end),
-                                                         static_cast<int>(kvl), P(kv_fp8_s),
-                                                         P(kv_sc_s), s);
+                    if (!slot_fp8) {
+                        kv_fp8_s =
+                            arena_.Alloc<uint8_t>(static_cast<size_t>(n_kv * kvl * 2 * hd), 16);
+                        kv_sc_s = arena_.Alloc<float>(static_cast<size_t>(n_kv * kvl * 2), 16);
+                        kv_k0 = static_cast<int>(k_begin);
+                        r4dx_inkling2_kv_paged_to_fp8_scaled(kv_ptr, P(table), bs,
+                                                             kvl * bs * 2 * hd,
+                                                             static_cast<int64_t>(bs) * 2 * hd,
+                                                             kv_k0, static_cast<int>(k_end),
+                                                             static_cast<int>(kvl), P(kv_fp8_s),
+                                                             P(kv_sc_s), s);
+                    } else {
+                        const size_t flat_bytes =
+                            static_cast<size_t>(n_kv) * static_cast<size_t>(kvl * 2 * hd);
+                        if (flat_bytes <= kMaxFp8FlatScratchBytes) {
+                            kv_fp8_s = arena_.Alloc<uint8_t>(flat_bytes, 16);
+                            kv_k0 = static_cast<int>(k_begin);
+                            r4dx_inkling2_kv_fp8_paged_to_flat(
+                                kv_ptr, P(table), bs, kvl * bs * 2 * hd,
+                                static_cast<int64_t>(bs) * 2 * hd, kv_k0, static_cast<int>(k_end),
+                                static_cast<int>(kvl), full ? 1 : 0, P(kv_fp8_s), s);
+                        }
+                    }
                 }
             }
             R4dxInkling2AttnFusedArgs af{};
@@ -1220,6 +1275,7 @@ void Inkling2Model::Attention(const Inkling2Visit& v, const uint16_t* xq, const 
             af.kv_fp8_scratch = P(kv_fp8_s);
             af.kv_fp8_scale = P(kv_sc_s);
             af.kv_fp8_k0 = kv_k0;
+            af.kv_identity_table = full ? 1 : 0;
             const int rc = r4dx_inkling2_attn_fused_bf16kv(&af, s);
             if (rc != 0)
                 throw std::runtime_error(
@@ -1528,8 +1584,12 @@ void Inkling2Model::Moe(int64_t layer, const uint16_t* x, uint16_t* out, int64_t
             float* act_sc = use_fp8_moe ? arena_.Alloc<float>(static_cast<size_t>(Pn), 16) : nullptr;
             const int64_t m_tune = std::min<int64_t>(T, 64);
             const LinearTuning t_gu =
-                PickTuning(Layout::kMxfp8, w.gate_up[0].N, w.gate_up[0].K, m_tune);
-            const LinearTuning t_dn = PickTuning(Layout::kMxfp8, w.down[0].N, w.down[0].K, m_tune);
+                use_fp8_moe
+                    ? PickMxfp8Fp8PrefillTuning(w.gate_up[0].N, w.gate_up[0].K, T)
+                    : PickTuning(Layout::kMxfp8, w.gate_up[0].N, w.gate_up[0].K, m_tune);
+            const LinearTuning t_dn =
+                use_fp8_moe ? PickMxfp8Fp8PrefillTuning(w.down[0].N, w.down[0].K, T)
+                            : PickTuning(Layout::kMxfp8, w.down[0].N, w.down[0].K, m_tune);
             const int moe_mb = PickMoePrefillMb(Pn, E);
             ProfiledCall(prof, sr, "gemm:moe.gate_up", [&] {
                 if (use_fp8_moe) {
@@ -1787,6 +1847,25 @@ void Inkling2Model::RunVisit(const Inkling2Visit& v, Chunk& c, int64_t T, SpanAc
         float* y = arena_.Alloc<float>(n, 16);
         r4dx_inkling2_attnres_prenorm_f32(st_ptrs, st_inv, n_st, P(w.mlp_query.data()), 1, P(y), 0,
                                           0, static_cast<int>(T), static_cast<int>(H), eps, s);
+        const int64_t R = cfg.gate_rank;
+        if (use_fp8_gemm && T >= 16 && (H % 16) == 0 && (R % 16) == 0 && R <= 64 &&
+            ((P(w.msg[3].forget.data()) | P(w.msg[3].gain.data())) & 7) == 0) {
+            uint16_t* cat = arena_.Alloc<uint16_t>(static_cast<size_t>(T * 2 * H), 16);
+            float* gv = arena_.Alloc<float>(static_cast<size_t>(T * R), 16);
+            uint16_t* y2_bf16 = arena_.Alloc<uint16_t>(n, 16);
+            r4dx_inkling2_msg_gate_prep_bf16(P(y), P(msg(3)), P(cat), static_cast<int>(T),
+                                             static_cast<int>(H), eps, s);
+            r4dx_inkling2_dense_bf16(P(cat), 2 * H, P(w.msg[3].down.data()), P(gv), 0, R,
+                                     static_cast<int>(T), static_cast<int>(R),
+                                     static_cast<int>(2 * H), s);
+            r4dx_inkling2_msg_gate_apply_bf16w_bf16_fast(
+                P(y), P(msg(3)), P(gv), P(w.msg[3].forget.data()), P(w.msg[3].gain.data()),
+                P(y2_bf16), static_cast<int>(T), static_cast<int>(H), static_cast<int>(R), s);
+            r4dx_inkling2_rmsnorm_bf16in_bf16_fp8(P(y2_bf16), P(w.mlp_norm.data()), P(xm),
+                                                  P(xm_fp8), P(xm_sc), static_cast<int>(T),
+                                                  static_cast<int>(H), eps, s);
+            return;
+        }
         float* y2 = arena_.Alloc<float>(n, 16);
         MsgGate(w.msg[3], y, msg(3), y2, T);
         if (use_fp8_gemm) {

@@ -124,7 +124,24 @@ Which mode to use:
 | Qwen3.8-27B (Huihui) | trellis mix4.5m, about 17 GiB | one GPU, `--pp 2`, `--tp 2`, hybrid, MTP / DFlash2 | default, tables above |
 | LFM2.5-24B-A2B (`lfm2_moe`, 2.45 B active) | bf16, 48.5 GB | `--tp 2` only (about 25.8 GiB per card), about 60 tok/s decode; KL gate PASS vs HF-bf16 (ALL 0.00993 vs 0.01248, top-1 96.83 %) | bf16 works; **trellis hybrid on one card** (`--layout trellis`, 18.89 GB: K5 experts, bf16 non-expert and layers 2-5 experts; KL gate PASS, ALL +.0055 over bf16, **72.7 tok/s** decode); **w8a16 on one card or two** (`--layout w8a16`, 24.9 GB; KL gate PASS, ALL +.0033 over bf16, **171.2 tok/s** decode at TP=1; `--tp 2` about 12.2 GiB buffers per card, gate PASS ALL +.0025, **208.9 tok/s** decode, prefill 2x; [docs/w8a16.md](docs/w8a16.md)); device-indexed grouped MoE decode (L4-2) on bf16 and w8a16; always thinks, Pythonic tool calls ([docs/lfm2.md](docs/lfm2.md)) |
 | Nanbeige4.3-33B (`llama`, dense, 33.1 B) | w8a16 g128, 34.8 GB | `--tp 2` only (about 17.3 GiB weights per card), about 30 tok/s decode; DFlash2 drafter 1.05-2x ([docs/nanbeige-dflash.md](docs/nanbeige-dflash.md)) | works end to end (CLI, server, thinking, Chinese, XML tool calls); KL gate vs an fp32 CPU truth in [docs/nanbeige.md](docs/nanbeige.md) |
-| Inkling-2-Mini(-Uncensored) (`inkling2_loop`, looped MoE, 26 B / about 3.4 B active) | mxfp8 (e4m3 + E8M0 per 32), 27.4 GB | one GPU (device 1, `--max-ctx` 8192: about 31.5 GiB) or `--tp 2` (15.7 GiB buffers per card at 131072); about 24 tok/s decode TP=1, 20 tok/s TP=2 (unoptimized: reference attention, staged MoE) | text only (no vision, no drafter); CLI + server (thinking parts, JSON tool calls, `reasoning_effort`); KL gate vs an fp32 CPU truth **PASS at TP=1** (chat-ALL 0.00573 vs limit 0.00882), TP=2 misses two groups narrowly ([docs/inkling2.md](docs/inkling2.md)) |
+| Inkling-2-Mini(-Uncensored) (`inkling2_loop`, looped MoE, 26 B / about 3.4 B active) | mxfp8 + native NVFP4 experts (`--layout mxfp8`), 16.6 GiB (or full mxfp8, 27.4 GB) | one GPU (32K prefill **5,044 tok/s**, 21.20 GiB VRAM) or `--tp 2` (12.0–14.0 GiB VRAM per card at 4K–128K; up to **6,978 tok/s** prefill, **102.7 / 105.1 tok/s** plain decode, **106.4** sampled / **166.2–178.0 tok/s** greedy with DSpark) | CLI + server (thinking parts, JSON tool calls, `reasoning_effort`), 23-layer Vision Tower (TP=1/TP=2 + server), bundled DSpark drafter (`--dflash auto`), HIP decode & draft graphs, optional FP8 full-attention KV cache, and opt-in FP8 WMMA prefill (`R4DX_INK_FP8_PREFILL=1`, up to 4096-row chunks, pipelined `SK=1` NVFP4 MoE, parallel `moe.sort`, 8 MiB / 32-block FP8 TP=2 all-reduce); KL gate PASS at TP=1 ([docs/inkling2.md](docs/inkling2.md), [docs/inkling2-speed-plan.md](docs/inkling2-speed-plan.md)) |
+| Hy-MT3-30B-A3B (`hy_v3`, MoE) | GGUF converter -> `.r4dx` | one GPU (131k ctx, **204.5 tok/s** decode, **4,047 tok/s** prefill on 1x R9700) | GGUF converter, custom tokenizer split, dialect, and optimized gfx1201 inference (CLI + server) |
+
+#### Inkling-2-Mini prefill & decode (NVFP4, dual R9700)
+
+Measured with `inkling2-mini-nvfp4.r4dx` (`--layout mxfp8 --dialect inkling2 --tp 2 --tp-devices 1,0`), `R4DX_INK_FP8_PREFILL=1`, `R4DX_INK_PREFILL_CHUNK=4096` (enables FP8 WMMA attention/GEMM, fused norm/act FP8 quant, pipelined `SK=1` NVFP4 MoE, 64-CU `moe.sort`, and FP8 TP=2 all-reduce via `R4DX_INK_TP_FP8_AR`, defaulting to `R4DX_INK_FP8_PREFILL`):
+
+| Prompt | Tokens | TP=2 Prefill | TTFT | VRAM / card |
+|---|---|---|---|---|
+| 4K | 4,038 | **6,912 tok/s** | 0.58 s | 12.00 GiB |
+| 8K | 8,065 | **6,978 tok/s** | 1.16 s | 12.07 GiB |
+| 16K | 16,376 | **6,173 tok/s** | 2.65 s | 12.20 GiB |
+| 32K | 32,262 | **6,583 tok/s** | 4.90 s | 12.47 GiB |
+| 64K | 64,509 | **6,155 tok/s** | 10.48 s | 13.00 GiB |
+| 128K | 127,947 | **5,458 tok/s** | 23.44 s | 14.00 GiB |
+
+- **TP=1 32K prefill:** `5,043.6 tok/s` (`6.40 s`, `21.20 GiB` VRAM).
+- **TP=2 decode (1 request):** `102.7 tok/s` plain / `106.4 tok/s` with DSpark (`--temperature 0.7 --top-k 20 --think on`, `43–44 ms` TTFT); `105.1 tok/s` plain / `166.2–178.0 tok/s` with DSpark on greedy decode.
 
 ## Requirements
 
@@ -209,7 +226,7 @@ docs/           design notes and measurements
 | Tensor parallelism | [docs/tp.md](docs/tp.md) |
 | Qwen3.8-Flash-Next (`qwen4_exp`, experimental) | [docs/qwen4exp.md](docs/qwen4exp.md), [docs/qwen4exp-plan.md](docs/qwen4exp-plan.md) |
 | Nanbeige4.3-33B (dense Llama, w8a16 TP=2) | [docs/nanbeige.md](docs/nanbeige.md), [docs/nanbeige-plan.md](docs/nanbeige-plan.md), [docs/nanbeige-dflash.md](docs/nanbeige-dflash.md) |
-| Inkling-2-Mini (`inkling2_loop`, mxfp8, TP=1 / TP=2) | [docs/inkling2.md](docs/inkling2.md), [docs/inkling2-plan.md](docs/inkling2-plan.md) |
+| Inkling-2-Mini (`inkling2_loop`, mxfp8/nvfp4, vision, DSpark, TP=1 / TP=2) | [docs/inkling2.md](docs/inkling2.md), [docs/inkling2-plan.md](docs/inkling2-plan.md), [docs/inkling2-speed-plan.md](docs/inkling2-speed-plan.md) |
 | Performance and validation | [docs/perf.md](docs/perf.md), [docs/prefill.md](docs/prefill.md), [docs/validation.md](docs/validation.md) |
 | Pipeline-parallel 2-GPU prefill (`--pp 2`, validated) | [docs/pp-prefill.md](docs/pp-prefill.md) |
 | Hybrid 2-GPU mode (`--tp 2 --pp 2`: PP prefill + TP decode) | [docs/pp-tp2-hybrid.md](docs/pp-tp2-hybrid.md) |

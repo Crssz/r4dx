@@ -4,14 +4,21 @@
 same architecture, tensors and config) run as the `inkling2_loop` arch: a looped 128-expert MoE with 24 stored layers,
 layers 6-17 run three times per token (48 layer visits), no RoPE (K/V short convolutions plus a learned relative bias),
 per-token attention sinks, block attention residuals and cross-pass message gates. Design, semantics and every decision:
-[inkling2-plan.md](inkling2-plan.md). Milestone 1 is **text only** (no vision encoder, no DSpark/MTP drafter).
+[inkling2-plan.md](inkling2-plan.md). Current support includes native NVFP4 expert storage (`16.6 GiB` all-in-one `.r4dx`
+container), the 23-layer Vision Tower (TP=1/TP=2 + server), bundled DSpark speculative decoding (`--dflash auto` or
+`mtp.safetensors`), optional FP8 full-attention KV cache (`R4DX_INK_KV_FP8=1`), opt-in decode FP32 TP all-reduce
+(`R4DX_INK_TP_FP32_AR=1`), and opt-in FP8 WMMA prefill (`R4DX_INK_FP8_PREFILL=1`, chunks up to `4096`).
 
 ## Convert
 
 The checkpoint stores the routed experts pre-quantized (NVFP4 in layers 0-19, MXFP8 in layers 20-23; everything else
-bf16). The converter writes the `mxfp8` layout (OCP e4m3fn codes + one E8M0 scale per 32 along K, run as W8A16): the
-MXFP8 experts are copied bit-exact, the NVFP4 experts are dequantized in f32 and re-encoded (relative error at most
-2^-4 per weight), and the bf16 linears and the lm_head are encoded the same way. The embedding stays bf16.
+bf16). Both containers run with `--layout mxfp8`:
+- **Native NVFP4 expert container (`16.6 GiB` all-in-one `.r4dx`)**: layers 0-19 are stored directly as native NVFP4
+  experts (`27.4 GB -> 16.6 GiB`), layers 20-23 as MXFP8, and the container can optionally bundle the vision tower and
+  DSpark drafter (`--dflash auto`).
+- **Full-MXFP8 container (`27.4 GB`)**: OCP e4m3fn codes + one E8M0 scale per 32 along K, run as W8A16; MXFP8 experts
+  are copied bit-exact, NVFP4 experts are dequantized in f32 and re-encoded (relative error at most 2^-4 per weight),
+  and bf16 linears and `lm_head` are encoded the same way. The embedding stays bf16.
 
 ```powershell
 build\win-hip\src\convert\r4dx-convert.exe --input E:\models\OpenUncensored\Inkling-2-Mini-Uncensored --output E:\models\r4dx\inkling2\inkling2-mini-uncensored-mxfp8.r4dx --layouts mxfp8 --no-bf16
@@ -31,9 +38,22 @@ $env:HIP_VISIBLE_DEVICES='1'; build\win-hip\src\cli\r4dx-cli.exe --model E:\mode
 build\win-hip\src\server\r4dx-server.exe --model E:\models\r4dx\inkling2\inkling2-mini-uncensored-mxfp8.r4dx --layout mxfp8 --tp 2 --tokenizer-dir E:\models\OpenUncensored\Inkling-2-Mini-Uncensored --dialect inkling2 --port 8091
 ```
 
-- **Memory.** TP=1 holds 27.3 GB of weights plus workspace: the CLI measured **31.45 GiB at `--max-ctx 8192`**, so on one
-  32 GB card use a small context (the 131072 default does not fit at TP=1). `--tp 2` uses 15.66 GiB of buffers per card at
-  131072 (22.9 GiB used per card including the runtime).
+```powershell
+# NVFP4 + FP8 prefill + DSpark on dual R9700
+$env:R4DX_INK_PREFILL_CHUNK='4096'; $env:R4DX_INK_FP8_PREFILL='1'
+build\win-hip\src\cli\r4dx-cli.exe --model E:\models\r4dx\inkling2\inkling2-mini-nvfp4.r4dx --layout mxfp8 --tokenizer-dir E:\models\thinkingmachines\Inkling-2-Mini --dialect inkling2 --tp 2 --tp-devices 1,0 --dflash auto --max-ctx 131072 --prompt "Explain why the sky is blue in two sentences."
+```
+
+- **Memory.**
+  - Full-MXFP8 container (27.4 GB): TP=1 measured **31.45 GiB at `--max-ctx 8192`**; `--tp 2` uses 15.66 GiB of buffers per
+    card at 131072 (22.9 GiB used per card including the runtime).
+  - Native NVFP4 container (16.6 GiB): TP=1 fits `--max-ctx 36864` (32K prompt) in **21.20 GiB** VRAM; `--tp 2` uses
+    **12.00–14.00 GiB** VRAM per card across 4K–128K context (`10.82–12.62 GiB` process buffers). With `R4DX_INK_KV_FP8=1`,
+    1M context + DSpark fits in **21.1 GiB**/card.
+- **Key env flags.** `R4DX_INK_FP8_PREFILL=1` (master switch enabling `R4DX_INK_ATTN_FP8_WMMA`, `R4DX_INK_GEMM_FP8`, and
+  `R4DX_INK_TP_FP8_AR`), `R4DX_INK_PREFILL_CHUNK=4096` (up to `4096`-row prefill chunks), `R4DX_INK_KV_FP8=1` (FP8 full-attention
+  KV cache), `R4DX_INK_TP_FP32_AR=1` (opt-in decode FP32 TP all-reduce), `R4DX_INK_TP_AR_NB_LARGE` (default `32` blocks / 8 MiB
+  in real `--tp 2`).
 - **Context.** Default `--max-ctx` 131072, explicit values up to 1048576 (bf16 KV is 32 KiB/token: 8 full-attention
   visits; the 40 sliding visits keep 1536-position rings).
 - **Dialect `inkling2`** (auto-detected): the model answers in typed parts after its own `<|message_model|>` header (the
@@ -79,28 +99,32 @@ config/visit table, and a CPU copy of the model graph equal to HF fp32 on the ti
 
 Artifacts: `E:\models\r4dx\inkling2\kl\{fp32\truth, fp32\bf16, r4dx-mxfp8, r4dx-mxfp8-tp2}` (gate.json in each test dir).
 
-## Speed (unoptimized milestone 1)
+## Speed
 
-| | TP=1 (device 1) | TP=2 |
-|---|---|---|
-| teacher-forced, chat corpus | 43.1 ms/row | 59.3 ms/row |
-| decode (CLI, short prompt) | 23.6 tok/s | 20.0 tok/s |
-| decode (server smoke) | | about 27 tok/s |
-| prefill (25-token prompt) | 218 tok/s | 264 tok/s |
+Optimization stages and full baseline history are tracked in [inkling2-speed-plan.md](inkling2-speed-plan.md).
 
-Decode is bound by the staged MoE (a host sync per layer visit, 48 per token) and the reference attention kernel; the
-follow-ups are a grouped device-indexed MoE decode (LFM2/Ornith style) and a fused h128/GQA3 attention with bias + sink.
+- **Milestone 1 baseline (unoptimized MXFP8, 2026-11-22):** TP=1 decode `23.6 tok/s`, TP=2 decode `20.0 tok/s`, 25-token prefill `218 / 264 tok/s`.
+- **Current NVFP4 + FP8 prefill (dual R9700, `R4DX_INK_FP8_PREFILL=1`, `R4DX_INK_PREFILL_CHUNK=4096`):**
+
+| Prompt | Tokens | TP=2 Prefill | TTFT | VRAM / card |
+|---|---|---|---|---|
+| 4K | 4,038 | **6,912 tok/s** | 0.58 s | 12.00 GiB |
+| 8K | 8,065 | **6,978 tok/s** | 1.16 s | 12.07 GiB |
+| 16K | 16,376 | **6,173 tok/s** | 2.65 s | 12.20 GiB |
+| 32K | 32,262 | **6,583 tok/s** | 4.90 s | 12.47 GiB |
+| 64K | 64,509 | **6,155 tok/s** | 10.48 s | 13.00 GiB |
+| 128K | 127,947 | **5,458 tok/s** | 23.44 s | 14.00 GiB |
+
+- **TP=1 32K prefill:** `5,043.6 tok/s` (`6.40 s`, `21.20 GiB` VRAM).
+- **TP=2 decode (1 request):** `102.7 tok/s` plain / `106.4 tok/s` with DSpark (`--temperature 0.7 --top-k 20 --think on`, `43–44 ms` TTFT); `105.1 tok/s` plain / `166.2–178.0 tok/s` with DSpark on greedy decode.
 
 ## Not done
 
-- Vision (23-layer ViT) and the DSpark/MTP drafter (`mtp.safetensors`).
-- fp32 TP all-reduce (the TP=2 gate miss), performance work above, fp8 KV.
-- HF-vs-r4dx greedy token comparison: the HF reference is recorded (`E:\models\r4dx\inkling2\greedy\hf_greedy.json`, 4
-  prompts x 64 tokens); the r4dx side and `greedy_smoke.py --compare` have not been run.
-- **Positions past 8192 on the real model are untested.** That is where the full-attention layers' log scaling
-  (`log_scaling_n_floor` 8192) starts. The code path is covered by the tiny end-to-end test against HF (floor 16 there), and
-  the 6144-token set covers the sliding-ring wrap, but no real-weight run went beyond 6144 tokens. A 16k-token TP=2 NLL dump
-  plus a 20k-token needle test was started on 2026-11-22 and stopped by the user before it finished (inputs were made by a
-  scratch script from the repo's docs text; rerun it before relying on long contexts).
+- HF-vs-r4dx `greedy_smoke.py --compare`: the HF reference is recorded (`E:\models\r4dx\inkling2\greedy\hf_greedy.json`, 4
+  prompts x 64 tokens); `greedy_smoke.py --compare` has not been run yet.
+- **Teacher-forced KL re-gate on NVFP4 / FP8 prefill / `>8192` positions.** 16K–128K TP=2 prefill runs and 32K greedy
+  continuation are verified end-to-end, while the full teacher-forced KL sweep (covering `log_scaling_n_floor` 8192 on
+  full-attention layers) has not been re-run on the NVFP4 + FP8 prefill path beyond 6144 tokens.
+- Multi-request `--batch` decode (unsupported for `inkling2_loop`).
 - Variable loop passes (`is_varloop`, the TML-d24-varloop-research checkpoint): skipped by decision; r4dx refuses such a
   config.

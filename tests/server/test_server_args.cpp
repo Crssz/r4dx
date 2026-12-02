@@ -677,7 +677,7 @@ void TestBatchFlags() {
   CHECK(throws({"--batch", "2", "--batch-ctx", "1000"})); // not a multiple of the 16-token KV block
   CHECK(throws({"--batch", "2", "--batch-ctx", "0"}));
   CHECK(throws({"--batch", "2", "--mtp", "3"}));          // plain decode only
-  CHECK(throws({"--batch", "2", "--dflash", "d.r4dx"}));
+  CHECK(!throws({"--batch", "2", "--dflash", "d.r4dx"}));
   CHECK(throws({"--batch", "8", "--max-queue", "4"}));    // the queue has to be able to fill the slots
   CHECK(!throws({"--batch", "8", "--max-queue", "8"}));
   CHECK(throws({"--batch", "abc"}));

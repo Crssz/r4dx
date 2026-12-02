@@ -490,4 +490,118 @@ void r4dx_inkling2_rmsnorm_bf16in_bf16_fp8(int64_t x_bf16, int64_t w, int64_t ou
 void r4dx_inkling2_sigmoid_gate_mul_strided_fp8(int64_t o, int64_t g, int64_t g_row_stride, int64_t out_fp8,
                                                 int64_t out_scale, int T, int row_n, int64_t stream);
 
+// ---- multi-slot continuous batching kernels (up to 16 sequences in one launch) --------------------------------------
+struct R4dxInkling2BatchDesc {
+  int n_seqs;
+  int total_rows;
+  int row_off[16];
+  int len[16];
+  int pos0[16];
+  int slot[16];
+};
+
+struct R4dxInkling2Ptrs16 {
+  int64_t p[16];
+};
+
+struct R4dxInkling2DsparkAttnBatchArgs {
+  int n_seqs;
+  int B;
+  int q_heads;
+  int kv_heads;
+  int head_dim;
+  int window;
+  int slots;
+  int kv_fp8;
+  float scale;
+  int64_t q;
+  int64_t k_block;
+  int64_t v_block;
+  int64_t out;
+  int64_t k_store[16];
+  int64_t v_store[16];
+  int n_injected[16];
+};
+
+struct R4dxInkling2DsparkCtxKvBatchArgs {
+  int n_layers;
+  int kv_heads;
+  int head_dim;
+  float rope_theta;
+  float eps;
+  int slots[4];
+  int kv_fp8[4];
+  int64_t kv_in[4];
+  int64_t k_norm[4];
+  int64_t v_norm[4];
+  R4dxInkling2BatchDesc desc;
+  R4dxInkling2Ptrs16 k_stores[4];
+  R4dxInkling2Ptrs16 v_stores[4];
+};
+
+void r4dx_inkling2_head_clip_qr_batch(int64_t q_in, int64_t q_in_stride, int64_t q_scale, float q_thresh, int64_t q_out,
+                                      int q_d, int64_t r_in, int64_t r_in_stride, int64_t r_scale, float r_thresh,
+                                      int64_t r_out, int r_d, const R4dxInkling2BatchDesc* desc, float log_alpha,
+                                      float log_floor, int heads, int64_t stream);
+
+void r4dx_inkling2_sconv_kv_paged_bf16_batch(int64_t x_k, int64_t x_v, int64_t w_k, int64_t w_v,
+                                             const R4dxInkling2Ptrs16* state_k, const R4dxInkling2Ptrs16* state_v,
+                                             const R4dxInkling2Ptrs16* hist_k, const R4dxInkling2Ptrs16* hist_v,
+                                             float qk_clip, float eps, const R4dxInkling2Ptrs16* kv_out,
+                                             int64_t block_table, int block_size, int64_t kv_block_stride,
+                                             int64_t kv_head_stride, const R4dxInkling2BatchDesc* desc, int kv_heads,
+                                             int64_t stream);
+
+void r4dx_inkling2_sconv_dyn_kv_paged_batch(int64_t x_k, int64_t x_v, int64_t dyn_k, int64_t dyn_v, int64_t sw_k,
+                                            int64_t sw_v, const R4dxInkling2Ptrs16* state_k,
+                                            const R4dxInkling2Ptrs16* state_v, const R4dxInkling2Ptrs16* hist_k,
+                                            const R4dxInkling2Ptrs16* hist_v, float qk_clip, float eps,
+                                            const R4dxInkling2Ptrs16* kv_out, int out_fp8, int64_t block_table,
+                                            int block_size, int64_t kv_block_stride, int64_t kv_head_stride,
+                                            const R4dxInkling2BatchDesc* desc, int kv_heads, int64_t stream);
+
+int r4dx_inkling2_attn_fused_batch_bf16kv(const R4dxInkling2AttnFusedArgs* a, const R4dxInkling2BatchDesc* desc,
+                                          const R4dxInkling2Ptrs16* kv_ptrs, int64_t stream);
+
+void r4dx_inkling2_sconv_static_hist_norm_batch_f32(int64_t x, int x_bf16, int64_t weight,
+                                                    const R4dxInkling2Ptrs16* state_ptrs, int64_t residual, int64_t out,
+                                                    const R4dxInkling2Ptrs16* hist_ptrs, int64_t inv_out,
+                                                    const R4dxInkling2BatchDesc* desc, int C, float eps, int64_t stream);
+
+void r4dx_inkling2_dspark_init_resid_batch_bf16(int64_t anchors_bf16, int64_t mask_embed, int64_t resid_out, int n_seqs,
+                                                int B, int H, int64_t stream);
+
+void r4dx_inkling2_dspark_gather_spec_bf16(int64_t head_h, int64_t spec_out, int n_seqs, int B, int max_k, int H,
+                                           int64_t stream);
+
+void r4dx_inkling2_dspark_head_norm_rope_batch_bf16(int64_t x, int64_t x_row_stride, int64_t weight, int B, int heads,
+                                                    int head_dim, const int64_t* pos0_16, int n_seqs, float rope_theta,
+                                                    float eps, int64_t stream);
+
+void r4dx_inkling2_dspark_attn_batch(const R4dxInkling2DsparkAttnBatchArgs* a, int64_t stream);
+
+void r4dx_inkling2_dspark_markov_step_batch_bf16(int64_t markov_w1_dev, int64_t prev_tok_dev, int64_t vocab_size,
+                                                 int64_t state_in, int64_t head_proj_f32, int64_t head_proj_stride,
+                                                 const R4dxInkling2Ptrs16* frnn_ptrs, int64_t w_rnn2r, int64_t rnn_bias,
+                                                 int64_t state_out, int64_t latent_out, int n_seqs, int R,
+                                                 int64_t stream);
+
+void r4dx_inkling2_dspark_add_argmax_rows_bf16(int64_t base, int64_t base_row_stride, int64_t delta,
+                                               int64_t delta_row_stride, int64_t bias, int64_t ws,
+                                               int64_t out_pairs_or_idx, int write_pair, int rows, int n,
+                                               int64_t stream);
+
+void r4dx_inkling2_dspark_mix4_rmsnorm_batch_bf16(int64_t tap0, int64_t tap1, int64_t tap2, int64_t tap3,
+                                                  const float* coeffs_16, const int64_t* weights_4,
+                                                  const int64_t* outs_4, const R4dxInkling2BatchDesc* desc,
+                                                  int64_t stream, int H, float eps);
+
+void r4dx_inkling2_dspark_ctx_kv_write_batch(const R4dxInkling2DsparkCtxKvBatchArgs* a, int64_t stream);
+
+void r4dx_inkling2_dspark_scatter_rows_f32(int64_t src, const R4dxInkling2Ptrs16* dst_ptrs, int n_seqs, int cols,
+                                           int64_t stream);
+
+void r4dx_inkling2_dspark_scatter_rows_bf16(int64_t src, const R4dxInkling2Ptrs16* dst_ptrs, int n_seqs, int cols,
+                                            int64_t stream);
+
 }  // extern "C"

@@ -67,6 +67,9 @@ class Inkling2TpModel final : public TextModel, public TpDiagnostics {
   bool MtpEnabled() const override { return false; }
   bool MtpUsingReducedVocabDraft() const override { return false; }
   bool DflashEnabled() const override { return !lopts_.dspark_path.empty(); }
+  int BatchSlots() const override { return lopts_.batch_slots; }
+  int64_t BatchSlotCtx() const override { return batch_slot_ctx_; }
+  bool BatchDflashEnabled() const override { return batch_dflash_enabled_; }
   int64_t SampledFallbackRows() const override { return cached_fallback_rows_; }
   int64_t PositionCount() const override { return cached_position_; }
   int64_t NumLoadedLayers() const override { return num_loaded_layers_; }
@@ -97,6 +100,10 @@ class Inkling2TpModel final : public TextModel, public TpDiagnostics {
   std::vector<int32_t> DecodeStepDflashSampled(int32_t token_id, int64_t k, float p_min, int64_t n_min,
                                                const kernels::SampleParams& params, std::mt19937_64& rng,
                                                int64_t* walk_len_out = nullptr) override;
+  void BatchImport(int slot) override;
+  void BatchRelease(int slot) override;
+  std::vector<int32_t> DecodeBatch(const std::vector<BatchDecodeRow>& rows) override;
+  std::vector<BatchDflashResult> DecodeBatchDflash(const std::vector<BatchDflashRow>& rows) override;
 
   // Profiling is not supported under tensor parallelism: core::TpUnsupportedError.
   StepProfile DecodeStepProfiled(int32_t token_id) override;
@@ -237,6 +244,8 @@ class Inkling2TpModel final : public TextModel, public TpDiagnostics {
   std::string model_id_;
   int64_t num_loaded_layers_ = 0;
   bool has_vision_ = false;
+  int64_t batch_slot_ctx_ = 0;
+  bool batch_dflash_enabled_ = false;
   int64_t cached_position_ = 0;
   int64_t cached_fallback_rows_ = 0;
   mutable std::vector<VramReport> cached_vram_;

@@ -26,6 +26,7 @@
 
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -55,7 +56,7 @@ class BatchPort final : public r4dx::model::TextModel {
   int64_t ImageEoiTokenId() const override { return m_.ImageEoiTokenId(); }
   bool MtpEnabled() const override { return false; }  // batch mode refuses speculation at startup
   bool MtpUsingReducedVocabDraft() const override { return false; }
-  bool DflashEnabled() const override { return false; }
+  bool DflashEnabled() const override { return m_.BatchDflashEnabled(); }
   int TpWorld() const override { return m_.TpWorld(); }
   int64_t NumLoadedLayers() const override { return m_.NumLoadedLayers(); }
   int BatchSlots() const override { return m_.BatchSlots(); }
@@ -69,10 +70,15 @@ class BatchPort final : public r4dx::model::TextModel {
   // ---- sequence state ----------------------------------------------------------------------------------------------------
   void Reset() override {
     if (!primary_.owns_lock()) primary_.lock();  // until this request's prefill has been imported into its slot
-    exec_.Run([this] { m_.Reset(); });
+    pending_reset_ = true;
+    pending_dflash_inj_.reset();
   }
   void SetDflashInjectionEnabled(bool enabled) override {
-    exec_.Run([this, enabled] { m_.SetDflashInjectionEnabled(enabled); });
+    if (primary_.owns_lock()) {
+      pending_dflash_inj_ = enabled;
+    } else {
+      exec_.Run([this, enabled] { m_.SetDflashInjectionEnabled(enabled); });
+    }
   }
   void SaveCheckpoint() override { Unsupported("SaveCheckpoint (the prompt checkpoint is off in batch mode)"); }
   void RestoreCheckpoint() override { Unsupported("RestoreCheckpoint (the prompt checkpoint is off in batch mode)"); }
@@ -112,14 +118,38 @@ class BatchPort final : public r4dx::model::TextModel {
     Unsupported("DecodeStepMtpSampled");
     return {};
   }
-  std::vector<int32_t> DecodeStepDflashGreedy(int32_t, int64_t, float, int64_t, int64_t* = nullptr) override {
-    Unsupported("DecodeStepDflashGreedy");
-    return {};
+  std::vector<int32_t> DecodeStepDflashGreedy(int32_t token_id, int64_t k, float p_min, int64_t n_min,
+                                              int64_t* walk_len_out = nullptr) override {
+    if (!m_.BatchDflashEnabled()) Unsupported("DecodeStepDflashGreedy");
+    if (!joined_) throw std::logic_error("BatchPort: a decode step before any prefill (the slot holds no sequence)");
+    BatchExecutor::DflashRow r;
+    r.slot = slot_;
+    r.token = token_id;
+    r.draft_k = k;
+    r.p_min = p_min;
+    r.n_min = n_min;
+    r.params.temperature = 0.0f;
+    r.rng = nullptr;
+    BatchExecutor::DflashResult res = exec_.StepDflash(r);
+    if (walk_len_out != nullptr) *walk_len_out = res.walk_len;
+    return res.tokens;
   }
-  std::vector<int32_t> DecodeStepDflashSampled(int32_t, int64_t, float, int64_t, const r4dx::kernels::SampleParams&,
-                                               std::mt19937_64&, int64_t* = nullptr) override {
-    Unsupported("DecodeStepDflashSampled");
-    return {};
+  std::vector<int32_t> DecodeStepDflashSampled(int32_t token_id, int64_t k, float p_min, int64_t n_min,
+                                               const r4dx::kernels::SampleParams& params, std::mt19937_64& rng,
+                                               int64_t* walk_len_out = nullptr) override {
+    if (!m_.BatchDflashEnabled()) Unsupported("DecodeStepDflashSampled");
+    if (!joined_) throw std::logic_error("BatchPort: a decode step before any prefill (the slot holds no sequence)");
+    BatchExecutor::DflashRow r;
+    r.slot = slot_;
+    r.token = token_id;
+    r.draft_k = k;
+    r.p_min = p_min;
+    r.n_min = n_min;
+    r.params = params;
+    r.rng = &rng;
+    BatchExecutor::DflashResult res = exec_.StepDflash(r);
+    if (walk_len_out != nullptr) *walk_len_out = res.walk_len;
+    return res.tokens;
   }
   r4dx::model::StepProfile DecodeStepProfiled(int32_t) override { Unsupported("DecodeStepProfiled"); return {}; }
   r4dx::model::StepProfile PrefillProfiled(const std::vector<int32_t>&) override { Unsupported("PrefillProfiled"); return {}; }
@@ -135,6 +165,8 @@ class BatchPort final : public r4dx::model::TextModel {
     } catch (...) {
     }
     joined_ = false;
+    pending_reset_ = false;
+    pending_dflash_inj_.reset();
     if (primary_.owns_lock()) primary_.unlock();
   }
 
@@ -152,12 +184,20 @@ class BatchPort final : public r4dx::model::TextModel {
     r.rng = rng;
     return r;
   }
-  // The real prefill and the import of its state into this slot, as ONE job: nothing else runs on the model in between. Afterwards the
-  // primary lock goes back and the slot counts as decoding.
+  // The real reset, prefill, and import of its state into this slot, as ONE job: nothing else runs on the model in between.
+  // Afterwards the primary lock goes back and the slot counts as decoding.
   template <class F>
   std::vector<float> PrefillAndImport(F&& prefill) {
     if (!primary_.owns_lock()) primary_.lock();  // a caller that prefills without a Reset() first (not RunRequest) still gets the lock
     std::vector<float> logits = exec_.Run([&] {
+      if (pending_reset_) {
+        m_.Reset();
+        pending_reset_ = false;
+      }
+      if (pending_dflash_inj_.has_value()) {
+        m_.SetDflashInjectionEnabled(*pending_dflash_inj_);
+        pending_dflash_inj_.reset();
+      }
       std::vector<float> l = prefill();
       m_.BatchImport(slot_);
       return l;
@@ -173,6 +213,8 @@ class BatchPort final : public r4dx::model::TextModel {
   std::unique_lock<std::mutex> primary_;
   const int slot_;
   bool joined_ = false;  // the slot holds this request's sequence (a prefill was imported)
+  bool pending_reset_ = false;
+  std::optional<bool> pending_dflash_inj_;
 };
 
 }  // namespace r4dx::server

@@ -387,7 +387,11 @@ Inkling2DsparkDraft::Inkling2DsparkDraft(Inkling2DsparkDraft&& other) noexcept
       draft_full_exec_(other.draft_full_exec_),
       draft_full_attempted_(other.draft_full_attempted_),
       n_injected_(other.n_injected_),
-      ckpt_injected_(other.ckpt_injected_) {
+      ckpt_injected_(other.ckpt_injected_),
+      batch_slots_(std::move(other.batch_slots_)),
+      batch_draft_toks_dev_(std::move(other.batch_draft_toks_dev_)),
+      batch_draft_toks_host_(std::move(other.batch_draft_toks_host_)),
+      batch_zero_state_(std::move(other.batch_zero_state_)) {
   other.draft_graph_ = nullptr;
   other.draft_graph_exec_ = nullptr;
   other.draft_graph_attempted_ = false;
@@ -443,6 +447,10 @@ Inkling2DsparkDraft& Inkling2DsparkDraft::operator=(Inkling2DsparkDraft&& other)
   draft_full_attempted_ = other.draft_full_attempted_;
   n_injected_ = other.n_injected_;
   ckpt_injected_ = other.ckpt_injected_;
+  batch_slots_ = std::move(other.batch_slots_);
+  batch_draft_toks_dev_ = std::move(other.batch_draft_toks_dev_);
+  batch_draft_toks_host_ = std::move(other.batch_draft_toks_host_);
+  batch_zero_state_ = std::move(other.batch_zero_state_);
   other.draft_graph_ = nullptr;
   other.draft_graph_exec_ = nullptr;
   other.draft_graph_attempted_ = false;
@@ -504,6 +512,85 @@ void Inkling2DsparkDraft::RestoreCheckpoint(core::Stream& stream) {
   n_injected_ = ckpt_injected_;
 }
 
+void Inkling2DsparkDraft::InitBatchSlots(int num_slots, int64_t batch_ctx) {
+  const int64_t H = cfg_.hidden_size, KV = cfg_.num_key_value_heads * cfg_.head_dim, R = cfg_.markov_rank;
+  batch_slots_.clear();
+  if (num_slots <= 0) return;
+  batch_slots_.resize(static_cast<size_t>(num_slots));
+  for (BatchSlot& bs : batch_slots_) {
+    bs.layers.resize(layers_.size());
+    for (size_t l = 0; l < layers_.size(); ++l) {
+      const Layer& src = layers_[l];
+      BatchSlotLayer& dst = bs.layers[l];
+      dst.slots = (src.window > 0) ? src.slots : static_cast<int>(std::min<int64_t>(batch_ctx, src.slots));
+      const size_t elems = static_cast<size_t>(dst.slots) * static_cast<size_t>(KV);
+      if (src.kv_fp8) {
+        dst.k_store_fp8 = core::DeviceBuffer<uint8_t>(elems);
+        dst.v_store_fp8 = core::DeviceBuffer<uint8_t>(elems);
+      } else {
+        dst.k_store = core::DeviceBuffer<uint16_t>(elems);
+        dst.v_store = core::DeviceBuffer<uint16_t>(elems);
+      }
+    }
+    bs.f_rnn = core::DeviceBuffer<uint16_t>(static_cast<size_t>(H));
+    bs.f_rnn.Zero();
+    bs.frnn_proj = core::DeviceBuffer<float>(static_cast<size_t>(3 * R));
+    bs.frnn_proj.Zero();
+    bs.frnn_proj_valid = false;
+    bs.n_injected = 0;
+    bs.live = false;
+  }
+  batch_draft_toks_dev_ = core::DeviceBuffer<int32_t>(static_cast<size_t>(16 * 9));
+  batch_draft_toks_host_ = core::PinnedBuffer<int32_t>(static_cast<size_t>(16 * 9));
+  batch_zero_state_ = core::DeviceBuffer<uint16_t>(static_cast<size_t>(std::min(16, std::max(1, num_slots))) * R);
+  batch_zero_state_.Zero();
+}
+
+void Inkling2DsparkDraft::BatchImport(int slot, core::Stream& stream) {
+  if (slot < 0 || slot >= static_cast<int>(batch_slots_.size()))
+    throw std::out_of_range("Inkling2DsparkDraft::BatchImport: slot out of range");
+  BatchSlot& bs = batch_slots_[static_cast<size_t>(slot)];
+  const hipStream_t sr = stream.get();
+  const int64_t KV = cfg_.num_key_value_heads * cfg_.head_dim;
+  for (size_t l = 0; l < layers_.size(); ++l) {
+    const Layer& src = layers_[l];
+    BatchSlotLayer& dst = bs.layers[l];
+    const int64_t copy_rows =
+        (src.window == 0) ? std::min<int64_t>(n_injected_, dst.slots)
+                          : (n_injected_ <= dst.slots ? n_injected_ : static_cast<int64_t>(dst.slots));
+    if (copy_rows > 0) {
+      const size_t elems = static_cast<size_t>(copy_rows) * static_cast<size_t>(KV);
+      if (src.kv_fp8) {
+        R4DX_HIP_CHECK(hipMemcpyAsync(dst.k_store_fp8.data(), src.k_store_fp8.data(), elems,
+                                      hipMemcpyDeviceToDevice, sr));
+        R4DX_HIP_CHECK(hipMemcpyAsync(dst.v_store_fp8.data(), src.v_store_fp8.data(), elems,
+                                      hipMemcpyDeviceToDevice, sr));
+      } else {
+        R4DX_HIP_CHECK(hipMemcpyAsync(dst.k_store.data(), src.k_store.data(), elems * sizeof(uint16_t),
+                                      hipMemcpyDeviceToDevice, sr));
+        R4DX_HIP_CHECK(hipMemcpyAsync(dst.v_store.data(), src.v_store.data(), elems * sizeof(uint16_t),
+                                      hipMemcpyDeviceToDevice, sr));
+      }
+    }
+  }
+  R4DX_HIP_CHECK(hipMemcpyAsync(bs.f_rnn.data(), f_rnn_.data(), f_rnn_.bytes(), hipMemcpyDeviceToDevice, sr));
+  if (frnn_proj_valid_ && !frnn_proj_.empty()) {
+    R4DX_HIP_CHECK(
+        hipMemcpyAsync(bs.frnn_proj.data(), frnn_proj_.data(), frnn_proj_.bytes(), hipMemcpyDeviceToDevice, sr));
+  }
+  bs.frnn_proj_valid = frnn_proj_valid_;
+  bs.n_injected = n_injected_;
+  bs.live = true;
+}
+
+void Inkling2DsparkDraft::BatchRelease(int slot) {
+  if (slot < 0 || slot >= static_cast<int>(batch_slots_.size())) return;
+  BatchSlot& bs = batch_slots_[static_cast<size_t>(slot)];
+  bs.live = false;
+  bs.frnn_proj_valid = false;
+  bs.n_injected = 0;
+}
+
 void Inkling2DsparkDraft::InitFoldedLmHead(int64_t vl, core::Stream& stream, core::Arena& arena,
                                            const DsparkLmHeadBatchFn& lm_head_batch) {
   const int64_t H = cfg_.hidden_size, R = cfg_.markov_rank;
@@ -553,8 +640,26 @@ void Inkling2DsparkDraft::InitFoldedLmHead(int64_t vl, core::Stream& stream, cor
 
 void Inkling2DsparkDraft::InjectTaps(const uint16_t* tap0, const uint16_t* tap1, const uint16_t* tap2,
                                      const uint16_t* tap3, int64_t n, int64_t pos0, core::Stream& stream,
-                                     core::Arena& arena) {
+                                     core::Arena& arena, int batch_slot) {
   if (n <= 0) return;
+  BatchSlot* bslot = (batch_slot >= 0) ? &batch_slots_.at(static_cast<size_t>(batch_slot)) : nullptr;
+  core::DeviceBuffer<uint16_t>& active_frnn = bslot ? bslot->f_rnn : f_rnn_;
+  core::DeviceBuffer<float>& active_frnn_proj = bslot ? bslot->frnn_proj : frnn_proj_;
+  bool& active_frnn_valid = bslot ? bslot->frnn_proj_valid : frnn_proj_valid_;
+  int64_t& active_injected = bslot ? bslot->n_injected : n_injected_;
+  const auto layer_slots = [&](size_t l) -> int {
+    return bslot ? bslot->layers[l].slots : layers_[l].slots;
+  };
+  const auto layer_k = [&](size_t l) -> int64_t {
+    const Layer& L = layers_[l];
+    return L.kv_fp8 ? P(bslot ? bslot->layers[l].k_store_fp8.data() : L.k_store_fp8.data())
+                    : P(bslot ? bslot->layers[l].k_store.data() : L.k_store.data());
+  };
+  const auto layer_v = [&](size_t l) -> int64_t {
+    const Layer& L = layers_[l];
+    return L.kv_fp8 ? P(bslot ? bslot->layers[l].v_store_fp8.data() : L.v_store_fp8.data())
+                    : P(bslot ? bslot->layers[l].v_store.data() : L.v_store.data());
+  };
   const hipStream_t sr = stream.get();
   const int64_t s = P(sr);
   const int64_t H = cfg_.hidden_size, KV = cfg_.num_key_value_heads * cfg_.head_dim, R = cfg_.markov_rank;
@@ -571,12 +676,12 @@ void Inkling2DsparkDraft::InjectTaps(const uint16_t* tap0, const uint16_t* tap1,
       for (int j = 0; j < 4; ++j) coeffs[l * 4 + j] = fuse_alpha_[static_cast<size_t>(l)][static_cast<size_t>(j)];
       weights[l] = (l < 3) ? P(layers_[static_cast<size_t>(l)].dflare_norm.data()) : P(markov_dflare_norm_.data());
       outs[l] = (l < 3) ? P(ctx_all + static_cast<size_t>(l) * n * H)
-                        : ((n == 1) ? P(f_rnn_.data()) : P(ctx3_tmp));
+                        : ((n == 1) ? P(active_frnn.data()) : P(ctx3_tmp));
     }
     r4dx_inkling2_dspark_mix4_rmsnorm_bf16(P(tap0), P(tap1), P(tap2), P(tap3), coeffs, weights, outs,
                                            static_cast<int>(n), static_cast<int>(H), cfg_.rms_norm_eps, s);
     if (n > 1) {
-      R4DX_HIP_CHECK(hipMemcpyAsync(f_rnn_.data(), ctx3_tmp + (n - 1) * H, static_cast<size_t>(H) * 2,
+      R4DX_HIP_CHECK(hipMemcpyAsync(active_frnn.data(), ctx3_tmp + (n - 1) * H, static_cast<size_t>(H) * 2,
                                     hipMemcpyDeviceToDevice, sr));
     }
 
@@ -589,16 +694,17 @@ void Inkling2DsparkDraft::InjectTaps(const uint16_t* tap0, const uint16_t* tap1,
     ca.rope_theta = cfg_.rope_theta;
     ca.eps = cfg_.rms_norm_eps;
     for (int l = 0; l < 3; ++l) {
-      Layer& L = layers_[static_cast<size_t>(l)];
+      const size_t lu = static_cast<size_t>(l);
+      Layer& L = layers_[lu];
       uint16_t* kv_cat = kv_cat_all + static_cast<size_t>(l) * n * 2 * KV;
       ApplyLinear(sr, arena, L.kv_proj_ctx, ctx_all + static_cast<size_t>(l) * n * H, kv_cat, n);
-      ca.slots[l] = L.slots;
+      ca.slots[l] = layer_slots(lu);
       ca.kv_fp8[l] = L.kv_fp8 ? 1 : 0;
       ca.kv_in[l] = P(kv_cat);
       ca.k_norm[l] = P(L.k_norm_ctx.data());
       ca.v_norm[l] = 0;
-      ca.k_store[l] = L.kv_fp8 ? P(L.k_store_fp8.data()) : P(L.k_store.data());
-      ca.v_store[l] = L.kv_fp8 ? P(L.v_store_fp8.data()) : P(L.v_store.data());
+      ca.k_store[l] = layer_k(lu);
+      ca.v_store[l] = layer_v(lu);
     }
     r4dx_inkling2_dspark_ctx_kv_write(&ca, s);
   } else {
@@ -608,8 +714,9 @@ void Inkling2DsparkDraft::InjectTaps(const uint16_t* tap0, const uint16_t* tap1,
     uint16_t* v = (n == 1) ? (kv_cat + KV) : arena.Alloc<uint16_t>(static_cast<size_t>(n * KV), 16);
 
     for (int64_t l = 0; l < cfg_.num_layers; ++l) {
-      Layer& L = layers_[static_cast<size_t>(l)];
-      const auto& al = fuse_alpha_[static_cast<size_t>(l)];
+      const size_t lu = static_cast<size_t>(l);
+      Layer& L = layers_[lu];
+      const auto& al = fuse_alpha_[lu];
       r4dx_inkling2_dspark_mix_rmsnorm_bf16(P(tap0), P(tap1), P(tap2), P(tap3), al[0], al[1], al[2], al[3],
                                             P(L.dflare_norm.data()), P(ctx), static_cast<int>(n), static_cast<int>(H),
                                             cfg_.rms_norm_eps, s);
@@ -622,32 +729,133 @@ void Inkling2DsparkDraft::InjectTaps(const uint16_t* tap0, const uint16_t* tap1,
                                                static_cast<int>(cfg_.num_key_value_heads), static_cast<int>(cfg_.head_dim),
                                                pos0, cfg_.rope_theta, cfg_.rms_norm_eps, s);
       if (L.kv_fp8) {
-        r4dx_inkling2_dspark_kv_write_fp8(P(k), P(v), P(L.k_store_fp8.data()), P(L.v_store_fp8.data()),
-                                          static_cast<int>(n), static_cast<int>(cfg_.num_key_value_heads),
-                                          static_cast<int>(cfg_.head_dim), pos0, L.slots, s);
+        r4dx_inkling2_dspark_kv_write_fp8(P(k), P(v), layer_k(lu), layer_v(lu), static_cast<int>(n),
+                                          static_cast<int>(cfg_.num_key_value_heads),
+                                          static_cast<int>(cfg_.head_dim), pos0, layer_slots(lu), s);
       } else {
-        r4dx_inkling2_dspark_kv_write_bf16(P(k), P(v), P(L.k_store.data()), P(L.v_store.data()), static_cast<int>(n),
+        r4dx_inkling2_dspark_kv_write_bf16(P(k), P(v), layer_k(lu), layer_v(lu), static_cast<int>(n),
                                            static_cast<int>(cfg_.num_key_value_heads), static_cast<int>(cfg_.head_dim),
-                                           pos0, L.slots, s);
+                                           pos0, layer_slots(lu), s);
       }
     }
-    // Update f_rnn_ from the last committed token (row n - 1).
+    // Update active_frnn from the last committed token (row n - 1).
     const auto& al3 = fuse_alpha_[3];
     const int64_t last_off = (n - 1) * H;
     r4dx_inkling2_dspark_mix_rmsnorm_bf16(P(tap0 + last_off), P(tap1 + last_off), P(tap2 + last_off),
                                           P(tap3 + last_off), al3[0], al3[1], al3[2], al3[3],
-                                          P(markov_dflare_norm_.data()), P(f_rnn_.data()), 1, static_cast<int>(H),
+                                          P(markov_dflare_norm_.data()), P(active_frnn.data()), 1, static_cast<int>(H),
                                           cfg_.rms_norm_eps, s);
   }
-  if (DsparkEnvFlag("R4DX_INK_DSPARK_SPLIT_RNN", true) && !rnn_wfrnn_.empty() && !frnn_proj_.empty()) {
-    r4dx_inkling2_dense_bf16(P(f_rnn_.data()), H, P(rnn_wfrnn_.data()), P(frnn_proj_.data()), 0, 3 * R, 1,
+  if (DsparkEnvFlag("R4DX_INK_DSPARK_SPLIT_RNN", true) && !rnn_wfrnn_.empty() && !active_frnn_proj.empty()) {
+    r4dx_inkling2_dense_bf16(P(active_frnn.data()), H, P(rnn_wfrnn_.data()), P(active_frnn_proj.data()), 0, 3 * R, 1,
                              static_cast<int>(3 * R), static_cast<int>(H), s);
-    frnn_proj_valid_ = true;
+    active_frnn_valid = true;
   } else {
-    frnn_proj_valid_ = false;
+    active_frnn_valid = false;
   }
   arena.Rewind(mark);
-  n_injected_ = pos0 + n;
+  active_injected = pos0 + n;
+}
+
+void Inkling2DsparkDraft::InjectTapsBatch(const uint16_t* tap0, const uint16_t* tap1, const uint16_t* tap2,
+                                          const uint16_t* tap3, const std::vector<InjectTapsBatchItem>& items,
+                                          core::Stream& stream, core::Arena& arena) {
+  if (items.empty()) return;
+  if (items.size() == 1 || items.size() > 16 || cfg_.num_layers != 3 ||
+      !DsparkEnvFlag("R4DX_INK_DSPARK_FUSE_INJECT", true)) {
+    for (const InjectTapsBatchItem& it : items) {
+      if (it.n_keep <= 0) continue;
+      const int64_t off = static_cast<int64_t>(it.row_off) * cfg_.hidden_size;
+      InjectTaps(tap0 + off, tap1 + off, tap2 + off, tap3 + off, it.n_keep, it.pos0, stream, arena, it.batch_slot);
+    }
+    return;
+  }
+
+  const int N = static_cast<int>(items.size());
+  int total_keep = 0;
+  R4dxInkling2BatchDesc desc{};
+  desc.n_seqs = N;
+  for (int i = 0; i < N; ++i) {
+    const InjectTapsBatchItem& it = items[static_cast<size_t>(i)];
+    if (it.n_keep <= 0) {
+      throw std::invalid_argument("Inkling2DsparkDraft::InjectTapsBatch: n_keep must be > 0");
+    }
+    desc.row_off[i] = it.row_off;
+    desc.len[i] = it.n_keep;
+    desc.pos0[i] = static_cast<int>(it.pos0);
+    desc.slot[i] = i;
+    total_keep += it.n_keep;
+  }
+  desc.total_rows = total_keep;
+
+  const hipStream_t sr = stream.get();
+  const int64_t s = P(sr);
+  const int64_t H = cfg_.hidden_size, KV = cfg_.num_key_value_heads * cfg_.head_dim, R = cfg_.markov_rank;
+  const size_t mark = arena.Mark();
+
+  uint16_t* ctx_all = arena.Alloc<uint16_t>(static_cast<size_t>(3 * total_keep * H), 16);
+  uint16_t* frnn_tmp = arena.Alloc<uint16_t>(static_cast<size_t>(N * H), 16);
+  uint16_t* kv_cat_all = arena.Alloc<uint16_t>(static_cast<size_t>(3 * total_keep * 2 * KV), 16);
+
+  float coeffs[16];
+  int64_t weights[4];
+  int64_t outs[4];
+  for (int l = 0; l < 4; ++l) {
+    for (int j = 0; j < 4; ++j) coeffs[l * 4 + j] = fuse_alpha_[static_cast<size_t>(l)][static_cast<size_t>(j)];
+    weights[l] = (l < 3) ? P(layers_[static_cast<size_t>(l)].dflare_norm.data()) : P(markov_dflare_norm_.data());
+    outs[l] = (l < 3) ? P(ctx_all + static_cast<size_t>(l) * total_keep * H) : P(frnn_tmp);
+  }
+  r4dx_inkling2_dspark_mix4_rmsnorm_batch_bf16(P(tap0), P(tap1), P(tap2), P(tap3), coeffs, weights, outs, &desc, s,
+                                               static_cast<int>(H), cfg_.rms_norm_eps);
+
+  R4dxInkling2DsparkCtxKvBatchArgs ca{};
+  ca.n_layers = 3;
+  ca.kv_heads = static_cast<int>(cfg_.num_key_value_heads);
+  ca.head_dim = static_cast<int>(cfg_.head_dim);
+  ca.rope_theta = cfg_.rope_theta;
+  ca.eps = cfg_.rms_norm_eps;
+  ca.desc = desc;
+
+  R4dxInkling2Ptrs16 frnn_ptrs{};
+  R4dxInkling2Ptrs16 frnn_proj_ptrs{};
+  for (int i = 0; i < N; ++i) {
+    BatchSlot& bs = batch_slots_.at(static_cast<size_t>(items[static_cast<size_t>(i)].batch_slot));
+    frnn_ptrs.p[i] = P(bs.f_rnn.data());
+    frnn_proj_ptrs.p[i] = P(bs.frnn_proj.data());
+  }
+
+  for (int l = 0; l < 3; ++l) {
+    const size_t lu = static_cast<size_t>(l);
+    Layer& L = layers_[lu];
+    uint16_t* kv_cat = kv_cat_all + static_cast<size_t>(l) * total_keep * 2 * KV;
+    ApplyLinear(sr, arena, L.kv_proj_ctx, ctx_all + static_cast<size_t>(l) * total_keep * H, kv_cat, total_keep);
+    ca.slots[l] = batch_slots_.at(static_cast<size_t>(items[0].batch_slot)).layers[lu].slots;
+    ca.kv_fp8[l] = L.kv_fp8 ? 1 : 0;
+    ca.kv_in[l] = P(kv_cat);
+    ca.k_norm[l] = P(L.k_norm_ctx.data());
+    ca.v_norm[l] = 0;
+    for (int i = 0; i < N; ++i) {
+      BatchSlot& bs = batch_slots_.at(static_cast<size_t>(items[static_cast<size_t>(i)].batch_slot));
+      ca.k_stores[l].p[i] = L.kv_fp8 ? P(bs.layers[lu].k_store_fp8.data()) : P(bs.layers[lu].k_store.data());
+      ca.v_stores[l].p[i] = L.kv_fp8 ? P(bs.layers[lu].v_store_fp8.data()) : P(bs.layers[lu].v_store.data());
+    }
+  }
+  r4dx_inkling2_dspark_ctx_kv_write_batch(&ca, s);
+  r4dx_inkling2_dspark_scatter_rows_bf16(P(frnn_tmp), &frnn_ptrs, N, static_cast<int>(H), s);
+
+  const bool split_rnn = DsparkEnvFlag("R4DX_INK_DSPARK_SPLIT_RNN", true) && !rnn_wfrnn_.empty();
+  if (split_rnn) {
+    float* frnn_proj_tmp = arena.Alloc<float>(static_cast<size_t>(N * 3 * R), 16);
+    r4dx_inkling2_dense_bf16(P(frnn_tmp), H, P(rnn_wfrnn_.data()), P(frnn_proj_tmp), 0, 3 * R, N,
+                             static_cast<int>(3 * R), static_cast<int>(H), s);
+    r4dx_inkling2_dspark_scatter_rows_f32(P(frnn_proj_tmp), &frnn_proj_ptrs, N, static_cast<int>(3 * R), s);
+  }
+  arena.Rewind(mark);
+  for (const InjectTapsBatchItem& it : items) {
+    BatchSlot& bs = batch_slots_.at(static_cast<size_t>(it.batch_slot));
+    bs.frnn_proj_valid = split_rnn;
+    bs.n_injected = it.pos0 + it.n_keep;
+  }
 }
 
 std::vector<int32_t> Inkling2DsparkDraft::DraftGreedy(int32_t anchor_token, int64_t anchor_pos, int64_t max_steps,
@@ -657,8 +865,26 @@ std::vector<int32_t> Inkling2DsparkDraft::DraftGreedy(int32_t anchor_token, int6
                                                       const DsparkLmHeadBatchFn& lm_head_batch,
                                                       const DsparkLogitsArgmaxFn& logits_argmax,
                                                       const DsparkLogitsArgmaxAsyncFn& logits_argmax_async,
-                                                      bool* replayed_full_graph_out) {
+                                                      bool* replayed_full_graph_out, int batch_slot) {
   if (replayed_full_graph_out != nullptr) *replayed_full_graph_out = false;
+  BatchSlot* bslot = (batch_slot >= 0) ? &batch_slots_.at(static_cast<size_t>(batch_slot)) : nullptr;
+  core::DeviceBuffer<uint16_t>& active_frnn = bslot ? bslot->f_rnn : f_rnn_;
+  core::DeviceBuffer<float>& active_frnn_proj = bslot ? bslot->frnn_proj : frnn_proj_;
+  bool& active_frnn_valid = bslot ? bslot->frnn_proj_valid : frnn_proj_valid_;
+  const int64_t active_injected = bslot ? bslot->n_injected : n_injected_;
+  const auto layer_slots = [&](size_t l) -> int {
+    return bslot ? bslot->layers[l].slots : layers_[l].slots;
+  };
+  const auto layer_k = [&](size_t l) -> int64_t {
+    const Layer& L = layers_[l];
+    return L.kv_fp8 ? P(bslot ? bslot->layers[l].k_store_fp8.data() : L.k_store_fp8.data())
+                    : P(bslot ? bslot->layers[l].k_store.data() : L.k_store.data());
+  };
+  const auto layer_v = [&](size_t l) -> int64_t {
+    const Layer& L = layers_[l];
+    return L.kv_fp8 ? P(bslot ? bslot->layers[l].v_store_fp8.data() : L.v_store_fp8.data())
+                    : P(bslot ? bslot->layers[l].v_store.data() : L.v_store.data());
+  };
   const hipStream_t sr = stream.get();
   const int64_t s = P(sr);
   const int64_t B = cfg_.block_size;
@@ -669,7 +895,7 @@ std::vector<int32_t> Inkling2DsparkDraft::DraftGreedy(int32_t anchor_token, int6
   const float scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
   const size_t mark = arena.Mark();
 
-  const bool graph_ok = DsparkEnvFlag("R4DX_INK_DSPARK_GRAPH", true);
+  const bool graph_ok = (batch_slot < 0) && DsparkEnvFlag("R4DX_INK_DSPARK_GRAPH", true);
   const bool full_graph_ok = graph_ok && DsparkEnvFlag("R4DX_INK_DSPARK_FULL_GRAPH", true);
   const bool split_rnn = DsparkEnvFlag("R4DX_INK_DSPARK_SPLIT_RNN", true) && !rnn_w2r_.empty() &&
                          !rnn_whead_.empty() && !rnn_wfrnn_.empty();
@@ -693,7 +919,8 @@ std::vector<int32_t> Inkling2DsparkDraft::DraftGreedy(int32_t anchor_token, int6
     uint16_t* act = arena.Alloc<uint16_t>(static_cast<size_t>(B * I), 16);
     r4dx_inkling2_dspark_fill_mask_bf16(P(resid), P(mask_embed_.data()), static_cast<int>(B), static_cast<int>(H), s);
     for (int64_t l = 0; l < cfg_.num_layers; ++l) {
-      const Layer& L = layers_[static_cast<size_t>(l)];
+      const size_t lu = static_cast<size_t>(l);
+      const Layer& L = layers_[lu];
       r4dx_rmsnorm_plain_bf16(P(resid), P(L.input_layernorm.data()), P(x), B, H, cfg_.rms_norm_eps, 0, s);
       ApplyLinear(sr, arena, L.qkv_proj, x, qkv, B);
       r4dx_inkling2_qgrkv_split_bf16(P(qkv), Q + 2 * KV, P(q), 0, Q, P(k), Q, KV, P(v), Q + KV, KV, 0, 0, 0, 0, 0, 0,
@@ -708,16 +935,16 @@ std::vector<int32_t> Inkling2DsparkDraft::DraftGreedy(int32_t anchor_token, int6
                                                         static_cast<int>(cfg_.head_dim), P(draft_pos_dev_.data()),
                                                         cfg_.rope_theta, cfg_.rms_norm_eps, s);
         if (L.kv_fp8) {
-          r4dx_inkling2_dspark_attn_fp8kv(P(q), P(k), P(v), P(L.k_store_fp8.data()), P(L.v_store_fp8.data()), P(ao),
+          r4dx_inkling2_dspark_attn_fp8kv(P(q), P(k), P(v), layer_k(lu), layer_v(lu), P(ao),
                                           static_cast<int>(B), static_cast<int>(cfg_.num_attention_heads),
                                           static_cast<int>(cfg_.num_key_value_heads), static_cast<int>(cfg_.head_dim),
-                                          0, P(draft_pos_dev_.data()), L.window, L.slots, scale, s);
+                                          0, P(draft_pos_dev_.data()), L.window, layer_slots(lu), scale, s);
         } else {
-          r4dx_inkling2_dspark_attn_posdev_bf16(P(q), P(k), P(v), P(L.k_store.data()), P(L.v_store.data()), P(ao),
+          r4dx_inkling2_dspark_attn_posdev_bf16(P(q), P(k), P(v), layer_k(lu), layer_v(lu), P(ao),
                                                 static_cast<int>(B), static_cast<int>(cfg_.num_attention_heads),
                                                 static_cast<int>(cfg_.num_key_value_heads),
                                                 static_cast<int>(cfg_.head_dim), P(draft_pos_dev_.data()), L.window,
-                                                L.slots, scale, s);
+                                                layer_slots(lu), scale, s);
         }
       } else {
         r4dx_inkling2_dspark_head_norm_rope_bf16(P(q), Q, P(L.q_norm.data()), static_cast<int>(B),
@@ -729,15 +956,15 @@ std::vector<int32_t> Inkling2DsparkDraft::DraftGreedy(int32_t anchor_token, int6
                                                  static_cast<int>(cfg_.head_dim), anchor_pos, cfg_.rope_theta,
                                                  cfg_.rms_norm_eps, s);
         if (L.kv_fp8) {
-          r4dx_inkling2_dspark_attn_fp8kv(P(q), P(k), P(v), P(L.k_store_fp8.data()), P(L.v_store_fp8.data()), P(ao),
+          r4dx_inkling2_dspark_attn_fp8kv(P(q), P(k), P(v), layer_k(lu), layer_v(lu), P(ao),
                                           static_cast<int>(B), static_cast<int>(cfg_.num_attention_heads),
                                           static_cast<int>(cfg_.num_key_value_heads), static_cast<int>(cfg_.head_dim),
-                                          static_cast<int>(n_injected_), 0, L.window, L.slots, scale, s);
+                                          static_cast<int>(active_injected), 0, L.window, layer_slots(lu), scale, s);
         } else {
-          r4dx_inkling2_dspark_attn_bf16(P(q), P(k), P(v), P(L.k_store.data()), P(L.v_store.data()), P(ao),
+          r4dx_inkling2_dspark_attn_bf16(P(q), P(k), P(v), layer_k(lu), layer_v(lu), P(ao),
                                          static_cast<int>(B), static_cast<int>(cfg_.num_attention_heads),
                                          static_cast<int>(cfg_.num_key_value_heads), static_cast<int>(cfg_.head_dim),
-                                         static_cast<int>(n_injected_), L.window, L.slots, scale, s);
+                                         static_cast<int>(active_injected), L.window, layer_slots(lu), scale, s);
         }
       }
       ApplyLinear(sr, arena, L.o_proj, ao, o, B);
@@ -767,7 +994,7 @@ std::vector<int32_t> Inkling2DsparkDraft::DraftGreedy(int32_t anchor_token, int6
         const uint16_t* s_in = (i == 0) ? zero_state_.data() : ((i & 1) ? st0 : st1);
         uint16_t* s_out = (i & 1) ? st1 : st0;
         r4dx_inkling2_dspark_markov_step_bf16(P(markov_w1_dev_.data()), P(drafted_dev + i), cfg_.vocab_size, P(s_in),
-                                              P(head_proj + i * 3 * R), P(frnn_proj_.data()), P(rnn_w2r_.data()),
+                                              P(head_proj + i * 3 * R), P(active_frnn_proj.data()), P(rnn_w2r_.data()),
                                               P(rnn_bias_bf16_.data()), P(s_out), P(latent), static_cast<int>(R), s);
         ApplyLinear(sr, arena, fold_w_, latent, delta_lg, 1);
         logits_argmax_async(base_lg + i * fold_vl_, delta_lg, fold_b_.data(), drafted_dev + i + 1);
@@ -778,7 +1005,7 @@ std::vector<int32_t> Inkling2DsparkDraft::DraftGreedy(int32_t anchor_token, int6
       for (int64_t i = 0; i < n_steps; ++i) {
         r4dx_inkling2_dspark_markov_prep_dev_bf16(P(rnn_in), P(markov_w1_dev_.data()), P(drafted_dev + i),
                                                   cfg_.vocab_size, P(head_h + (i + 1) * H),
-                                                  i == 0 ? P(f_rnn_.data()) : 0, i == 0 ? 1 : 0, static_cast<int>(R),
+                                                  i == 0 ? P(active_frnn.data()) : 0, i == 0 ? 1 : 0, static_cast<int>(R),
                                                   static_cast<int>(H), s);
         ApplyLinear(sr, arena, rnn_proj_, rnn_in, raw_bf16, 1);
         r4dx_inkling2_dspark_markov_gate_bf16(P(raw_bf16), P(rnn_bias_bf16_.data()), P(rnn_in), P(rnn_in), P(latent),
@@ -789,14 +1016,14 @@ std::vector<int32_t> Inkling2DsparkDraft::DraftGreedy(int32_t anchor_token, int6
     }
   };
 
-  if (split_rnn && !frnn_proj_valid_) {
-    r4dx_inkling2_dense_bf16(P(f_rnn_.data()), H, P(rnn_wfrnn_.data()), P(frnn_proj_.data()), 0, 3 * R, 1,
+  if (split_rnn && !active_frnn_valid) {
+    r4dx_inkling2_dense_bf16(P(active_frnn.data()), H, P(rnn_wfrnn_.data()), P(active_frnn_proj.data()), 0, 3 * R, 1,
                              static_cast<int>(3 * R), static_cast<int>(H), s);
-    frnn_proj_valid_ = true;
+    active_frnn_valid = true;
   }
 
   // P2.3: full-round HIP graph capture (body + lm_head_batch + Markov + fold_w + argmax_async) when eligible.
-  if (full_graph_ok && can_async_folded && n_injected_ == anchor_pos && mark == 0 && n_steps >= 1 && n_steps <= 8) {
+  if (full_graph_ok && can_async_folded && active_injected == anchor_pos && mark == 0 && n_steps >= 1 && n_steps <= 8) {
     *draft_pos_host_.data() = anchor_pos;
     *draft_anchor_host_.data() = anchor_token;
     R4DX_HIP_CHECK(hipMemcpyAsync(draft_pos_dev_.data(), draft_pos_host_.data(), sizeof(int64_t),
@@ -919,7 +1146,7 @@ std::vector<int32_t> Inkling2DsparkDraft::DraftGreedy(int32_t anchor_token, int6
                                     hipMemcpyHostToDevice, sr));
     }
     r4dx_inkling2_dspark_markov_prep_bf16(P(rnn_in), prev_emb_dev, P(head_h + (i + 1) * H),
-                                          i == 0 ? P(f_rnn_.data()) : 0, i == 0 ? 1 : 0, static_cast<int>(R),
+                                          i == 0 ? P(active_frnn.data()) : 0, i == 0 ? 1 : 0, static_cast<int>(R),
                                           static_cast<int>(H), s);
     ApplyLinear(sr, arena, rnn_proj_, rnn_in, raw_bf16, 1);
     r4dx_inkling2_dspark_markov_gate_bf16(P(raw_bf16), P(rnn_bias_bf16_.data()), P(rnn_in), P(rnn_in), P(latent),
@@ -939,6 +1166,223 @@ std::vector<int32_t> Inkling2DsparkDraft::DraftGreedy(int32_t anchor_token, int6
 
   arena.Rewind(mark);
   return drafted;
+}
+
+std::vector<std::vector<int32_t>> Inkling2DsparkDraft::DraftBatch(
+    const std::vector<DraftBatchItem>& items, core::Stream& stream, core::Arena& arena,
+    const DsparkAnchorEmbedFn& embed_anchor,
+    const DsparkAnchorsEmbedBatchFn& embed_anchors_batch,
+    const DsparkLmHeadArgmaxFn& lm_head_argmax,
+    const DsparkLmHeadBatchFn& lm_head_batch,
+    const DsparkLogitsArgmaxFn& logits_argmax,
+    const DsparkLogitsArgmaxAsyncFn& logits_argmax_async,
+    const DsparkLogitsArgmaxRowsAsyncFn& logits_argmax_rows_async,
+    const DsparkBatchLogitsStepFn& per_seq_logits_step) {
+  if (items.empty()) return {};
+  const hipStream_t sr = stream.get();
+  const int64_t s = P(sr);
+  const int64_t B = cfg_.block_size;
+  const int64_t n_spec = B - 1;
+  const int64_t H = cfg_.hidden_size, Q = cfg_.num_attention_heads * cfg_.head_dim;
+  const int64_t KV = cfg_.num_key_value_heads * cfg_.head_dim, I = cfg_.intermediate_size, R = cfg_.markov_rank;
+  const bool split_rnn = DsparkEnvFlag("R4DX_INK_DSPARK_SPLIT_RNN", true) && !rnn_w2r_.empty() &&
+                         !rnn_whead_.empty() && !rnn_wfrnn_.empty();
+  const bool use_folded = has_folded_lm_head_ && static_cast<bool>(lm_head_batch) &&
+                          (static_cast<bool>(logits_argmax) || static_cast<bool>(logits_argmax_rows_async) ||
+                           static_cast<bool>(per_seq_logits_step));
+  const bool can_async_folded =
+      use_folded && !markov_w1_dev_.empty() && static_cast<bool>(logits_argmax_rows_async) && !per_seq_logits_step;
+
+  if (items.size() == 1 || items.size() > 16 || !use_folded || !split_rnn || !embed_anchors_batch) {
+    std::vector<std::vector<int32_t>> out;
+    out.reserve(items.size());
+    for (int i = 0; i < static_cast<int>(items.size()); ++i) {
+      const DraftBatchItem& it = items[static_cast<size_t>(i)];
+      int64_t step_idx = 0;
+      const DsparkLogitsArgmaxFn lg_fn = per_seq_logits_step
+          ? DsparkLogitsArgmaxFn([&](const uint16_t* base_bf16, const uint16_t* delta_bf16, const uint16_t* bias_bf16) {
+              return per_seq_logits_step(i, step_idx++, base_bf16, delta_bf16, bias_bf16);
+            })
+          : logits_argmax;
+      out.push_back(DraftGreedy(it.anchor_token, it.anchor_pos, it.k, stream, arena, embed_anchor, lm_head_argmax,
+                                lm_head_batch, lg_fn, logits_argmax_async, nullptr, it.batch_slot));
+    }
+    return out;
+  }
+
+  const int N = static_cast<int>(items.size());
+  int64_t max_k = 1;
+  std::vector<BatchSlot*> bslots(static_cast<size_t>(N));
+  std::vector<int32_t> anchor_ids(static_cast<size_t>(N));
+  std::vector<int64_t> item_ks(static_cast<size_t>(N));
+  int64_t pos0_arr[16]{};
+  R4dxInkling2Ptrs16 frnn_ptrs{};
+
+  for (int i = 0; i < N; ++i) {
+    const DraftBatchItem& it = items[static_cast<size_t>(i)];
+    BatchSlot& bs = batch_slots_.at(static_cast<size_t>(it.batch_slot));
+    bslots[static_cast<size_t>(i)] = &bs;
+    anchor_ids[static_cast<size_t>(i)] = it.anchor_token;
+    pos0_arr[i] = it.anchor_pos;
+    const int64_t ki = (it.k > 0 && it.k < n_spec) ? it.k : n_spec;
+    item_ks[static_cast<size_t>(i)] = ki;
+    max_k = std::max(max_k, ki);
+    if (!bs.frnn_proj_valid) {
+      r4dx_inkling2_dense_bf16(P(bs.f_rnn.data()), H, P(rnn_wfrnn_.data()), P(bs.frnn_proj.data()), 0, 3 * R, 1,
+                               static_cast<int>(3 * R), static_cast<int>(H), s);
+      bs.frnn_proj_valid = true;
+    }
+    frnn_ptrs.p[i] = P(bs.frnn_proj.data());
+  }
+
+  const float scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
+  const size_t mark = arena.Mark();
+  const int64_t M = static_cast<int64_t>(N) * B;
+
+  uint16_t* anchors_bf16 = arena.Alloc<uint16_t>(static_cast<size_t>(N * H), 16);
+  embed_anchors_batch(anchor_ids, anchors_bf16);
+
+  uint16_t* resid = arena.Alloc<uint16_t>(static_cast<size_t>(M * H), 16);
+  uint16_t* head_h = arena.Alloc<uint16_t>(static_cast<size_t>(M * H), 16);
+  r4dx_inkling2_dspark_init_resid_batch_bf16(P(anchors_bf16), P(mask_embed_.data()), P(resid), N, static_cast<int>(B),
+                                             static_cast<int>(H), s);
+
+  {
+    const size_t body_mark = arena.Mark();
+    uint16_t* x = arena.Alloc<uint16_t>(static_cast<size_t>(M * H), 16);
+    uint16_t* qkv = arena.Alloc<uint16_t>(static_cast<size_t>(M * (Q + 2 * KV)), 16);
+    uint16_t* q = arena.Alloc<uint16_t>(static_cast<size_t>(M * Q), 16);
+    uint16_t* k = arena.Alloc<uint16_t>(static_cast<size_t>(M * KV), 16);
+    uint16_t* v = arena.Alloc<uint16_t>(static_cast<size_t>(M * KV), 16);
+    uint16_t* ao = arena.Alloc<uint16_t>(static_cast<size_t>(M * Q), 16);
+    uint16_t* o = arena.Alloc<uint16_t>(static_cast<size_t>(M * H), 16);
+    uint16_t* gu = arena.Alloc<uint16_t>(static_cast<size_t>(M * 2 * I), 16);
+    uint16_t* act = arena.Alloc<uint16_t>(static_cast<size_t>(M * I), 16);
+
+    for (int64_t l = 0; l < cfg_.num_layers; ++l) {
+      const size_t lu = static_cast<size_t>(l);
+      const Layer& L = layers_[lu];
+      r4dx_rmsnorm_plain_bf16(P(resid), P(L.input_layernorm.data()), P(x), M, H, cfg_.rms_norm_eps, 0, s);
+      ApplyLinear(sr, arena, L.qkv_proj, x, qkv, M);
+      r4dx_inkling2_qgrkv_split_bf16(P(qkv), Q + 2 * KV, P(q), 0, Q, P(k), Q, KV, P(v), Q + KV, KV, 0, 0, 0, 0, 0, 0,
+                                     static_cast<int>(M), s);
+      r4dx_inkling2_dspark_head_norm_rope_batch_bf16(P(q), Q, P(L.q_norm.data()), static_cast<int>(B),
+                                                     static_cast<int>(cfg_.num_attention_heads),
+                                                     static_cast<int>(cfg_.head_dim), pos0_arr, N, cfg_.rope_theta,
+                                                     cfg_.rms_norm_eps, s);
+      r4dx_inkling2_dspark_head_norm_rope_batch_bf16(P(k), KV, P(L.k_norm.data()), static_cast<int>(B),
+                                                     static_cast<int>(cfg_.num_key_value_heads),
+                                                     static_cast<int>(cfg_.head_dim), pos0_arr, N, cfg_.rope_theta,
+                                                     cfg_.rms_norm_eps, s);
+
+      R4dxInkling2DsparkAttnBatchArgs aa{};
+      aa.n_seqs = N;
+      aa.B = static_cast<int>(B);
+      aa.q_heads = static_cast<int>(cfg_.num_attention_heads);
+      aa.kv_heads = static_cast<int>(cfg_.num_key_value_heads);
+      aa.head_dim = static_cast<int>(cfg_.head_dim);
+      aa.window = L.window;
+      aa.slots = bslots[0]->layers[lu].slots;
+      aa.kv_fp8 = L.kv_fp8 ? 1 : 0;
+      aa.scale = scale;
+      aa.q = P(q);
+      aa.k_block = P(k);
+      aa.v_block = P(v);
+      aa.out = P(ao);
+      for (int i = 0; i < N; ++i) {
+        const BatchSlot* bsp = bslots[static_cast<size_t>(i)];
+        aa.k_store[i] = L.kv_fp8 ? P(bsp->layers[lu].k_store_fp8.data()) : P(bsp->layers[lu].k_store.data());
+        aa.v_store[i] = L.kv_fp8 ? P(bsp->layers[lu].v_store_fp8.data()) : P(bsp->layers[lu].v_store.data());
+        aa.n_injected[i] = static_cast<int>(bsp->n_injected);
+      }
+      r4dx_inkling2_dspark_attn_batch(&aa, s);
+
+      ApplyLinear(sr, arena, L.o_proj, ao, o, M);
+      r4dx_residual_add_bf16(P(resid), P(o), P(resid), M * H, s);
+      r4dx_rmsnorm_plain_bf16(P(resid), P(L.post_attention_layernorm.data()), P(x), M, H, cfg_.rms_norm_eps, 0, s);
+      ApplyLinear(sr, arena, L.gate_up_proj, x, gu, M);
+      r4dx_silu_mul_bf16(P(gu), P(act), M, I, 2 * I, s);
+      ApplyLinear(sr, arena, L.down_proj, act, o, M);
+      r4dx_residual_add_bf16(P(resid), P(o), P(resid), M * H, s);
+    }
+    r4dx_rmsnorm_plain_bf16(P(resid), P(norm_.data()), P(head_h), M, H, cfg_.rms_norm_eps, 0, s);
+    arena.Rewind(body_mark);
+  }
+
+  uint16_t* head_spec = arena.Alloc<uint16_t>(static_cast<size_t>(N * max_k * H), 16);
+  r4dx_inkling2_dspark_gather_spec_bf16(P(head_h), P(head_spec), N, static_cast<int>(B), static_cast<int>(max_k),
+                                         static_cast<int>(H), s);
+
+  uint16_t* base_lg = arena.Alloc<uint16_t>(static_cast<size_t>(N * max_k * fold_vl_), 16);
+  lm_head_batch(head_spec, N * max_k, base_lg);
+
+  float* head_proj = arena.Alloc<float>(static_cast<size_t>(N * max_k * 3 * R), 16);
+  r4dx_inkling2_dense_bf16(P(head_spec), H, P(rnn_whead_.data()), P(head_proj), 0, 3 * R,
+                           static_cast<int>(N * max_k), static_cast<int>(3 * R), static_cast<int>(H), s);
+
+  std::vector<std::vector<int32_t>> out(static_cast<size_t>(N));
+  if (can_async_folded) {
+    for (int i = 0; i < N; ++i) batch_draft_toks_host_.data()[i] = anchor_ids[static_cast<size_t>(i)];
+    R4DX_HIP_CHECK(hipMemcpyAsync(batch_draft_toks_dev_.data(), batch_draft_toks_host_.data(),
+                                  static_cast<size_t>(N) * sizeof(int32_t), hipMemcpyHostToDevice, sr));
+    uint16_t* st0 = arena.Alloc<uint16_t>(static_cast<size_t>(N * R), 16);
+    uint16_t* st1 = arena.Alloc<uint16_t>(static_cast<size_t>(N * R), 16);
+    uint16_t* latent = arena.Alloc<uint16_t>(static_cast<size_t>(N * R), 16);
+    uint16_t* delta_lg = arena.Alloc<uint16_t>(static_cast<size_t>(N * fold_vl_), 16);
+    for (int64_t step = 0; step < max_k; ++step) {
+      const uint16_t* s_in = (step == 0) ? batch_zero_state_.data() : ((step & 1) ? st0 : st1);
+      uint16_t* s_out = (step & 1) ? st1 : st0;
+      r4dx_inkling2_dspark_markov_step_batch_bf16(
+          P(markov_w1_dev_.data()), P(batch_draft_toks_dev_.data() + step * N), cfg_.vocab_size, P(s_in),
+          P(head_proj + step * 3 * R), max_k * 3 * R, &frnn_ptrs, P(rnn_w2r_.data()), P(rnn_bias_bf16_.data()),
+          P(s_out), P(latent), N, static_cast<int>(R), s);
+      ApplyLinear(sr, arena, fold_w_, latent, delta_lg, N);
+      logits_argmax_rows_async(base_lg + step * fold_vl_, max_k * fold_vl_, delta_lg, fold_vl_, fold_b_.data(),
+                               batch_draft_toks_dev_.data() + (step + 1) * N, N);
+    }
+    R4DX_HIP_CHECK(hipMemcpyAsync(batch_draft_toks_host_.data() + N, batch_draft_toks_dev_.data() + N,
+                                  static_cast<size_t>(max_k * N) * sizeof(int32_t), hipMemcpyDeviceToHost, sr));
+    stream.Synchronize();
+    for (int i = 0; i < N; ++i) {
+      const int64_t ki = item_ks[static_cast<size_t>(i)];
+      out[static_cast<size_t>(i)].reserve(static_cast<size_t>(ki));
+      for (int64_t step = 0; step < ki; ++step) {
+        out[static_cast<size_t>(i)].push_back(batch_draft_toks_host_.data()[(step + 1) * N + i]);
+      }
+    }
+    arena.Rewind(mark);
+    return out;
+  }
+
+  // Sampled or non-async fallback still reuses the batched 3-layer body + batched lm_head/head_proj.
+  uint16_t* st0 = arena.Alloc<uint16_t>(static_cast<size_t>(R), 16);
+  uint16_t* st1 = arena.Alloc<uint16_t>(static_cast<size_t>(R), 16);
+  uint16_t* latent = arena.Alloc<uint16_t>(static_cast<size_t>(R), 16);
+  uint16_t* delta_lg = arena.Alloc<uint16_t>(static_cast<size_t>(fold_vl_), 16);
+  int32_t* tok_dev = arena.Alloc<int32_t>(1, 16);
+  for (int i = 0; i < N; ++i) {
+    const int64_t ki = item_ks[static_cast<size_t>(i)];
+    out[static_cast<size_t>(i)].reserve(static_cast<size_t>(ki));
+    int32_t prev = anchor_ids[static_cast<size_t>(i)];
+    const float* hp_seq = head_proj + static_cast<int64_t>(i) * max_k * 3 * R;
+    const uint16_t* base_seq = base_lg + static_cast<int64_t>(i) * max_k * fold_vl_;
+    for (int64_t step = 0; step < ki; ++step) {
+      *draft_anchor_host_.data() = prev;
+      R4DX_HIP_CHECK(hipMemcpyAsync(tok_dev, draft_anchor_host_.data(), sizeof(int32_t), hipMemcpyHostToDevice, sr));
+      const uint16_t* s_in = (step == 0) ? zero_state_.data() : ((step & 1) ? st0 : st1);
+      uint16_t* s_out = (step & 1) ? st1 : st0;
+      r4dx_inkling2_dspark_markov_step_bf16(P(markov_w1_dev_.data()), P(tok_dev), cfg_.vocab_size, P(s_in),
+                                            P(hp_seq + step * 3 * R), frnn_ptrs.p[i], P(rnn_w2r_.data()),
+                                            P(rnn_bias_bf16_.data()), P(s_out), P(latent), static_cast<int>(R), s);
+      ApplyLinear(sr, arena, fold_w_, latent, delta_lg, 1);
+      const uint16_t* base_row = base_seq + step * fold_vl_;
+      prev = per_seq_logits_step ? per_seq_logits_step(i, step, base_row, delta_lg, fold_b_.data())
+                                 : logits_argmax(base_row, delta_lg, fold_b_.data());
+      out[static_cast<size_t>(i)].push_back(prev);
+    }
+  }
+  arena.Rewind(mark);
+  return out;
 }
 
 }  // namespace r4dx::model

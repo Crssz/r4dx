@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <random>
+#include <vector>
 
 #include "r4dx/kernels/sampler.hpp"  // kernels::SampleParams (header-only, HIP-free)
 
@@ -18,6 +19,22 @@ struct BatchDecodeRow {
   int32_t token = 0;
   kernels::SampleParams params;
   std::mt19937_64* rng = nullptr;
+};
+
+struct BatchDflashRow {
+  int slot = 0;
+  int32_t token = 0;
+  int64_t draft_k = 0;
+  float p_min = 0.0f;
+  int64_t n_min = 0;
+  kernels::SampleParams params;
+  std::mt19937_64* rng = nullptr;
+};
+
+struct BatchDflashResult {
+  std::vector<int32_t> tokens;
+  int64_t walk_len = 0;
+  bool operator==(const BatchDflashResult& o) const { return tokens == o.tokens && walk_len == o.walk_len; }
 };
 
 }  // namespace r4dx::model

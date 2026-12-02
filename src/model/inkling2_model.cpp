@@ -533,41 +533,125 @@ Inkling2Model Inkling2Model::Load(const Inkling2ModelOptions& opts) {
     if (opts.enable_vision && opts.tp_rank == 0) {
         m.vision_ = Inkling2VisionTower::TryLoad(opts.container_path);
     }
-    if (!opts.dspark_path.empty()) {
-        const std::string dp = (opts.dspark_path == "auto" || opts.dspark_path == "self")
-                                   ? opts.container_path
-                                   : opts.dspark_path;
-        m.dspark_ =
-            std::make_unique<Inkling2DsparkDraft>(Inkling2DsparkDraft::Load(dp, m.max_ctx_));
-        for (int j = 0; j < 4; ++j)
-            m.dspark_taps_[static_cast<size_t>(j)] =
-                core::DeviceBuffer<uint16_t>(static_cast<size_t>(rows * H));
-        m.conv_verify_bak_ = core::DeviceBuffer<float>(static_cast<size_t>(conv_total));
-        m.conv_verify_hist_ = core::DeviceBuffer<float>(static_cast<size_t>(conv_hist_total));
-        m.conv_off_dev_ = core::DeviceBuffer<int64_t>(m.conv_off_.size());
-        m.conv_off_dev_.CopyFromHost(m.conv_off_);
-        m.conv_hist_off_dev_ = core::DeviceBuffer<int64_t>(m.conv_hist_off_.size());
-        m.conv_hist_off_dev_.CopyFromHost(m.conv_hist_off_);
-        std::vector<int32_t> conv_ch32(m.conv_ch_.size());
-        m.conv_max_ch_ = 0;
-        for (size_t i = 0; i < m.conv_ch_.size(); ++i) {
-            conv_ch32[i] = static_cast<int32_t>(m.conv_ch_[i]);
-            if (conv_ch32[i] > m.conv_max_ch_)
-                m.conv_max_ch_ = conv_ch32[i];
+    if (opts.batch_slots > 0) {
+        if (opts.batch_slots < 2 || opts.batch_slots > 16)
+            throw std::invalid_argument("Inkling2Model::Load: batch_slots must be in [2, 16]");
+        if (is_tp && opts.batch_slots > 8)
+            throw std::invalid_argument("Inkling2Model::Load: batch_slots must be <= 8 with TP");
+        if (opts.batch_ctx < 16 || (opts.batch_ctx % 16) != 0)
+            throw std::invalid_argument("Inkling2Model::Load: batch_ctx must be a positive multiple of 16");
+    }
+    const int64_t per_slot_v = !opts.dspark_path.empty() ? kVerifyMaxT : 1;
+    m.max_verify_rows_ =
+        std::max<int64_t>(kVerifyMaxT, static_cast<int64_t>(std::max(1, opts.batch_slots)) * per_slot_v);
+    if (!opts.dspark_path.empty() || opts.batch_slots > 0) {
+        if (!opts.dspark_path.empty()) {
+            const std::string dp = (opts.dspark_path == "auto" || opts.dspark_path == "self")
+                                       ? opts.container_path
+                                       : opts.dspark_path;
+            m.dspark_ =
+                std::make_unique<Inkling2DsparkDraft>(Inkling2DsparkDraft::Load(dp, m.max_ctx_));
+            for (int j = 0; j < 4; ++j)
+                m.dspark_taps_[static_cast<size_t>(j)] =
+                    core::DeviceBuffer<uint16_t>(static_cast<size_t>(rows * H));
+            m.conv_verify_bak_ = core::DeviceBuffer<float>(static_cast<size_t>(conv_total));
+            m.conv_verify_hist_ = core::DeviceBuffer<float>(static_cast<size_t>(conv_hist_total));
+            m.conv_off_dev_ = core::DeviceBuffer<int64_t>(m.conv_off_.size());
+            m.conv_off_dev_.CopyFromHost(m.conv_off_);
+            m.conv_hist_off_dev_ = core::DeviceBuffer<int64_t>(m.conv_hist_off_.size());
+            m.conv_hist_off_dev_.CopyFromHost(m.conv_hist_off_);
+            std::vector<int32_t> conv_ch32(m.conv_ch_.size());
+            m.conv_max_ch_ = 0;
+            for (size_t i = 0; i < m.conv_ch_.size(); ++i) {
+                conv_ch32[i] = static_cast<int32_t>(m.conv_ch_[i]);
+                if (conv_ch32[i] > m.conv_max_ch_)
+                    m.conv_max_ch_ = conv_ch32[i];
+            }
+            m.conv_ch_dev_ = core::DeviceBuffer<int32_t>(conv_ch32.size());
+            m.conv_ch_dev_.CopyFromHost(conv_ch32);
+            m.dspark_argmax_ws_ = core::DeviceBuffer<uint8_t>(
+                static_cast<size_t>(std::max(1, opts.batch_slots)) * 256 *
+                (sizeof(float) + sizeof(int32_t)));
         }
-        m.conv_ch_dev_ = core::DeviceBuffer<int32_t>(conv_ch32.size());
-        m.conv_ch_dev_.CopyFromHost(conv_ch32);
-        m.dspark_argmax_ws_ = core::DeviceBuffer<uint8_t>(256 * (sizeof(float) + sizeof(int32_t)));
         m.verify_logits_dev_ =
-            core::DeviceBuffer<float>(static_cast<size_t>(kVerifyMaxT * cfg.HeadRowsLocal()));
-        m.verify_argmax_dev_ = core::DeviceBuffer<int32_t>(static_cast<size_t>(kVerifyMaxT));
+            core::DeviceBuffer<float>(static_cast<size_t>(m.max_verify_rows_ * cfg.HeadRowsLocal()));
+        m.verify_argmax_dev_ =
+            core::DeviceBuffer<int32_t>(static_cast<size_t>(m.max_verify_rows_));
         m.verify_argmax_pair_dev_ =
-            core::DeviceBuffer<int32_t>(static_cast<size_t>(kVerifyMaxT * 2));
+            core::DeviceBuffer<int32_t>(static_cast<size_t>(m.max_verify_rows_ * 2));
         m.verify_summary_ids_dev_ =
-            core::DeviceBuffer<int32_t>(static_cast<size_t>(kVerifyMaxT * R4DX_TOPK_LSE_K));
+            core::DeviceBuffer<int32_t>(static_cast<size_t>(m.max_verify_rows_ * R4DX_TOPK_LSE_K));
         m.verify_summary_vals_dev_ =
-            core::DeviceBuffer<float>(static_cast<size_t>(kVerifyMaxT * R4DX_TOPK_LSE_K));
-        m.verify_summary_lse_dev_ = core::DeviceBuffer<float>(static_cast<size_t>(kVerifyMaxT));
+            core::DeviceBuffer<float>(static_cast<size_t>(m.max_verify_rows_ * R4DX_TOPK_LSE_K));
+        m.verify_summary_lse_dev_ =
+            core::DeviceBuffer<float>(static_cast<size_t>(m.max_verify_rows_));
+    }
+    int64_t batch_kv_bytes = 0;
+    if (opts.batch_slots > 0) {
+        m.batch_slots_count_ = opts.batch_slots;
+        m.batch_ctx_ = std::min<int64_t>(opts.batch_ctx, m.max_ctx_);
+        m.batch_full_blocks_ = (m.batch_ctx_ + bs - 1) / bs;
+        m.batch_ring_blocks_ = std::min<int64_t>(
+            m.batch_full_blocks_, (cfg.sliding_window + kVerifyMaxT - 1 + bs - 1) / bs + 1);
+        {
+            std::vector<int32_t> bfull(static_cast<size_t>(m.batch_full_blocks_));
+            std::vector<int32_t> bring(static_cast<size_t>(m.batch_full_blocks_));
+            for (int64_t b = 0; b < m.batch_full_blocks_; ++b) {
+                bfull[static_cast<size_t>(b)] = static_cast<int32_t>(b);
+                bring[static_cast<size_t>(b)] = static_cast<int32_t>(b % m.batch_ring_blocks_);
+            }
+            m.table_batch_full_ = core::DeviceBuffer<int32_t>(bfull.size());
+            m.table_batch_full_.CopyFromHost(bfull);
+            m.table_batch_ring_ = core::DeviceBuffer<int32_t>(bring.size());
+            m.table_batch_ring_.CopyFromHost(bring);
+        }
+        m.batch_slots_.resize(static_cast<size_t>(opts.batch_slots));
+        for (BatchSlotState& bs_st : m.batch_slots_) {
+            bs_st.kv.resize(static_cast<size_t>(slots));
+            bs_st.kv_fp8.resize(static_cast<size_t>(slots));
+            for (int64_t s = 0; s < slots; ++s) {
+                const int layer = slot_layer[static_cast<size_t>(s)];
+                const bool full = cfg.IsFull(layer);
+                const int64_t nblk = full ? m.batch_full_blocks_ : m.batch_ring_blocks_;
+                if (full && want_kv_fp8) {
+                    bs_st.kv_fp8[static_cast<size_t>(s)] =
+                        core::DeviceBuffer<uint8_t>(static_cast<size_t>(nblk * block_elems));
+                    batch_kv_bytes +=
+                        static_cast<int64_t>(bs_st.kv_fp8[static_cast<size_t>(s)].bytes());
+                } else {
+                    bs_st.kv[static_cast<size_t>(s)] =
+                        core::DeviceBuffer<uint16_t>(static_cast<size_t>(nblk * block_elems));
+                    batch_kv_bytes +=
+                        static_cast<int64_t>(bs_st.kv[static_cast<size_t>(s)].bytes());
+                }
+            }
+            bs_st.conv = core::DeviceBuffer<float>(static_cast<size_t>(conv_total));
+            bs_st.conv.Zero();
+            if (m.dspark_) {
+                bs_st.conv_bak = core::DeviceBuffer<float>(static_cast<size_t>(conv_total));
+                bs_st.conv_hist = core::DeviceBuffer<float>(static_cast<size_t>(conv_hist_total));
+            }
+        }
+        if (m.dspark_) m.dspark_->InitBatchSlots(opts.batch_slots, m.batch_ctx_);
+        m.batch_kv_ptrs_.assign(static_cast<size_t>(slots), R4dxInkling2Ptrs16{});
+        m.batch_conv_ptrs_.assign(static_cast<size_t>(slots * 4), R4dxInkling2Ptrs16{});
+        m.batch_conv_hist_ptrs_.assign(static_cast<size_t>(slots * 4), R4dxInkling2Ptrs16{});
+        for (int b = 0; b < opts.batch_slots; ++b) {
+            const BatchSlotState& bs_st = m.batch_slots_[static_cast<size_t>(b)];
+            for (int64_t sl = 0; sl < slots; ++sl) {
+                const size_t su = static_cast<size_t>(sl);
+                const int layer = slot_layer[su];
+                const bool full = cfg.IsFull(layer);
+                m.batch_kv_ptrs_[su].p[b] =
+                    (full && want_kv_fp8) ? P(bs_st.kv_fp8[su].data()) : P(bs_st.kv[su].data());
+            }
+            for (size_t k = 0; k < static_cast<size_t>(slots * 4); ++k) {
+                m.batch_conv_ptrs_[k].p[b] = P(bs_st.conv.data() + m.conv_off_[k]);
+                if (m.dspark_) {
+                    m.batch_conv_hist_ptrs_[k].p[b] = P(bs_st.conv_hist.data() + m.conv_hist_off_[k]);
+                }
+            }
+        }
     }
 
     m.moe_ids_host_ =
@@ -600,16 +684,16 @@ Inkling2Model Inkling2Model::Load(const Inkling2ModelOptions& opts) {
     }
     const int64_t vl = cfg.HeadRowsLocal();
     m.logits_dev_ = core::DeviceBuffer<float>(static_cast<size_t>(vl));
-    m.lg_bf16_dev_ = core::DeviceBuffer<uint16_t>(static_cast<size_t>(kVerifyMaxT * vl));
-    m.softcap_argmax_ws_ = core::DeviceBuffer<uint8_t>(static_cast<size_t>(kVerifyMaxT) * 1024);
+    m.lg_bf16_dev_ = core::DeviceBuffer<uint16_t>(static_cast<size_t>(m.max_verify_rows_ * vl));
+    m.softcap_argmax_ws_ = core::DeviceBuffer<uint8_t>(static_cast<size_t>(m.max_verify_rows_) * 1024);
     m.vocab_local_valid_ =
         std::max<int64_t>(0, std::min<int64_t>(vl, cfg.unpadded_vocab_size - cfg.HeadRowBegin()));
     m.argmax_dev_ = core::DeviceBuffer<int32_t>(1);
     m.argmax_pair_dev_ = core::DeviceBuffer<int32_t>(2);
     m.argmax_host_ = core::PinnedBuffer<int32_t>(1);
     m.argmax_pair_host_ = core::PinnedBuffer<int32_t>(2);
-    m.verify_argmax_host_ = core::PinnedBuffer<int32_t>(static_cast<size_t>(kVerifyMaxT));
-    m.verify_pairs_host_ = core::PinnedBuffer<int32_t>(static_cast<size_t>(kVerifyMaxT * 2));
+    m.verify_argmax_host_ = core::PinnedBuffer<int32_t>(static_cast<size_t>(m.max_verify_rows_));
+    m.verify_pairs_host_ = core::PinnedBuffer<int32_t>(static_cast<size_t>(m.max_verify_rows_ * 2));
     m.summary_ids_dev_ = core::DeviceBuffer<int32_t>(R4DX_TOPK_LSE_K);
     m.summary_vals_dev_ = core::DeviceBuffer<float>(R4DX_TOPK_LSE_K);
     m.summary_lse_dev_ = core::DeviceBuffer<float>(1);
@@ -617,10 +701,10 @@ Inkling2Model Inkling2Model::Load(const Inkling2ModelOptions& opts) {
     m.summary_vals_host_ = core::PinnedBuffer<float>(R4DX_TOPK_LSE_K);
     m.summary_lse_host_ = core::PinnedBuffer<float>(1);
     m.verify_summary_ids_host_ =
-        core::PinnedBuffer<int32_t>(static_cast<size_t>(kVerifyMaxT * R4DX_TOPK_LSE_K));
+        core::PinnedBuffer<int32_t>(static_cast<size_t>(m.max_verify_rows_ * R4DX_TOPK_LSE_K));
     m.verify_summary_vals_host_ =
-        core::PinnedBuffer<float>(static_cast<size_t>(kVerifyMaxT * R4DX_TOPK_LSE_K));
-    m.verify_summary_lse_host_ = core::PinnedBuffer<float>(static_cast<size_t>(kVerifyMaxT));
+        core::PinnedBuffer<float>(static_cast<size_t>(m.max_verify_rows_ * R4DX_TOPK_LSE_K));
+    m.verify_summary_lse_host_ = core::PinnedBuffer<float>(static_cast<size_t>(m.max_verify_rows_));
     R4DX_HIP_CHECK(hipEventCreateWithFlags(&m.step_done_.e, hipEventDisableTiming));
     if (is_tp)
         m.topk_lse_ws_ =
@@ -692,6 +776,11 @@ Inkling2Model Inkling2Model::Load(const Inkling2ModelOptions& opts) {
                                                                 : "staged (host sync per visit)"))
               << (GemmFp8PrefillEnabled() ? ", gemm fp8-wmma prefill" : "")
               << (m.decode_graph_eligible_ ? ", decode graph on" : "");
+    if (m.batch_slots_count_ > 0) {
+        std::cerr << ", batch " << m.batch_slots_count_ << "x" << m.batch_ctx_ << " ("
+                  << static_cast<double>(batch_kv_bytes) / gib << " GiB KV"
+                  << (m.dspark_ ? " + DSpark" : "") << ")";
+    }
     if (is_tp)
         std::cerr << ", TP rank " << opts.tp_rank << "/" << opts.tp_world << " (head rows " << vl
                   << ")";
@@ -756,6 +845,70 @@ void Inkling2Model::RestoreCheckpoint() {
     pos_ = ckpt_pos_;
     started_ = true;
     arena_.Reset();
+}
+
+void Inkling2Model::BatchImport(int slot) {
+    if (batch_slots_count_ <= 0)
+        throw std::logic_error("Inkling2Model::BatchImport: model was not loaded with batch_slots");
+    if (slot < 0 || slot >= batch_slots_count_)
+        throw std::out_of_range("Inkling2Model::BatchImport: slot out of range");
+    if (pos_ > batch_ctx_)
+        throw std::runtime_error("Inkling2Model::BatchImport: prompt length exceeds batch_ctx");
+    const Inkling2Config& cfg = container_.Config();
+    const hipStream_t sr = stream_.get();
+    BatchSlotState& dst = batch_slots_[static_cast<size_t>(slot)];
+    const int64_t bs = kv_block_;
+    const int64_t block_elems = cfg.num_key_value_heads * bs * 2 * cfg.head_dim;
+
+    stream_.Synchronize();
+    R4DX_HIP_CHECK(
+        hipMemcpyAsync(dst.conv.data(), conv_.data(), conv_.bytes(), hipMemcpyDeviceToDevice, sr));
+    const int64_t slots = cfg.NumCacheSlots();
+    std::vector<int> slot_layer(static_cast<size_t>(slots), -1);
+    for (const Inkling2Visit& v : visits_) slot_layer[static_cast<size_t>(v.cache_slot)] = v.layer;
+    for (int64_t s = 0; s < slots; ++s) {
+        const size_t su = static_cast<size_t>(s);
+        const bool full = cfg.IsFull(slot_layer[su]);
+        if (full) {
+            const int64_t n_used = (pos_ + bs - 1) / bs;
+            if (n_used > 0) {
+                if (!kv_fp8_[su].empty()) {
+                    R4DX_HIP_CHECK(hipMemcpyAsync(dst.kv_fp8[su].data(), kv_fp8_[su].data(),
+                                                  static_cast<size_t>(n_used * block_elems),
+                                                  hipMemcpyDeviceToDevice, sr));
+                } else {
+                    R4DX_HIP_CHECK(hipMemcpyAsync(
+                        dst.kv[su].data(), kv_[su].data(),
+                        static_cast<size_t>(n_used * block_elems) * sizeof(uint16_t),
+                        hipMemcpyDeviceToDevice, sr));
+                }
+            }
+        } else if (pos_ > 0) {
+            const int64_t k_start = std::max<int64_t>(0, pos_ - cfg.sliding_window);
+            const int64_t b_start = k_start / bs;
+            const int64_t b_end = (pos_ - 1) / bs;
+            const size_t blk_bytes = static_cast<size_t>(block_elems) * sizeof(uint16_t);
+            for (int64_t b = b_start; b <= b_end; ++b) {
+                const int64_t sb = b % ring_blocks_;
+                const int64_t db = b % batch_ring_blocks_;
+                R4DX_HIP_CHECK(hipMemcpyAsync(dst.kv[su].data() + db * block_elems,
+                                              kv_[su].data() + sb * block_elems, blk_bytes,
+                                              hipMemcpyDeviceToDevice, sr));
+            }
+        }
+    }
+    if (dspark_) dspark_->BatchImport(slot, stream_);
+    stream_.Synchronize();
+    dst.pos = pos_;
+    dst.adapt_k = 3;
+    dst.live = true;
+}
+
+void Inkling2Model::BatchRelease(int slot) {
+    if (slot < 0 || slot >= batch_slots_count_) return;
+    batch_slots_[static_cast<size_t>(slot)].live = false;
+    batch_slots_[static_cast<size_t>(slot)].pos = 0;
+    if (dspark_) dspark_->BatchRelease(slot);
 }
 
 float* Inkling2Model::ConvState(int slot, int which) {
@@ -895,7 +1048,8 @@ void Inkling2Model::Attention(const Inkling2Visit& v, const uint16_t* xq, const 
                               bool use_pos_dev, bool graph_long_ctx, bool capture_conv_hist,
                               float* out_f32, const uint8_t* xq_fp8, const float* xq_sc,
                               const uint8_t* xk_fp8, const float* xk_sc, const uint8_t* xv_fp8,
-                              const float* xv_sc) {
+                              const float* xv_sc, const std::vector<BatchSeqSpan>* batch_seqs,
+                              const R4dxInkling2BatchDesc* batch_desc) {
     const size_t arena_mark = arena_.Mark();
     const Inkling2Config& cfg = container_.Config();
     const Inkling2Config& g = container_.GlobalConfig();
@@ -968,7 +1122,7 @@ void Inkling2Model::Attention(const Inkling2Visit& v, const uint16_t* xq, const 
         AttnFusedEnabled() && hd == 128 && drel <= 32 && hl % kvl == 0 &&
         (gqa == 1 || gqa == 2 || gqa == 3 || gqa == 4 || gqa == 6 || gqa == 8);
     const bool strided_prefill =
-        use_fused_attn && hd == 128 && T > 16 && StridedPrefillQkvEnabled();
+        use_fused_attn && hd == 128 && T > 16 && StridedPrefillQkvEnabled() && batch_seqs == nullptr;
 
     const int64_t rel_all = g.num_attention_heads * drel;
     uint16_t* qlin = nullptr;
@@ -1064,6 +1218,309 @@ void Inkling2Model::Attention(const Inkling2Visit& v, const uint16_t* xq, const 
     float* rel =
         use_fused_attn ? nullptr : arena_.Alloc<float>(static_cast<size_t>(T * hl * ext), 16);
     float* sink = arena_.Alloc<float>(static_cast<size_t>(T * hl), 16);
+    uint16_t* ao = arena_.Alloc<uint16_t>(static_cast<size_t>(T * hl * hd), 16);
+    const bool fused_gate = use_fused_attn &&
+                            ((batch_seqs != nullptr) || T <= 16) && (concat_all5 || concat_qgr);
+    if (batch_seqs != nullptr) {
+        ProfiledCall(prof, sr, "attn.rel_sink", [&] {
+            if (!concat_all5 && !concat_qgr) {
+                if (has_concat)
+                    lin_slice(a.rel_row0, rel_all, xq, xq_fp8, xq_sc, rlin);
+                else
+                    lin_q(a.rel, xq, xq_fp8, xq_sc, rlin);
+            }
+            if (batch_desc != nullptr && hd <= 128 && drel <= 128) {
+                r4dx_inkling2_head_clip_qr_batch(
+                    P(qlin), q_in_stride, P(a.q_scale.data()), static_cast<float>(cfg.qk_clip), P(q),
+                    static_cast<int>(hd), P(rlin + cfg.tp_rank * hl * drel), r_in_stride,
+                    P(a.rel_scale.data()), static_cast<float>(cfg.rel_clip), P(r),
+                    static_cast<int>(drel), batch_desc, log_alpha, log_floor, static_cast<int>(hl), s);
+            } else {
+                for (const BatchSeqSpan& sp : *batch_seqs) {
+                    const uint16_t* ql_sp = qlin + static_cast<int64_t>(sp.row_off) * q_in_stride;
+                    const uint16_t* rl_sp =
+                        rlin + static_cast<int64_t>(sp.row_off) * r_in_stride + cfg.tp_rank * hl * drel;
+                    uint16_t* q_sp = q + static_cast<int64_t>(sp.row_off) * hl * hd;
+                    float* r_sp = r + static_cast<int64_t>(sp.row_off) * hl * drel;
+                    if (hd <= 128 && drel <= 128) {
+                        r4dx_inkling2_head_clip_qr(
+                            P(ql_sp), q_in_stride, P(a.q_scale.data()), static_cast<float>(cfg.qk_clip),
+                            P(q_sp), static_cast<int>(hd), P(rl_sp), r_in_stride,
+                            P(a.rel_scale.data()), static_cast<float>(cfg.rel_clip), P(r_sp),
+                            static_cast<int>(drel), sp.pos0, 0, log_alpha, log_floor, sp.len,
+                            static_cast<int>(hl), s);
+                    } else {
+                        R4dxInkling2HeadOut dense_q{};
+                        dense_q.kind = 0;
+                        dense_q.out_bf16 = 1;
+                        dense_q.out = P(q_sp);
+                        dense_q.out_row_stride = hl * hd;
+                        r4dx_inkling2_head_clip(P(ql_sp), 1, q_in_stride, P(a.q_scale.data()),
+                                                static_cast<float>(cfg.qk_clip), sp.pos0, log_alpha,
+                                                log_floor, &dense_q, sp.len, static_cast<int>(hl),
+                                                static_cast<int>(hd), s);
+                        R4dxInkling2HeadOut dense_r{};
+                        dense_r.kind = 0;
+                        dense_r.out_bf16 = 0;
+                        dense_r.out = P(r_sp);
+                        dense_r.out_row_stride = hl * drel;
+                        r4dx_inkling2_head_clip(P(rl_sp), 1, r_in_stride, P(a.rel_scale.data()),
+                                                static_cast<float>(cfg.rel_clip), sp.pos0, log_alpha,
+                                                log_floor, &dense_r, sp.len, static_cast<int>(hl),
+                                                static_cast<int>(drel), s);
+                    }
+                }
+            }
+            if (!use_fused_attn) {
+                r4dx_inkling2_rel_logits_f32(P(r), P(a.rel_proj.data()), P(rel),
+                                             static_cast<int>(T * hl), static_cast<int>(drel),
+                                             static_cast<int>(ext), s);
+            }
+            if (!batch_sink_kv) {
+                r4dx_inkling2_dense_bf16(P(xq), H, P(a.sink.data()), P(sink), 0, hl,
+                                         static_cast<int>(T), static_cast<int>(hl),
+                                         static_cast<int>(H), s);
+            }
+        });
+        float* dk = full ? arena_.Alloc<float>(static_cast<size_t>(T * kvl * 4), 16) : nullptr;
+        float* dv = full ? arena_.Alloc<float>(static_cast<size_t>(T * kvl * 4), 16) : nullptr;
+        ProfiledCall(prof, sr, "attn.kv_conv", [&] {
+            if (full) {
+                if (batch_sink_kv) {
+                    r4dx_inkling2_dense_sink_kvconv_bf16(
+                        P(xq), P(xk), P(xv), P(a.sink.data()), P(a.k_conv_proj.data()),
+                        P(a.v_conv_proj.data()), P(sink), P(dk), P(dv), static_cast<int>(T),
+                        static_cast<int>(hl), static_cast<int>(kvl * 4), static_cast<int>(H), s);
+                } else if (T <= 16) {
+                    r4dx_inkling2_dense2_bf16(P(xk), P(xv), P(a.k_conv_proj.data()),
+                                              P(a.v_conv_proj.data()), P(dk), P(dv),
+                                              static_cast<int>(T), static_cast<int>(kvl * 4),
+                                              static_cast<int>(H), s);
+                } else {
+                    r4dx_inkling2_dense_bf16(P(xk), H, P(a.k_conv_proj.data()), P(dk), 0, kvl * 4,
+                                             static_cast<int>(T), static_cast<int>(kvl * 4),
+                                             static_cast<int>(H), s);
+                    r4dx_inkling2_dense_bf16(P(xv), H, P(a.v_conv_proj.data()), P(dv), 0, kvl * 4,
+                                             static_cast<int>(T), static_cast<int>(kvl * 4),
+                                             static_cast<int>(H), s);
+                }
+            }
+            const int32_t* seq_table =
+                full ? table_batch_full_.data() : table_batch_ring_.data();
+            int max_seq_len_kv = 1;
+            for (const BatchSeqSpan& sp : *batch_seqs) max_seq_len_kv = std::max(max_seq_len_kv, sp.len);
+            if (batch_desc != nullptr && !full && !slot_fp8 && hd == 128 && max_seq_len_kv <= 16) {
+                const R4dxInkling2Ptrs16* hk =
+                    capture_conv_hist ? &batch_conv_hist_ptrs_[static_cast<size_t>(slot * 4 + 0)]
+                                      : nullptr;
+                const R4dxInkling2Ptrs16* hv =
+                    capture_conv_hist ? &batch_conv_hist_ptrs_[static_cast<size_t>(slot * 4 + 1)]
+                                      : nullptr;
+                r4dx_inkling2_sconv_kv_paged_bf16_batch(
+                    P(klin), P(vlin), P(a.k_conv.data()), P(a.v_conv.data()),
+                    &batch_conv_ptrs_[static_cast<size_t>(slot * 4 + 0)],
+                    &batch_conv_ptrs_[static_cast<size_t>(slot * 4 + 1)], hk, hv,
+                    static_cast<float>(cfg.qk_clip), static_cast<float>(cfg.rms_norm_eps),
+                    &batch_kv_ptrs_[static_cast<size_t>(slot)], P(seq_table), bs, kvl * bs * 2 * hd,
+                    static_cast<int64_t>(bs) * 2 * hd, batch_desc, static_cast<int>(kvl), s);
+            } else if (batch_desc != nullptr && full && hd == 128 && max_seq_len_kv <= 16) {
+                const R4dxInkling2Ptrs16* hk =
+                    capture_conv_hist ? &batch_conv_hist_ptrs_[static_cast<size_t>(slot * 4 + 0)]
+                                      : nullptr;
+                const R4dxInkling2Ptrs16* hv =
+                    capture_conv_hist ? &batch_conv_hist_ptrs_[static_cast<size_t>(slot * 4 + 1)]
+                                      : nullptr;
+                r4dx_inkling2_sconv_dyn_kv_paged_batch(
+                    P(klin), P(vlin), P(dk), P(dv), P(a.k_conv_static.data()),
+                    P(a.v_conv_static.data()),
+                    &batch_conv_ptrs_[static_cast<size_t>(slot * 4 + 0)],
+                    &batch_conv_ptrs_[static_cast<size_t>(slot * 4 + 1)], hk, hv,
+                    static_cast<float>(cfg.qk_clip), static_cast<float>(cfg.rms_norm_eps),
+                    &batch_kv_ptrs_[static_cast<size_t>(slot)], slot_fp8 ? 1 : 0, P(seq_table), bs,
+                    kvl * bs * 2 * hd, static_cast<int64_t>(bs) * 2 * hd, batch_desc,
+                    static_cast<int>(kvl), s);
+            } else {
+                for (const BatchSeqSpan& sp : *batch_seqs) {
+                BatchSlotState& bslot = batch_slots_[static_cast<size_t>(sp.batch_slot)];
+                const int64_t seq_kv_ptr =
+                    slot_fp8 ? P(bslot.kv_fp8[static_cast<size_t>(slot)].data())
+                             : P(bslot.kv[static_cast<size_t>(slot)].data());
+                const int64_t kst = P(bslot.conv.data() + conv_off_[static_cast<size_t>(slot * 4 + 0)]);
+                const int64_t vst = P(bslot.conv.data() + conv_off_[static_cast<size_t>(slot * 4 + 1)]);
+                const int64_t khist = capture_conv_hist
+                    ? P(bslot.conv_hist.data() + conv_hist_off_[static_cast<size_t>(slot * 4 + 0)])
+                    : 0;
+                const int64_t vhist = capture_conv_hist
+                    ? P(bslot.conv_hist.data() + conv_hist_off_[static_cast<size_t>(slot * 4 + 1)])
+                    : 0;
+                const uint16_t* kl_sp = klin + static_cast<int64_t>(sp.row_off) * kv_in_stride;
+                const uint16_t* vl_sp = vlin + static_cast<int64_t>(sp.row_off) * kv_in_stride;
+                if (!full && !slot_fp8 && hd == 128 && sp.len <= 16) {
+                    r4dx_inkling2_sconv_kv_paged_bf16(
+                        P(kl_sp), P(vl_sp), P(a.k_conv.data()), P(a.v_conv.data()), kst, vst, khist,
+                        vhist, static_cast<float>(cfg.qk_clip),
+                        static_cast<float>(cfg.rms_norm_eps), sp.pos0, 0, seq_kv_ptr, P(seq_table),
+                        bs, kvl * bs * 2 * hd, static_cast<int64_t>(bs) * 2 * hd, sp.len,
+                        static_cast<int>(kvl), s);
+                } else if (full && hd == 128 && sp.len <= 16) {
+                    r4dx_inkling2_sconv_dyn_kv_paged(
+                        P(kl_sp), P(vl_sp), P(dk + static_cast<int64_t>(sp.row_off) * kvl * 4),
+                        P(dv + static_cast<int64_t>(sp.row_off) * kvl * 4),
+                        P(a.k_conv_static.data()), P(a.v_conv_static.data()), kst, vst, khist,
+                        vhist, static_cast<float>(cfg.qk_clip),
+                        static_cast<float>(cfg.rms_norm_eps), sp.pos0, 0, seq_kv_ptr,
+                        slot_fp8 ? 1 : 0, P(seq_table), bs, kvl * bs * 2 * hd,
+                        static_cast<int64_t>(bs) * 2 * hd, sp.len, static_cast<int>(kvl), s);
+                } else {
+                    float* kc = arena_.Alloc<float>(static_cast<size_t>(sp.len * C), 16);
+                    float* vc = arena_.Alloc<float>(static_cast<size_t>(sp.len * C), 16);
+                    if (full) {
+                        r4dx_inkling2_sconv_dynamic_hist_f32(
+                            P(kl_sp), 1, P(dk + static_cast<int64_t>(sp.row_off) * kvl * 4), 0,
+                            P(a.k_conv_static.data()), kst, P(kc), khist, sp.len,
+                            static_cast<int>(C), static_cast<int>(kvl), s);
+                        r4dx_inkling2_sconv_dynamic_hist_f32(
+                            P(vl_sp), 1, P(dv + static_cast<int64_t>(sp.row_off) * kvl * 4), 0,
+                            P(a.v_conv_static.data()), vst, P(vc), vhist, sp.len,
+                            static_cast<int>(C), static_cast<int>(kvl), s);
+                    } else {
+                        r4dx_inkling2_sconv_static_pair_hist_f32(
+                            P(kl_sp), P(vl_sp), 1, P(a.k_conv.data()), P(a.v_conv.data()), kst, vst,
+                            P(kc), P(vc), khist, vhist, sp.len, static_cast<int>(C), s);
+                    }
+                    R4dxInkling2HeadOut paged{};
+                    paged.kind = 1;
+                    paged.out = seq_kv_ptr;
+                    paged.block_table = P(seq_table);
+                    paged.block_size = bs;
+                    paged.kv_block_stride = kvl * bs * 2 * hd;
+                    paged.kv_head_stride = static_cast<int64_t>(bs) * 2 * hd;
+                    paged.out_fp8 = slot_fp8 ? 1 : 0;
+                    paged.col_offset = 0;
+                    r4dx_inkling2_head_clip(P(kc), 0, C, 0, static_cast<float>(cfg.qk_clip),
+                                            sp.pos0, 0.0f, 1.0f, &paged, sp.len,
+                                            static_cast<int>(kvl), static_cast<int>(hd), s);
+                    paged.col_offset = static_cast<int>(hd);
+                    r4dx_inkling2_head_rms(P(vc), 0, C, static_cast<float>(cfg.rms_norm_eps),
+                                           sp.pos0, &paged, sp.len, static_cast<int>(kvl),
+                                           static_cast<int>(hd), s);
+                }
+            }
+            }
+        });
+        ProfiledCall(prof, sr, "attn.core", [&] {
+            constexpr int kMaxSplits = 32;
+            int max_seq_len = 1;
+            for (const BatchSeqSpan& sp : *batch_seqs) max_seq_len = std::max(max_seq_len, sp.len);
+            const int32_t* seq_table =
+                full ? table_batch_full_.data() : table_batch_ring_.data();
+            if (batch_desc != nullptr && use_fused_attn && max_seq_len <= 16) {
+                float* attn_ws = arena_.Alloc<float>(
+                    static_cast<size_t>(T * hl * kMaxSplits * (hd + 2)), 16);
+                R4dxInkling2AttnFusedArgs af{};
+                af.q = P(q);
+                af.kv = 1;
+                af.block_table = P(seq_table);
+                af.out = P(ao);
+                af.r = P(r);
+                af.rel_proj = P(a.rel_proj.data());
+                af.sink = P(sink);
+                af.workspace = P(attn_ws);
+                af.q_len = static_cast<int>(T);
+                af.q_heads = static_cast<int>(hl);
+                af.kv_heads = static_cast<int>(kvl);
+                af.head_dim = static_cast<int>(hd);
+                af.block_size = bs;
+                af.window = static_cast<int>(cfg.Window(v.layer));
+                af.d_rel = static_cast<int>(drel);
+                af.rel_extent = static_cast<int>(ext);
+                af.max_splits = kMaxSplits;
+                af.scale = 1.0f / std::sqrt(static_cast<float>(hd));
+                af.kv_block_stride = kvl * bs * 2 * hd;
+                af.kv_head_stride = static_cast<int64_t>(bs) * 2 * hd;
+                af.kv_fp8 = slot_fp8 ? 1 : 0;
+                af.gate = fused_gate ? P(gt) : 0;
+                af.gate_row_stride = fused_gate ? g_in_stride : 0;
+                af.fp8_wmma = 0;
+                af.kv_identity_table = full ? 1 : 0;
+                const int rc = r4dx_inkling2_attn_fused_batch_bf16kv(
+                    &af, batch_desc, &batch_kv_ptrs_[static_cast<size_t>(slot)], s);
+                if (rc != 0)
+                    throw std::runtime_error(
+                        "Inkling2Model: r4dx_inkling2_attn_fused_batch_bf16kv refused launch (" +
+                        std::to_string(rc) + ")");
+            } else {
+            float* attn_ws = use_fused_attn
+                ? arena_.Alloc<float>(static_cast<size_t>(max_seq_len * hl * kMaxSplits * (hd + 2)),
+                                      16)
+                : nullptr;
+            for (const BatchSeqSpan& sp : *batch_seqs) {
+                BatchSlotState& bslot = batch_slots_[static_cast<size_t>(sp.batch_slot)];
+                const int64_t seq_kv_ptr =
+                    slot_fp8 ? P(bslot.kv_fp8[static_cast<size_t>(slot)].data())
+                             : P(bslot.kv[static_cast<size_t>(slot)].data());
+                if (use_fused_attn) {
+                    R4dxInkling2AttnFusedArgs af{};
+                    af.q = P(q + static_cast<int64_t>(sp.row_off) * hl * hd);
+                    af.kv = seq_kv_ptr;
+                    af.block_table = P(seq_table);
+                    af.out = P(ao + static_cast<int64_t>(sp.row_off) * hl * hd);
+                    af.r = P(r + static_cast<int64_t>(sp.row_off) * hl * drel);
+                    af.rel_proj = P(a.rel_proj.data());
+                    af.sink = P(sink + static_cast<int64_t>(sp.row_off) * hl);
+                    af.workspace = P(attn_ws);
+                    af.q_len = sp.len;
+                    af.q_heads = static_cast<int>(hl);
+                    af.kv_heads = static_cast<int>(kvl);
+                    af.head_dim = static_cast<int>(hd);
+                    af.block_size = bs;
+                    af.ctx = static_cast<int>(sp.pos0 + sp.len);
+                    af.window = static_cast<int>(cfg.Window(v.layer));
+                    af.d_rel = static_cast<int>(drel);
+                    af.rel_extent = static_cast<int>(ext);
+                    af.max_splits = kMaxSplits;
+                    af.scale = 1.0f / std::sqrt(static_cast<float>(hd));
+                    af.kv_block_stride = kvl * bs * 2 * hd;
+                    af.kv_head_stride = static_cast<int64_t>(bs) * 2 * hd;
+                    af.kv_fp8 = slot_fp8 ? 1 : 0;
+                    af.gate = fused_gate ? P(gt + static_cast<int64_t>(sp.row_off) * g_in_stride) : 0;
+                    af.gate_row_stride = fused_gate ? g_in_stride : 0;
+                    af.fp8_wmma = 0;
+                    af.kv_identity_table = full ? 1 : 0;
+                    const int rc = r4dx_inkling2_attn_fused_bf16kv(&af, s);
+                    if (rc != 0)
+                        throw std::runtime_error(
+                            "Inkling2Model: r4dx_inkling2_attn_fused_bf16kv refused batch launch (" +
+                            std::to_string(rc) + ")");
+                } else {
+                    R4dxInkling2AttnRefArgs ar{};
+                    ar.q = P(q + static_cast<int64_t>(sp.row_off) * hl * hd);
+                    ar.kv = seq_kv_ptr;
+                    ar.block_table = P(seq_table);
+                    ar.out = P(ao + static_cast<int64_t>(sp.row_off) * hl * hd);
+                    ar.rel = P(rel + static_cast<int64_t>(sp.row_off) * hl * ext);
+                    ar.sink = P(sink + static_cast<int64_t>(sp.row_off) * hl);
+                    ar.q_len = sp.len;
+                    ar.q_heads = static_cast<int>(hl);
+                    ar.kv_heads = static_cast<int>(kvl);
+                    ar.head_dim = static_cast<int>(hd);
+                    ar.block_size = bs;
+                    ar.ctx = static_cast<int>(sp.pos0 + sp.len);
+                    ar.window = static_cast<int>(cfg.Window(v.layer));
+                    ar.rel_extent = static_cast<int>(ext);
+                    ar.scale = 1.0f / std::sqrt(static_cast<float>(hd));
+                    ar.kv_block_stride = kvl * bs * 2 * hd;
+                    ar.kv_head_stride = static_cast<int64_t>(bs) * 2 * hd;
+                    const int rc = r4dx_inkling2_attn_ref_bf16kv(&ar, s);
+                    if (rc != 0)
+                        throw std::runtime_error(
+                            "Inkling2Model: r4dx_inkling2_attn_ref_bf16kv refused batch launch (" +
+                            std::to_string(rc) + ")");
+                }
+            }
+            }
+        });
+    } else {
     // q + r head_clip (fused into 1 launch when hd <= 128 && drel <= 128)
     ProfiledCall(prof, sr, "attn.rel_sink", [&] {
         if (!concat_all5 && !concat_qgr) {
@@ -1202,10 +1659,9 @@ void Inkling2Model::Attention(const Inkling2Visit& v, const uint16_t* xq, const 
                                static_cast<int>(T), static_cast<int>(kvl), static_cast<int>(hd), s);
     });
     // attention, gate, o
-    const bool fused_gate = use_fused_attn && T <= 16 && (concat_all5 || concat_qgr);
-    uint16_t* ao = arena_.Alloc<uint16_t>(static_cast<size_t>(T * hl * hd), 16);
-    ProfiledCall(prof, sr, "attn.core", [&] {
-        if (use_fused_attn) {
+        const bool inner_fused_gate = fused_gate;
+        ProfiledCall(prof, sr, "attn.core", [&] {
+            if (use_fused_attn) {
             constexpr int kMaxSplits = 32;
             float* attn_ws =
                 (T <= 16)
@@ -1269,8 +1725,8 @@ void Inkling2Model::Attention(const Inkling2Visit& v, const uint16_t* xq, const 
             af.kv_head_stride = static_cast<int64_t>(bs) * 2 * hd;
             af.pos_dev = pos_dev_ptr;
             af.kv_fp8 = slot_fp8 ? 1 : 0;
-            af.gate = fused_gate ? P(gt) : 0;
-            af.gate_row_stride = fused_gate ? g_in_stride : 0;
+            af.gate = inner_fused_gate ? P(gt) : 0;
+            af.gate_row_stride = inner_fused_gate ? g_in_stride : 0;
             af.fp8_wmma = AttnFp8WmmaEnabled() ? 1 : 0;
             af.kv_fp8_scratch = P(kv_fp8_s);
             af.kv_fp8_scale = P(kv_sc_s);
@@ -1307,6 +1763,7 @@ void Inkling2Model::Attention(const Inkling2Visit& v, const uint16_t* xq, const 
                     std::to_string(rc) + ")");
         }
     });
+    }
     ProfiledCall(prof, sr, "gemm:attn.gate_o", [&] {
         if (!concat_all5 && !concat_qgr) {
             if (has_concat)
@@ -1693,7 +2150,9 @@ void Inkling2Model::Moe(int64_t layer, const uint16_t* x, uint16_t* out, int64_t
 // ------------------------------------------------------------------------------------------------------
 
 void Inkling2Model::RunVisit(const Inkling2Visit& v, Chunk& c, int64_t T, SpanAccumulator* prof,
-                             bool use_pos_dev, bool graph_long_ctx, bool capture_conv_hist) {
+                             bool use_pos_dev, bool graph_long_ctx, bool capture_conv_hist,
+                             const std::vector<BatchSeqSpan>* batch_seqs,
+                             const R4dxInkling2BatchDesc* batch_desc) {
     const Inkling2Config& cfg = container_.Config();
     const Inkling2LayerWeights& w = container_.Layer(v.layer);
     const hipStream_t sr = stream_.get();
@@ -1800,27 +2259,65 @@ void Inkling2Model::RunVisit(const Inkling2Visit& v, Chunk& c, int64_t T, SpanAc
     uint16_t* o = arena_.Alloc<uint16_t>(n, 16);
     float* o_f32 = use_fp32_ar ? arena_.Alloc<float>(n, 16) : nullptr;
     Attention(v, xq, xk, xv, o, T, prof, use_pos_dev, graph_long_ctx, capture_conv_hist, o_f32,
-              xq_fp8, xq_sc, xk_fp8, xk_sc, xv_fp8, xv_sc);
+              xq_fp8, xq_sc, xk_fp8, xk_sc, xv_fp8, xv_sc, batch_seqs, batch_desc);
 
     // post-attention convolution; a block boundary keeps the incoming partial as a block
     ProfiledCall(prof, sr, "conv.post_attn", [&] {
-        const int64_t hist2 = capture_conv_hist ? P(ConvHist(v.cache_slot, 2)) : 0;
         const int64_t o_in = use_fp32_ar ? P(o_f32) : P(o);
         const int o_bf16 = use_fp32_ar ? 0 : 1;
-        if (cfg.IsBoundary(v.layer)) {
-            c.B.push_back(c.h);
-            const int hn = c.Acquire();
-            r4dx_inkling2_sconv_static_hist_norm_f32(
-                o_in, o_bf16, P(w.attn_conv.data()), P(ConvState(v.cache_slot, 2)), 0,
-                P(pool_[static_cast<size_t>(hn)].data()), hist2,
-                P(pool_inv_rms_[static_cast<size_t>(hn)].data()), static_cast<int>(T),
-                static_cast<int>(H), eps, s);
-            c.h = hn;
+        if (batch_seqs != nullptr) {
+            int dst_idx = c.h;
+            if (cfg.IsBoundary(v.layer)) {
+                c.B.push_back(c.h);
+                dst_idx = c.Acquire();
+            }
+            float* dst_buf = pool_[static_cast<size_t>(dst_idx)].data();
+            float* inv_buf = pool_inv_rms_[static_cast<size_t>(dst_idx)].data();
+            const float* add_base = cfg.IsBoundary(v.layer) ? nullptr : h;
+            if (batch_desc != nullptr) {
+                const R4dxInkling2Ptrs16* h2 =
+                    capture_conv_hist
+                        ? &batch_conv_hist_ptrs_[static_cast<size_t>(v.cache_slot * 4 + 2)]
+                        : nullptr;
+                r4dx_inkling2_sconv_static_hist_norm_batch_f32(
+                    o_in, o_bf16, P(w.attn_conv.data()),
+                    &batch_conv_ptrs_[static_cast<size_t>(v.cache_slot * 4 + 2)], P(add_base),
+                    P(dst_buf), h2, P(inv_buf), batch_desc, static_cast<int>(H), eps, s);
+            } else {
+                for (const BatchSeqSpan& sp : *batch_seqs) {
+                    BatchSlotState& bslot = batch_slots_[static_cast<size_t>(sp.batch_slot)];
+                    const int64_t row_off = static_cast<int64_t>(sp.row_off) * H;
+                    const int64_t st_ptr = P(bslot.conv.data() +
+                                             conv_off_[static_cast<size_t>(v.cache_slot * 4 + 2)]);
+                    const int64_t hist2 = capture_conv_hist
+                        ? P(bslot.conv_hist.data() +
+                            conv_hist_off_[static_cast<size_t>(v.cache_slot * 4 + 2)])
+                        : 0;
+                    const int64_t sp_in = use_fp32_ar ? P(o_f32 + row_off) : P(o + row_off);
+                    r4dx_inkling2_sconv_static_hist_norm_f32(
+                        sp_in, o_bf16, P(w.attn_conv.data()), st_ptr,
+                        add_base != nullptr ? P(add_base + row_off) : 0, P(dst_buf + row_off), hist2,
+                        P(inv_buf + sp.row_off), sp.len, static_cast<int>(H), eps, s);
+                }
+            }
+            c.h = dst_idx;
         } else {
-            r4dx_inkling2_sconv_static_hist_norm_f32(
-                o_in, o_bf16, P(w.attn_conv.data()), P(ConvState(v.cache_slot, 2)), P(h), P(h),
-                hist2, P(pool_inv_rms_[static_cast<size_t>(c.h)].data()), static_cast<int>(T),
-                static_cast<int>(H), eps, s);
+            const int64_t hist2 = capture_conv_hist ? P(ConvHist(v.cache_slot, 2)) : 0;
+            if (cfg.IsBoundary(v.layer)) {
+                c.B.push_back(c.h);
+                const int hn = c.Acquire();
+                r4dx_inkling2_sconv_static_hist_norm_f32(
+                    o_in, o_bf16, P(w.attn_conv.data()), P(ConvState(v.cache_slot, 2)), 0,
+                    P(pool_[static_cast<size_t>(hn)].data()), hist2,
+                    P(pool_inv_rms_[static_cast<size_t>(hn)].data()), static_cast<int>(T),
+                    static_cast<int>(H), eps, s);
+                c.h = hn;
+            } else {
+                r4dx_inkling2_sconv_static_hist_norm_f32(
+                    o_in, o_bf16, P(w.attn_conv.data()), P(ConvState(v.cache_slot, 2)), P(h), P(h),
+                    hist2, P(pool_inv_rms_[static_cast<size_t>(c.h)].data()), static_cast<int>(T),
+                    static_cast<int>(H), eps, s);
+            }
         }
     });
     h = pool_[static_cast<size_t>(c.h)].data();
@@ -1880,13 +2377,45 @@ void Inkling2Model::RunVisit(const Inkling2Visit& v, Chunk& c, int64_t T, SpanAc
     float* f_f32 = use_fp32_ar ? arena_.Alloc<float>(n, 16) : nullptr;
     Moe(v.layer, xm, f, T, v.index, prof, f_f32, xm_fp8, xm_sc);
     ProfiledCall(prof, sr, "conv.post_mlp", [&] {
-        const int64_t hist3 = capture_conv_hist ? P(ConvHist(v.cache_slot, 3)) : 0;
-        const int64_t f_in = use_fp32_ar ? P(f_f32) : P(f);
         const int f_bf16 = use_fp32_ar ? 0 : 1;
-        r4dx_inkling2_sconv_static_hist_norm_f32(f_in, f_bf16, P(w.mlp_conv.data()),
-                                                 P(ConvState(v.cache_slot, 3)), P(h), P(h), hist3,
-                                                 P(pool_inv_rms_[static_cast<size_t>(c.h)].data()),
-                                                 static_cast<int>(T), static_cast<int>(H), eps, s);
+        if (batch_seqs != nullptr) {
+            float* inv_buf = pool_inv_rms_[static_cast<size_t>(c.h)].data();
+            const int64_t f_in_all = use_fp32_ar ? P(f_f32) : P(f);
+            if (batch_desc != nullptr) {
+                const R4dxInkling2Ptrs16* h3 =
+                    capture_conv_hist
+                        ? &batch_conv_hist_ptrs_[static_cast<size_t>(v.cache_slot * 4 + 3)]
+                        : nullptr;
+                r4dx_inkling2_sconv_static_hist_norm_batch_f32(
+                    f_in_all, f_bf16, P(w.mlp_conv.data()),
+                    &batch_conv_ptrs_[static_cast<size_t>(v.cache_slot * 4 + 3)], P(h), P(h), h3,
+                    P(inv_buf), batch_desc, static_cast<int>(H), eps, s);
+            } else {
+                for (const BatchSeqSpan& sp : *batch_seqs) {
+                    BatchSlotState& bslot = batch_slots_[static_cast<size_t>(sp.batch_slot)];
+                    const int64_t row_off = static_cast<int64_t>(sp.row_off) * H;
+                    const int64_t f_in = use_fp32_ar ? P(f_f32 + row_off) : P(f + row_off);
+                    const int64_t st_ptr = P(bslot.conv.data() +
+                                             conv_off_[static_cast<size_t>(v.cache_slot * 4 + 3)]);
+                    const int64_t hist3 = capture_conv_hist
+                        ? P(bslot.conv_hist.data() +
+                            conv_hist_off_[static_cast<size_t>(v.cache_slot * 4 + 3)])
+                        : 0;
+                    r4dx_inkling2_sconv_static_hist_norm_f32(
+                        f_in, f_bf16, P(w.mlp_conv.data()), st_ptr, P(h + row_off), P(h + row_off),
+                        hist3, P(inv_buf + sp.row_off), sp.len, static_cast<int>(H), eps, s);
+                }
+            }
+        } else {
+            const int64_t hist3 = capture_conv_hist ? P(ConvHist(v.cache_slot, 3)) : 0;
+            const int64_t f_in = use_fp32_ar ? P(f_f32) : P(f);
+            r4dx_inkling2_sconv_static_hist_norm_f32(f_in, f_bf16, P(w.mlp_conv.data()),
+                                                     P(ConvState(v.cache_slot, 3)), P(h), P(h),
+                                                     hist3,
+                                                     P(pool_inv_rms_[static_cast<size_t>(c.h)].data()),
+                                                     static_cast<int>(T), static_cast<int>(H), eps,
+                                                     s);
+        }
     });
     arena_.Rewind(mark);
 }
@@ -2638,6 +3167,32 @@ void Inkling2Model::DsparkLogitsArgmaxAsync(const uint16_t* base_bf16, const uin
     }
 }
 
+void Inkling2Model::DsparkLogitsArgmaxRowsAsync(const uint16_t* base_bf16, int64_t base_row_stride,
+                                                const uint16_t* delta_bf16, int64_t delta_row_stride,
+                                                const uint16_t* bias_bf16, int32_t* out_toks_dev,
+                                                int rows) {
+    const hipStream_t sr = stream_.get();
+    const int64_t s = P(sr);
+    if (comm_ != nullptr) {
+        r4dx_inkling2_dspark_add_argmax_rows_bf16(
+            P(base_bf16), base_row_stride, P(delta_bf16), delta_row_stride, P(bias_bf16),
+            P(dspark_argmax_ws_.data()), P(verify_argmax_pair_dev_.data()), 1, rows,
+            static_cast<int>(vocab_local_valid_), s);
+        const bool ok = comm_->AllReduceArgmaxRows(
+            verify_argmax_pair_dev_.data(), static_cast<int32_t>(container_.Config().HeadRowBegin()),
+            rows, out_toks_dev, sr);
+        if (!ok) {
+            throw std::logic_error(
+                "Inkling2Model::DsparkLogitsArgmaxRowsAsync: TpComm does not support AllReduceArgmaxRows");
+        }
+    } else {
+        r4dx_inkling2_dspark_add_argmax_rows_bf16(
+            P(base_bf16), base_row_stride, P(delta_bf16), delta_row_stride, P(bias_bf16),
+            P(dspark_argmax_ws_.data()), P(out_toks_dev), 0, rows,
+            static_cast<int>(vocab_local_valid_), s);
+    }
+}
+
 void Inkling2Model::DsparkLogitsSummary(const uint16_t* base_bf16, const uint16_t* delta_bf16,
                                         const uint16_t* bias_bf16, float inv_temp,
                                         kernels::RowSummary* out) {
@@ -2769,6 +3324,7 @@ std::vector<int32_t> Inkling2Model::DecodeStepDflashGreedy(int32_t token_id, int
         *walk_len_out = k;
     return out;
 }
+
 
 std::vector<int32_t> Inkling2Model::DecodeStepDflashSampled(int32_t token_id, int64_t draft_k,
                                                             const kernels::SampleParams& params,
@@ -2992,6 +3548,769 @@ std::vector<int32_t> Inkling2Model::DecodeStepDflashSampled(int32_t token_id, in
     if (walk_len_out != nullptr)
         *walk_len_out = k;
     return out;
+}
+
+void Inkling2Model::RunBatchForward(const std::vector<int32_t>& ids,
+                                    const std::vector<BatchSeqSpan>& spans, bool capture_taps,
+                                    bool capture_conv_hist) {
+    const int64_t T = static_cast<int64_t>(ids.size());
+    if (T < 1 || T > max_chunk_)
+        throw std::runtime_error("Inkling2Model::RunBatchForward: batch rows exceed max_chunk_");
+    const Inkling2Config& cfg = container_.Config();
+    const int64_t H = cfg.hidden_size;
+    const hipStream_t sr = stream_.get();
+    const int64_t s = P(sr);
+    for (int32_t id : ids) {
+        if (id < 0 || id >= cfg.vocab_size)
+            throw std::invalid_argument("Inkling2Model::RunBatchForward: token id outside vocab");
+    }
+    std::copy(ids.begin(), ids.end(), ids_host_.data());
+    ids_dev_.CopyFromHostAsync(ids_host_.data(), static_cast<size_t>(T), stream_);
+
+    arena_.Reset();
+    Chunk c;
+    c.used.assign(pool_.size(), false);
+    c.h = c.Acquire();
+    {
+        const size_t emark = arena_.Mark();
+        uint16_t* e = arena_.Alloc<uint16_t>(static_cast<size_t>(T * H), 16);
+        r4dx_embedding_gather_bf16(P(container_.EmbedTokens().data()), P(ids_dev_.data()), P(e), T,
+                                   H, cfg.vocab_size, s);
+        float* h0 = pool_[static_cast<size_t>(c.h)].data();
+        r4dx_rmsnorm_plain_bf16(P(e), P(container_.EmbedNorm().data()), P(h0), T, H,
+                                static_cast<float>(cfg.rms_norm_eps), /*out_fp32=*/1, s);
+        r4dx_inkling2_row_inv_rms_f32(P(h0), P(pool_inv_rms_[static_cast<size_t>(c.h)].data()),
+                                      static_cast<int>(T), static_cast<int>(H),
+                                      static_cast<float>(cfg.rms_norm_eps), s);
+        arena_.Rewind(emark);
+    }
+
+    R4dxInkling2BatchDesc desc{};
+    desc.n_seqs = static_cast<int>(spans.size());
+    desc.total_rows = static_cast<int>(T);
+    for (size_t i = 0; i < spans.size() && i < 16; ++i) {
+        desc.row_off[i] = spans[i].row_off;
+        desc.len[i] = spans[i].len;
+        desc.pos0[i] = static_cast<int>(spans[i].pos0);
+        desc.slot[i] = spans[i].batch_slot;
+    }
+
+    const size_t base_mark = arena_.Mark();
+    for (const Inkling2Visit& v : visits_) {
+        if (v.phase == Inkling2Visit::Phase::kLoop && v.pass >= 1 && v.loop_j == 0) {
+            c.Release(c.prev_h);
+            for (int b : c.prev_B) c.Release(b);
+            c.prev_B.assign(c.B.begin() + static_cast<std::ptrdiff_t>(c.n_pre + 1), c.B.end());
+            c.prev_h = c.h;
+            c.B = c.B_pre;
+            c.h = c.h_pre;
+        }
+        if (v.phase == Inkling2Visit::Phase::kPost && v.layer == cfg.loop_end) {
+            c.Release(c.prev_h);
+            for (int b : c.prev_B) c.Release(b);
+            c.prev_h = -1;
+            c.prev_B.clear();
+        }
+        if (capture_taps) {
+            int tap_idx = -1;
+            if (v.index == 5)
+                tap_idx = 0;
+            else if (v.index == 23)
+                tap_idx = 1;
+            else if (v.index == 41)
+                tap_idx = 2;
+            if (tap_idx >= 0) {
+                r4dx_f32_to_bf16(P(pool_[static_cast<size_t>(c.h)].data()),
+                                 P(dspark_taps_[static_cast<size_t>(tap_idx)].data()), T * H, s);
+            }
+        }
+        RunVisit(v, c, T, nullptr, /*use_pos_dev=*/false, /*graph_long_ctx=*/true,
+                 capture_conv_hist, &spans, spans.size() <= 16 ? &desc : nullptr);
+        if (v.phase == Inkling2Visit::Phase::kPre && v.layer == cfg.loop_start - 1) {
+            c.h_pre = c.h;
+            c.B_pre = c.B;
+            c.n_pre = c.B.size();
+        }
+    }
+    arena_.Rewind(base_mark);
+
+    uint16_t* final_bf16 = capture_taps
+                               ? dspark_taps_[3].data()
+                               : arena_.Alloc<uint16_t>(static_cast<size_t>(T * H), 16);
+    {
+        int64_t st[6]{}, inv[6]{};
+        int k = 0;
+        for (int b : c.B) {
+            st[k] = P(pool_[static_cast<size_t>(b)].data());
+            inv[k] = P(pool_inv_rms_[static_cast<size_t>(b)].data());
+            ++k;
+        }
+        st[k] = P(pool_[static_cast<size_t>(c.h)].data());
+        inv[k] = P(pool_inv_rms_[static_cast<size_t>(c.h)].data());
+        ++k;
+        r4dx_inkling2_attnres_prenorm_f32(
+            st, inv, k, P(container_.FinalQuery().data()), 1, 0, P(container_.FinalNorm().data()),
+            P(final_bf16), static_cast<int>(T), static_cast<int>(H),
+            static_cast<float>(cfg.rms_norm_eps), s);
+    }
+    Lin(container_.LmHead(), final_bf16, lg_bf16_dev_.data(), T);
+    arena_.Reset();
+}
+
+std::vector<int32_t> Inkling2Model::DecodeBatch(const std::vector<BatchDecodeRow>& rows) {
+    if (batch_slots_count_ <= 0)
+        throw std::logic_error("Inkling2Model::DecodeBatch: model was not loaded with batch_slots");
+    if (rows.empty())
+        throw std::invalid_argument("Inkling2Model::DecodeBatch: empty rows");
+    const int64_t B = static_cast<int64_t>(rows.size());
+    if (B > max_verify_rows_)
+        throw std::invalid_argument("Inkling2Model::DecodeBatch: rows exceed max_verify_rows_");
+
+    std::vector<bool> seen(static_cast<size_t>(batch_slots_count_), false);
+    std::vector<int32_t> ids;
+    std::vector<BatchSeqSpan> spans;
+    ids.reserve(static_cast<size_t>(B));
+    spans.reserve(static_cast<size_t>(B));
+    bool any_greedy = false;
+    bool any_sampled = false;
+    for (int64_t i = 0; i < B; ++i) {
+        const BatchDecodeRow& r = rows[static_cast<size_t>(i)];
+        if (r.slot < 0 || r.slot >= batch_slots_count_)
+            throw std::out_of_range("Inkling2Model::DecodeBatch: slot out of range");
+        if (seen[static_cast<size_t>(r.slot)])
+            throw std::invalid_argument("Inkling2Model::DecodeBatch: duplicate slot");
+        seen[static_cast<size_t>(r.slot)] = true;
+        const BatchSlotState& bs = batch_slots_[static_cast<size_t>(r.slot)];
+        if (!bs.live)
+            throw std::logic_error("Inkling2Model::DecodeBatch: slot is not live");
+        if (bs.pos >= batch_ctx_)
+            throw std::runtime_error("Inkling2Model::DecodeBatch: slot position reached batch_ctx");
+        if (r.params.temperature > 0.0f && r.rng == nullptr)
+            throw std::invalid_argument("Inkling2Model::DecodeBatch: sampled row needs rng");
+        ids.push_back(r.token);
+        spans.push_back(BatchSeqSpan{r.slot, static_cast<int>(i), 1, bs.pos});
+        if (r.params.temperature <= 0.0f)
+            any_greedy = true;
+        else
+            any_sampled = true;
+    }
+
+    const Inkling2Config& cfg = container_.Config();
+    const hipStream_t sr = stream_.get();
+    const int64_t s = P(sr);
+    const int64_t vl = cfg.HeadRowsLocal();
+    const int64_t H = cfg.hidden_size;
+
+    const bool capture_taps = (dspark_ != nullptr);
+    RunBatchForward(ids, spans, capture_taps, /*capture_conv_hist=*/false);
+
+    std::vector<int32_t> greedy_toks;
+    bool greedy_tp_fast = false;
+    if (any_greedy) {
+        if (FastArgmaxEnabled()) {
+            r4dx_inkling2_softcap_argmax_rows_bf16(
+                P(lg_bf16_dev_.data()), vl, static_cast<int>(B),
+                static_cast<int>(vocab_local_valid_), static_cast<float>(cfg.final_logit_softcap),
+                P(softcap_argmax_ws_.data()),
+                comm_ != nullptr ? P(verify_argmax_pair_dev_.data())
+                                 : P(verify_argmax_dev_.data()),
+                comm_ != nullptr ? 1 : 0, s);
+        } else {
+            r4dx_inkling2_logit_softcap_f32(
+                P(lg_bf16_dev_.data()), 1, vl, P(verify_logits_dev_.data()), vl,
+                static_cast<int>(B), static_cast<int>(vl),
+                static_cast<float>(cfg.final_logit_softcap), s);
+            if (vocab_local_valid_ < vl) {
+                for (int64_t r = 0; r < B; ++r) {
+                    R4DX_HIP_CHECK(hipMemsetD32Async(
+                        reinterpret_cast<hipDeviceptr_t>(verify_logits_dev_.data() + r * vl +
+                                                         vocab_local_valid_),
+                        static_cast<int>(kNegInfBits),
+                        static_cast<size_t>(vl - vocab_local_valid_), sr));
+                }
+            }
+            if (comm_ != nullptr) {
+                r4dx_argmax_rows_f32(P(verify_logits_dev_.data()), vl,
+                                     P(verify_argmax_pair_dev_.data()),
+                                     P(verify_argmax_pair_dev_.data() + 1), 2, B, vl, s);
+            } else {
+                r4dx_argmax_rows_f32(P(verify_logits_dev_.data()), vl,
+                                     P(verify_argmax_dev_.data()), 0, 1, B, vocab_local_valid_, s);
+            }
+        }
+        if (comm_ != nullptr) {
+            greedy_tp_fast = comm_->AllReduceArgmaxRows(
+                verify_argmax_pair_dev_.data(), static_cast<int32_t>(cfg.HeadRowBegin()),
+                static_cast<int>(B), verify_argmax_dev_.data(), sr);
+            if (greedy_tp_fast) {
+                R4DX_HIP_CHECK(hipMemcpyAsync(verify_argmax_host_.data(), verify_argmax_dev_.data(),
+                                              static_cast<size_t>(B) * sizeof(int32_t),
+                                              hipMemcpyDeviceToHost, sr));
+            } else {
+                R4DX_HIP_CHECK(hipMemcpyAsync(
+                    verify_pairs_host_.data(), verify_argmax_pair_dev_.data(),
+                    static_cast<size_t>(2 * B) * sizeof(int32_t), hipMemcpyDeviceToHost, sr));
+            }
+        } else {
+            R4DX_HIP_CHECK(hipMemcpyAsync(verify_argmax_host_.data(), verify_argmax_dev_.data(),
+                                          static_cast<size_t>(B) * sizeof(int32_t),
+                                          hipMemcpyDeviceToHost, sr));
+        }
+    }
+
+    if (any_sampled && !(any_greedy && !FastArgmaxEnabled())) {
+        r4dx_inkling2_logit_softcap_f32(P(lg_bf16_dev_.data()), 1, vl, P(verify_logits_dev_.data()),
+                                        vl, static_cast<int>(B), static_cast<int>(vl),
+                                        static_cast<float>(cfg.final_logit_softcap), s);
+        if (vocab_local_valid_ < vl) {
+            for (int64_t r = 0; r < B; ++r) {
+                R4DX_HIP_CHECK(hipMemsetD32Async(
+                    reinterpret_cast<hipDeviceptr_t>(verify_logits_dev_.data() + r * vl +
+                                                     vocab_local_valid_),
+                    static_cast<int>(kNegInfBits), static_cast<size_t>(vl - vocab_local_valid_),
+                    sr));
+            }
+        }
+    }
+
+    if (capture_taps) {
+        std::vector<InjectTapsBatchItem> tap_items(static_cast<size_t>(B));
+        for (int64_t i = 0; i < B; ++i) {
+            const int slot = rows[static_cast<size_t>(i)].slot;
+            tap_items[static_cast<size_t>(i)] =
+                InjectTapsBatchItem{slot, static_cast<int>(i), 1, batch_slots_[static_cast<size_t>(slot)].pos};
+        }
+        dspark_->InjectTapsBatch(dspark_taps_[0].data(), dspark_taps_[1].data(), dspark_taps_[2].data(),
+                                 dspark_taps_[3].data(), tap_items, stream_, arena_);
+    }
+
+    stream_.Synchronize();
+
+    if (any_greedy) {
+        greedy_toks.resize(static_cast<size_t>(B));
+        if (comm_ != nullptr && !greedy_tp_fast) {
+            MergeVerifyPairs(verify_pairs_host_.data(), B, &greedy_toks);
+        } else {
+            std::memcpy(greedy_toks.data(), verify_argmax_host_.data(),
+                        static_cast<size_t>(B) * sizeof(int32_t));
+        }
+    }
+
+    std::vector<int32_t> out(static_cast<size_t>(B));
+    for (int64_t i = 0; i < B; ++i) {
+        const BatchDecodeRow& r = rows[static_cast<size_t>(i)];
+        BatchSlotState& bs = batch_slots_[static_cast<size_t>(r.slot)];
+        if (r.params.temperature <= 0.0f) {
+            out[static_cast<size_t>(i)] = greedy_toks[static_cast<size_t>(i)];
+        } else {
+            const float inv_t = SummaryInvTemperature(r.params);
+            if (inv_t == 0.0f || vocab_local_valid_ <= R4DX_TOPK_LSE_K) {
+                GatherVerifyVocabRow(i, &sampled_row_scratch_);
+                out[static_cast<size_t>(i)] =
+                    kernels::Sample(sampled_row_scratch_.data(), Vocab(), r.params, *r.rng);
+            } else {
+                r4dx_topk_lse_f32_ws(P(verify_logits_dev_.data() + i * vl),
+                                     P(verify_summary_ids_dev_.data()),
+                                     P(verify_summary_vals_dev_.data()),
+                                     P(verify_summary_lse_dev_.data()), 1,
+                                     comm_ != nullptr ? vl : vocab_local_valid_, inv_t, s,
+                                     comm_ != nullptr ? P(topk_lse_ws_.data()) : 0);
+                R4DX_HIP_CHECK(hipMemcpyAsync(verify_summary_ids_host_.data(),
+                                              verify_summary_ids_dev_.data(),
+                                              R4DX_TOPK_LSE_K * sizeof(int32_t),
+                                              hipMemcpyDeviceToHost, sr));
+                R4DX_HIP_CHECK(hipMemcpyAsync(verify_summary_vals_host_.data(),
+                                              verify_summary_vals_dev_.data(),
+                                              R4DX_TOPK_LSE_K * sizeof(float),
+                                              hipMemcpyDeviceToHost, sr));
+                R4DX_HIP_CHECK(hipMemcpyAsync(verify_summary_lse_host_.data(),
+                                              verify_summary_lse_dev_.data(), sizeof(float),
+                                              hipMemcpyDeviceToHost, sr));
+                stream_.Synchronize();
+                std::vector<kernels::RowSummary> rs(1);
+                rs[0].k = R4DX_TOPK_LSE_K;
+                rs[0].vocab = comm_ != nullptr ? cfg.HeadRowsLocal() : vocab_local_valid_;
+                rs[0].inv_temperature = inv_t;
+                rs[0].lse = verify_summary_lse_host_.data()[0];
+                for (int j = 0; j < R4DX_TOPK_LSE_K; ++j) {
+                    rs[0].ids[j] = verify_summary_ids_host_.data()[j];
+                    rs[0].vals[j] = verify_summary_vals_host_.data()[j];
+                }
+                if (comm_ != nullptr) MergeVerifySummaries(1, &rs);
+                const double u = kernels::DrawUniform01(*r.rng);
+                const kernels::SummarySampleResult sr_res =
+                    kernels::SampleFromSummary(rs[0], r.params, u);
+                if (sr_res.resolved) {
+                    out[static_cast<size_t>(i)] = sr_res.token;
+                } else {
+                    ++sampled_fallback_rows_;
+                    GatherVerifyVocabRow(i, &sampled_row_scratch_);
+                    out[static_cast<size_t>(i)] =
+                        kernels::SampleCanonical(sampled_row_scratch_.data(), Vocab(), r.params, u);
+                }
+            }
+        }
+        bs.pos += 1;
+    }
+    return out;
+}
+
+std::vector<BatchDflashResult> Inkling2Model::DecodeBatchDflash(
+    const std::vector<BatchDflashRow>& rows) {
+    if (batch_slots_count_ <= 0 || !dspark_)
+        throw std::logic_error(
+            "Inkling2Model::DecodeBatchDflash: requires batch_slots > 0 and loaded DSpark");
+    if (rows.empty())
+        throw std::invalid_argument("Inkling2Model::DecodeBatchDflash: empty rows");
+    const int64_t B = static_cast<int64_t>(rows.size());
+    if (B > max_verify_rows_)
+        throw std::invalid_argument("Inkling2Model::DecodeBatchDflash: rows exceed capacity");
+
+    const Inkling2Config& cfg = container_.Config();
+    const hipStream_t sr = stream_.get();
+    const int64_t s = P(sr);
+    const int64_t H = cfg.hidden_size;
+    const int64_t vl = cfg.HeadRowsLocal();
+
+    std::vector<bool> seen(static_cast<size_t>(batch_slots_count_), false);
+    const int64_t per_slot_cap = std::max<int64_t>(1, max_verify_rows_ / B) - 1;
+    const bool adapt_enabled = DsparkAdaptEnabled();
+    const bool spec_sample = DsparkSpecSampleEnabled();
+
+    const auto embed_anchor = [&](int32_t id, uint16_t* out_bf16) {
+        ids_host_.data()[0] = id;
+        ids_dev_.CopyFromHostAsync(ids_host_.data(), 1, stream_);
+        const size_t emark = arena_.Mark();
+        uint16_t* e = arena_.Alloc<uint16_t>(static_cast<size_t>(H), 16);
+        r4dx_embedding_gather_bf16(P(container_.EmbedTokens().data()), P(ids_dev_.data()), P(e), 1,
+                                   H, cfg.vocab_size, s);
+        r4dx_rmsnorm_plain_bf16(P(e), P(container_.EmbedNorm().data()), P(out_bf16), 1, H,
+                                static_cast<float>(cfg.rms_norm_eps), /*out_fp32=*/0, s);
+        arena_.Rewind(emark);
+    };
+    const auto embed_anchors_batch = [&](const std::vector<int32_t>& ids, uint16_t* out_bf16) {
+        const int64_t N = static_cast<int64_t>(ids.size());
+        if (N <= 0) return;
+        std::copy(ids.begin(), ids.end(), ids_host_.data());
+        ids_dev_.CopyFromHostAsync(ids_host_.data(), static_cast<size_t>(N), stream_);
+        const size_t emark = arena_.Mark();
+        uint16_t* e = arena_.Alloc<uint16_t>(static_cast<size_t>(N * H), 16);
+        r4dx_embedding_gather_bf16(P(container_.EmbedTokens().data()), P(ids_dev_.data()), P(e), N,
+                                   H, cfg.vocab_size, s);
+        r4dx_rmsnorm_plain_bf16(P(e), P(container_.EmbedNorm().data()), P(out_bf16), N, H,
+                                static_cast<float>(cfg.rms_norm_eps), /*out_fp32=*/0, s);
+        arena_.Rewind(emark);
+    };
+    const auto lm_argmax = [&](const uint16_t* h_bf16) { return LmHeadArgmaxFromBf16(h_bf16); };
+    const auto lm_batch = [&](const uint16_t* h_bf16, int64_t M, uint16_t* out_bf16) {
+        Lin(container_.LmHead(), h_bf16, out_bf16, M);
+    };
+    const auto lg_argmax = [&](const uint16_t* base_bf16, const uint16_t* delta_bf16,
+                               const uint16_t* bias_bf16) -> int32_t {
+        return DsparkLogitsArgmax(base_bf16, delta_bf16, bias_bf16);
+    };
+    const bool use_async_markov = DsparkAsyncMarkovEnabled() &&
+                                  (comm_ == nullptr || comm_->IsGraphCapturable());
+    DsparkLogitsArgmaxAsyncFn lg_argmax_async;
+    DsparkLogitsArgmaxRowsAsyncFn lg_argmax_rows_async;
+    if (use_async_markov) {
+        lg_argmax_async = [&](const uint16_t* base_bf16, const uint16_t* delta_bf16,
+                              const uint16_t* bias_bf16, int32_t* out_tok_dev) {
+            DsparkLogitsArgmaxAsync(base_bf16, delta_bf16, bias_bf16, out_tok_dev);
+        };
+        lg_argmax_rows_async = [&](const uint16_t* base_bf16, int64_t base_row_stride,
+                                   const uint16_t* delta_bf16, int64_t delta_row_stride,
+                                   const uint16_t* bias_bf16, int32_t* out_toks_dev, int n_rows) {
+            DsparkLogitsArgmaxRowsAsync(base_bf16, base_row_stride, delta_bf16, delta_row_stride,
+                                        bias_bf16, out_toks_dev, n_rows);
+        };
+    }
+
+    struct PerSeqDraft {
+        int64_t k = 0;
+        int64_t k_max = 0;
+        int64_t pos_before = 0;
+        bool adapt = false;
+        bool is_greedy = true;
+        float inv_t = 0.0f;
+        std::vector<int32_t> drafted;
+        std::vector<TopKDist> draft_dists;
+    };
+    std::vector<PerSeqDraft> drafts(static_cast<size_t>(B));
+    std::vector<int32_t> all_ids;
+    std::vector<BatchSeqSpan> spans;
+    all_ids.reserve(static_cast<size_t>(B * 8));
+    spans.reserve(static_cast<size_t>(B));
+
+    bool any_greedy = false;
+    bool any_sampled = false;
+    std::vector<DraftBatchItem> draft_items;
+    std::vector<int> draft_orig_idx;
+    draft_items.reserve(static_cast<size_t>(B));
+    draft_orig_idx.reserve(static_cast<size_t>(B));
+
+    for (int64_t i = 0; i < B; ++i) {
+        const BatchDflashRow& r = rows[static_cast<size_t>(i)];
+        if (r.slot < 0 || r.slot >= batch_slots_count_)
+            throw std::out_of_range("Inkling2Model::DecodeBatchDflash: slot out of range");
+        if (seen[static_cast<size_t>(r.slot)])
+            throw std::invalid_argument("Inkling2Model::DecodeBatchDflash: duplicate slot");
+        seen[static_cast<size_t>(r.slot)] = true;
+        BatchSlotState& bs = batch_slots_[static_cast<size_t>(r.slot)];
+        if (!bs.live)
+            throw std::logic_error("Inkling2Model::DecodeBatchDflash: slot is not live");
+        if (bs.pos >= batch_ctx_)
+            throw std::runtime_error(
+                "Inkling2Model::DecodeBatchDflash: slot position reached batch_ctx");
+        if (r.params.temperature > 0.0f && r.rng == nullptr)
+            throw std::invalid_argument("Inkling2Model::DecodeBatchDflash: sampled row needs rng");
+
+        PerSeqDraft& pd = drafts[static_cast<size_t>(i)];
+        pd.pos_before = bs.pos;
+        pd.is_greedy = (r.params.temperature <= 0.0f);
+        pd.inv_t = pd.is_greedy ? 0.0f : SummaryInvTemperature(r.params);
+        if (!pd.is_greedy && (pd.inv_t == 0.0f || vocab_local_valid_ <= R4DX_TOPK_LSE_K)) {
+            pd.k = 0;
+        } else {
+            pd.k_max = (r.draft_k > 0) ? std::min<int64_t>(r.draft_k, dspark_->NumSpecTokens())
+                                       : dspark_->NumSpecTokens();
+            pd.adapt = adapt_enabled && pd.k_max >= 3;
+            int64_t k = pd.adapt ? std::clamp<int64_t>(bs.adapt_k, 2, pd.k_max) : pd.k_max;
+            k = std::min<int64_t>(k, per_slot_cap);
+            k = std::min<int64_t>(k, batch_ctx_ - bs.pos - 1);
+            pd.k = std::max<int64_t>(0, k);
+        }
+
+        if (pd.k > 0) {
+            if (!pd.is_greedy && spec_sample) pd.draft_dists.reserve(static_cast<size_t>(pd.k));
+            draft_items.push_back(DraftBatchItem{r.slot, r.token, bs.pos, pd.k});
+            draft_orig_idx.push_back(static_cast<int>(i));
+        }
+        if (pd.is_greedy)
+            any_greedy = true;
+        else
+            any_sampled = true;
+    }
+
+    if (!draft_items.empty()) {
+        DsparkBatchLogitsStepFn per_seq_step;
+        if (any_sampled && spec_sample) {
+            per_seq_step = [&](int seq_idx, int64_t /*step_idx*/, const uint16_t* base_bf16,
+                               const uint16_t* delta_bf16, const uint16_t* bias_bf16) -> int32_t {
+                const int orig_i = draft_orig_idx[static_cast<size_t>(seq_idx)];
+                const BatchDflashRow& r = rows[static_cast<size_t>(orig_i)];
+                PerSeqDraft& pd = drafts[static_cast<size_t>(orig_i)];
+                if (pd.is_greedy) return DsparkLogitsArgmax(base_bf16, delta_bf16, bias_bf16);
+                kernels::RowSummary q_sum;
+                DsparkLogitsSummary(base_bf16, delta_bf16, bias_bf16, pd.inv_t, &q_sum);
+                TopKDist qd = BuildTopKDist(q_sum, r.params, /*force_close_topk=*/true);
+                const int32_t tok = qd.Sample(kernels::DrawUniform01(*r.rng));
+                pd.draft_dists.push_back(qd);
+                return tok;
+            };
+        }
+        std::vector<std::vector<int32_t>> drafted_batch = dspark_->DraftBatch(
+            draft_items, stream_, arena_, embed_anchor, embed_anchors_batch, lm_argmax, lm_batch,
+            lg_argmax, lg_argmax_async, lg_argmax_rows_async, per_seq_step);
+        for (size_t di = 0; di < draft_items.size(); ++di) {
+            drafts[static_cast<size_t>(draft_orig_idx[di])].drafted = std::move(drafted_batch[di]);
+        }
+    }
+
+    for (int64_t i = 0; i < B; ++i) {
+        const BatchDflashRow& r = rows[static_cast<size_t>(i)];
+        BatchSlotState& bs = batch_slots_[static_cast<size_t>(r.slot)];
+        const PerSeqDraft& pd = drafts[static_cast<size_t>(i)];
+        R4DX_HIP_CHECK(hipMemcpyAsync(bs.conv_bak.data(), bs.conv.data(), bs.conv.bytes(),
+                                      hipMemcpyDeviceToDevice, sr));
+        const int row_off = static_cast<int>(all_ids.size());
+        all_ids.push_back(r.token);
+        all_ids.insert(all_ids.end(), pd.drafted.begin(), pd.drafted.end());
+        spans.push_back(BatchSeqSpan{r.slot, row_off, static_cast<int>(1 + pd.k), bs.pos});
+    }
+
+    const int64_t total_rows = static_cast<int64_t>(all_ids.size());
+    RunBatchForward(all_ids, spans, /*capture_taps=*/true, /*capture_conv_hist=*/true);
+
+    std::vector<int32_t> greedy_toks;
+    bool greedy_tp_fast = false;
+    if (any_greedy) {
+        if (FastArgmaxEnabled()) {
+            r4dx_inkling2_softcap_argmax_rows_bf16(
+                P(lg_bf16_dev_.data()), vl, static_cast<int>(total_rows),
+                static_cast<int>(vocab_local_valid_), static_cast<float>(cfg.final_logit_softcap),
+                P(softcap_argmax_ws_.data()),
+                comm_ != nullptr ? P(verify_argmax_pair_dev_.data())
+                                 : P(verify_argmax_dev_.data()),
+                comm_ != nullptr ? 1 : 0, s);
+        } else {
+            r4dx_inkling2_logit_softcap_f32(
+                P(lg_bf16_dev_.data()), 1, vl, P(verify_logits_dev_.data()), vl,
+                static_cast<int>(total_rows), static_cast<int>(vl),
+                static_cast<float>(cfg.final_logit_softcap), s);
+            if (vocab_local_valid_ < vl) {
+                for (int64_t r = 0; r < total_rows; ++r) {
+                    R4DX_HIP_CHECK(hipMemsetD32Async(
+                        reinterpret_cast<hipDeviceptr_t>(verify_logits_dev_.data() + r * vl +
+                                                         vocab_local_valid_),
+                        static_cast<int>(kNegInfBits),
+                        static_cast<size_t>(vl - vocab_local_valid_), sr));
+                }
+            }
+            if (comm_ != nullptr) {
+                r4dx_argmax_rows_f32(P(verify_logits_dev_.data()), vl,
+                                     P(verify_argmax_pair_dev_.data()),
+                                     P(verify_argmax_pair_dev_.data() + 1), 2, total_rows, vl, s);
+            } else {
+                r4dx_argmax_rows_f32(P(verify_logits_dev_.data()), vl,
+                                     P(verify_argmax_dev_.data()), 0, 1, total_rows,
+                                     vocab_local_valid_, s);
+            }
+        }
+        if (comm_ != nullptr) {
+            greedy_tp_fast = comm_->AllReduceArgmaxRows(
+                verify_argmax_pair_dev_.data(), static_cast<int32_t>(cfg.HeadRowBegin()),
+                static_cast<int>(total_rows), verify_argmax_dev_.data(), sr);
+            if (greedy_tp_fast) {
+                R4DX_HIP_CHECK(hipMemcpyAsync(verify_argmax_host_.data(), verify_argmax_dev_.data(),
+                                              static_cast<size_t>(total_rows) * sizeof(int32_t),
+                                              hipMemcpyDeviceToHost, sr));
+            } else {
+                R4DX_HIP_CHECK(hipMemcpyAsync(
+                    verify_pairs_host_.data(), verify_argmax_pair_dev_.data(),
+                    static_cast<size_t>(2 * total_rows) * sizeof(int32_t), hipMemcpyDeviceToHost,
+                    sr));
+            }
+        } else {
+            R4DX_HIP_CHECK(hipMemcpyAsync(verify_argmax_host_.data(), verify_argmax_dev_.data(),
+                                          static_cast<size_t>(total_rows) * sizeof(int32_t),
+                                          hipMemcpyDeviceToHost, sr));
+        }
+    }
+
+    if (any_sampled && !(any_greedy && !FastArgmaxEnabled())) {
+        r4dx_inkling2_logit_softcap_f32(P(lg_bf16_dev_.data()), 1, vl, P(verify_logits_dev_.data()),
+                                        vl, static_cast<int>(total_rows), static_cast<int>(vl),
+                                        static_cast<float>(cfg.final_logit_softcap), s);
+        if (vocab_local_valid_ < vl) {
+            for (int64_t r = 0; r < total_rows; ++r) {
+                R4DX_HIP_CHECK(hipMemsetD32Async(
+                    reinterpret_cast<hipDeviceptr_t>(verify_logits_dev_.data() + r * vl +
+                                                     vocab_local_valid_),
+                    static_cast<int>(kNegInfBits), static_cast<size_t>(vl - vocab_local_valid_),
+                    sr));
+            }
+        }
+    }
+
+    if (any_greedy || any_sampled) stream_.Synchronize();
+
+    if (any_greedy) {
+        greedy_toks.resize(static_cast<size_t>(total_rows));
+        if (comm_ != nullptr && !greedy_tp_fast) {
+            MergeVerifyPairs(verify_pairs_host_.data(), total_rows, &greedy_toks);
+        } else {
+            std::memcpy(greedy_toks.data(), verify_argmax_host_.data(),
+                        static_cast<size_t>(total_rows) * sizeof(int32_t));
+        }
+    }
+
+    const int64_t vocab = Vocab();
+    std::vector<BatchDflashResult> results(static_cast<size_t>(B));
+    std::vector<InjectTapsBatchItem> tap_items;
+    tap_items.reserve(static_cast<size_t>(B));
+
+    for (int64_t i = 0; i < B; ++i) {
+        const BatchDflashRow& r = rows[static_cast<size_t>(i)];
+        const BatchSeqSpan& sp = spans[static_cast<size_t>(i)];
+        const PerSeqDraft& pd = drafts[static_cast<size_t>(i)];
+        BatchSlotState& bs = batch_slots_[static_cast<size_t>(r.slot)];
+        BatchDflashResult& res = results[static_cast<size_t>(i)];
+        res.walk_len = pd.k;
+
+        int64_t n_keep = 0;
+        if (pd.is_greedy) {
+            res.tokens.reserve(static_cast<size_t>(1 + pd.k));
+            res.tokens.push_back(greedy_toks[static_cast<size_t>(sp.row_off)]);
+            n_keep = 1;
+            for (int64_t j = 0; j < pd.k; ++j) {
+                if (greedy_toks[static_cast<size_t>(sp.row_off + j)] ==
+                    pd.drafted[static_cast<size_t>(j)]) {
+                    res.tokens.push_back(greedy_toks[static_cast<size_t>(sp.row_off + j + 1)]);
+                    ++n_keep;
+                } else {
+                    break;
+                }
+            }
+        } else if (pd.inv_t == 0.0f || vocab_local_valid_ <= R4DX_TOPK_LSE_K) {
+            GatherVerifyVocabRow(sp.row_off, &sampled_row_scratch_);
+            res.tokens.push_back(
+                kernels::Sample(sampled_row_scratch_.data(), vocab, r.params, *r.rng));
+            n_keep = 1;
+        } else {
+            r4dx_topk_lse_f32_ws(P(verify_logits_dev_.data() + static_cast<int64_t>(sp.row_off) * vl),
+                                 P(verify_summary_ids_dev_.data()),
+                                 P(verify_summary_vals_dev_.data()),
+                                 P(verify_summary_lse_dev_.data()), sp.len,
+                                 comm_ != nullptr ? vl : vocab_local_valid_, pd.inv_t, s,
+                                 comm_ != nullptr ? P(topk_lse_ws_.data()) : 0);
+            R4DX_HIP_CHECK(hipMemcpyAsync(
+                verify_summary_ids_host_.data(), verify_summary_ids_dev_.data(),
+                static_cast<size_t>(sp.len * R4DX_TOPK_LSE_K) * sizeof(int32_t),
+                hipMemcpyDeviceToHost, sr));
+            R4DX_HIP_CHECK(hipMemcpyAsync(
+                verify_summary_vals_host_.data(), verify_summary_vals_dev_.data(),
+                static_cast<size_t>(sp.len * R4DX_TOPK_LSE_K) * sizeof(float),
+                hipMemcpyDeviceToHost, sr));
+            R4DX_HIP_CHECK(hipMemcpyAsync(verify_summary_lse_host_.data(),
+                                          verify_summary_lse_dev_.data(),
+                                          static_cast<size_t>(sp.len) * sizeof(float),
+                                          hipMemcpyDeviceToHost, sr));
+            stream_.Synchronize();
+            std::vector<kernels::RowSummary> sums(static_cast<size_t>(sp.len));
+            const int64_t row_vocab = comm_ != nullptr ? cfg.HeadRowsLocal() : vocab_local_valid_;
+            for (int row_i = 0; row_i < sp.len; ++row_i) {
+                kernels::RowSummary& rs = sums[static_cast<size_t>(row_i)];
+                rs.k = R4DX_TOPK_LSE_K;
+                rs.vocab = row_vocab;
+                rs.inv_temperature = pd.inv_t;
+                rs.lse = verify_summary_lse_host_.data()[row_i];
+                for (int j = 0; j < R4DX_TOPK_LSE_K; ++j) {
+                    rs.ids[j] = verify_summary_ids_host_.data()[row_i * R4DX_TOPK_LSE_K + j];
+                    rs.vals[j] = verify_summary_vals_host_.data()[row_i * R4DX_TOPK_LSE_K + j];
+                }
+            }
+            if (comm_ != nullptr) MergeVerifySummaries(sp.len, &sums);
+
+            res.tokens.reserve(static_cast<size_t>(1 + pd.k));
+            if (spec_sample && static_cast<int64_t>(pd.draft_dists.size()) == pd.k && pd.k > 0) {
+                bool all_accepted = true;
+                for (int64_t j = 0; j < pd.k; ++j) {
+                    const int32_t d_tok = pd.drafted[static_cast<size_t>(j)];
+                    const TopKDist& qd = pd.draft_dists[static_cast<size_t>(j)];
+                    const TopKDist pd_dist =
+                        BuildTopKDist(sums[static_cast<size_t>(j)], r.params, false);
+                    const double q_p = qd.Prob(d_tok);
+                    double p_p = pd_dist.Prob(d_tok);
+                    bool have_full = false;
+                    if (p_p == 0.0 && !pd_dist.closed && pd_dist.tail_mass > 0.0) {
+                        ++sampled_fallback_rows_;
+                        GatherVerifyVocabRow(sp.row_off + j, &sampled_row_scratch_);
+                        have_full = true;
+                        const float max_s =
+                            sums[static_cast<size_t>(j)].vals[0] / r.params.temperature;
+                        const double s_full = std::exp(
+                            static_cast<double>(sums[static_cast<size_t>(j)].lse) -
+                            static_cast<double>(sums[static_cast<size_t>(j)].vals[0]) *
+                                static_cast<double>(sums[static_cast<size_t>(j)].inv_temperature));
+                        if (d_tok >= 0 && d_tok < vocab && s_full > 0.0) {
+                            p_p = std::exp(static_cast<double>(
+                                      sampled_row_scratch_[static_cast<size_t>(d_tok)] /
+                                          r.params.temperature -
+                                      max_s)) /
+                                  s_full;
+                        }
+                    }
+                    const double u = kernels::DrawUniform01(*r.rng);
+                    if (q_p > 0.0 && u * q_p <= p_p) {
+                        res.tokens.push_back(d_tok);
+                        ++n_keep;
+                        continue;
+                    }
+                    double residual[kernels::kRowSummaryMaxK];
+                    double res_sum = 0.0;
+                    for (int m_i = 0; m_i < pd_dist.n; ++m_i) {
+                        residual[m_i] =
+                            std::max(0.0, pd_dist.probs[m_i] - qd.Prob(pd_dist.ids[m_i]));
+                        res_sum += residual[m_i];
+                    }
+                    const double u2 = kernels::DrawUniform01(*r.rng);
+                    const double total_mass = res_sum + pd_dist.tail_mass;
+                    int32_t tok = -1;
+                    if (total_mass > 0.0 && (pd_dist.closed || u2 * total_mass < res_sum)) {
+                        const double target = u2 * total_mass;
+                        double cum = 0.0;
+                        tok = pd_dist.ids[pd_dist.n - 1];
+                        for (int m_i = 0; m_i < pd_dist.n; ++m_i) {
+                            cum += residual[m_i];
+                            if (target < cum) {
+                                tok = pd_dist.ids[m_i];
+                                break;
+                            }
+                        }
+                    } else {
+                        if (!have_full) {
+                            ++sampled_fallback_rows_;
+                            GatherVerifyVocabRow(sp.row_off + j, &sampled_row_scratch_);
+                        }
+                        tok =
+                            kernels::SampleCanonical(sampled_row_scratch_.data(), vocab, r.params,
+                                                     u2);
+                    }
+                    res.tokens.push_back(tok);
+                    ++n_keep;
+                    all_accepted = false;
+                    break;
+                }
+                if (all_accepted) {
+                    const double u = kernels::DrawUniform01(*r.rng);
+                    const kernels::SummarySampleResult sr_res =
+                        kernels::SampleFromSummary(sums[static_cast<size_t>(pd.k)], r.params, u);
+                    int32_t tok = sr_res.token;
+                    if (!sr_res.resolved) {
+                        ++sampled_fallback_rows_;
+                        GatherVerifyVocabRow(sp.row_off + pd.k, &sampled_row_scratch_);
+                        tok =
+                            kernels::SampleCanonical(sampled_row_scratch_.data(), vocab, r.params,
+                                                     u);
+                    }
+                    res.tokens.push_back(tok);
+                    ++n_keep;
+                }
+            } else {
+                for (int64_t j = 0; j <= pd.k; ++j) {
+                    const double u = kernels::DrawUniform01(*r.rng);
+                    const kernels::SummarySampleResult sr_res =
+                        kernels::SampleFromSummary(sums[static_cast<size_t>(j)], r.params, u);
+                    int32_t tok = sr_res.token;
+                    if (!sr_res.resolved) {
+                        ++sampled_fallback_rows_;
+                        GatherVerifyVocabRow(sp.row_off + j, &sampled_row_scratch_);
+                        tok =
+                            kernels::SampleCanonical(sampled_row_scratch_.data(), vocab, r.params,
+                                                     u);
+                    }
+                    res.tokens.push_back(tok);
+                    ++n_keep;
+                    if (j < pd.k && tok == pd.drafted[static_cast<size_t>(j)]) continue;
+                    break;
+                }
+            }
+        }
+
+        if (n_keep < 1 + pd.k) {
+            r4dx_inkling2_sconv_rollback_batch_f32(
+                P(bs.conv_bak.data()), P(bs.conv_hist.data()), P(bs.conv.data()),
+                P(conv_off_dev_.data()), P(conv_hist_off_dev_.data()), P(conv_ch_dev_.data()),
+                static_cast<int>(conv_off_.size()), conv_max_ch_, static_cast<int>(n_keep), s);
+        }
+        bs.pos = pd.pos_before + n_keep;
+        tap_items.push_back(
+            InjectTapsBatchItem{r.slot, sp.row_off, static_cast<int>(n_keep), pd.pos_before});
+
+        if (pd.adapt) {
+            if (n_keep == 1 + pd.k)
+                bs.adapt_k = std::min<int64_t>(pd.k + 1, pd.k_max);
+            else if (n_keep == 1)
+                bs.adapt_k = std::max<int64_t>(2, pd.k - 1);
+        }
+    }
+
+    dspark_->InjectTapsBatch(dspark_taps_[0].data(), dspark_taps_[1].data(), dspark_taps_[2].data(),
+                             dspark_taps_[3].data(), tap_items, stream_, arena_);
+
+    if (!AsyncPostVerifyEnabled()) stream_.Synchronize();
+    return results;
 }
 
 void Inkling2Model::MergeSummary(kernels::RowSummary* out) {

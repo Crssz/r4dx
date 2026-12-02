@@ -469,7 +469,6 @@ inline ServerArgs ParseServerArgs(int argc, char** argv) {
   }
   if (a.batch > 0) {
     if (a.mtp > 0) throw ServerUsageError("--batch and --mtp cannot be combined (a batched step decodes one plain token per sequence)");
-    if (!a.dflash.empty()) throw ServerUsageError("--batch and --dflash cannot be combined (a batched step decodes one plain token per sequence)");
     if (a.max_queue < a.batch) {
       throw ServerUsageError("--max-queue must be >= --batch (" + std::to_string(a.batch) + "): the queue feeds the slots");
     }

@@ -406,6 +406,8 @@ std::unique_ptr<Inkling2TpModel> Inkling2TpModel::Load(const ModelOptions& opts,
            if (s.index == 0) {
              rank0_global_config = mm.GetContainer().GenericConfig();
              m->has_vision_ = mm.HasVision();
+             m->batch_slot_ctx_ = mm.BatchSlotCtx();
+             m->batch_dflash_enabled_ = mm.BatchDflashEnabled();
            }
          },
          CmdKind::kPlain, kNoStall);
@@ -849,6 +851,76 @@ int32_t Inkling2TpModel::DecodeStepSampled(int32_t token_id, const kernels::Samp
   RequireAllEqual(r, "DecodeStepSampled token");
   RequireRngsEqual(*rngs, "DecodeStepSampled");
   rng = (*rngs)[0];
+  return r[0];
+}
+
+void Inkling2TpModel::BatchImport(int slot) {
+  RunCollective([slot](Inkling2Model& m, int) { m.BatchImport(slot); });
+}
+
+void Inkling2TpModel::BatchRelease(int slot) {
+  RunCollective([slot](Inkling2Model& m, int) { m.BatchRelease(slot); });
+}
+
+std::vector<int32_t> Inkling2TpModel::DecodeBatch(const std::vector<BatchDecodeRow>& rows) {
+  const size_t nranks = ranks_.size();
+  auto rank_rngs = std::make_shared<std::vector<std::vector<std::mt19937_64>>>(nranks);
+  auto rank_rows = std::make_shared<std::vector<std::vector<BatchDecodeRow>>>(nranks);
+  for (size_t rk = 0; rk < nranks; ++rk) {
+    (*rank_rngs)[rk].resize(rows.size());
+    (*rank_rows)[rk] = rows;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      if (rows[i].rng != nullptr) {
+        (*rank_rngs)[rk][i] = *rows[i].rng;
+        (*rank_rows)[rk][i].rng = &(*rank_rngs)[rk][i];
+      }
+    }
+  }
+  const std::vector<std::vector<int32_t>> r =
+      RunCollective([rank_rows](Inkling2Model& m, int slot) {
+        return m.DecodeBatch((*rank_rows)[static_cast<size_t>(slot)]);
+      });
+  RequireAllEqual(r, "DecodeBatch tokens");
+  for (size_t i = 0; i < rows.size(); ++i) {
+    if (rows[i].rng == nullptr) continue;
+    for (size_t rk = 1; rk < nranks; ++rk) {
+      if (!((*rank_rngs)[rk][i] == (*rank_rngs)[0][i])) {
+        Diverged("ranks consumed different draws in DecodeBatch row " + std::to_string(i));
+      }
+    }
+    *rows[i].rng = (*rank_rngs)[0][i];
+  }
+  return r[0];
+}
+
+std::vector<BatchDflashResult> Inkling2TpModel::DecodeBatchDflash(const std::vector<BatchDflashRow>& rows) {
+  const size_t nranks = ranks_.size();
+  auto rank_rngs = std::make_shared<std::vector<std::vector<std::mt19937_64>>>(nranks);
+  auto rank_rows = std::make_shared<std::vector<std::vector<BatchDflashRow>>>(nranks);
+  for (size_t rk = 0; rk < nranks; ++rk) {
+    (*rank_rngs)[rk].resize(rows.size());
+    (*rank_rows)[rk] = rows;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      if (rows[i].rng != nullptr) {
+        (*rank_rngs)[rk][i] = *rows[i].rng;
+        (*rank_rows)[rk][i].rng = &(*rank_rngs)[rk][i];
+      }
+    }
+  }
+  const std::vector<std::vector<BatchDflashResult>> r =
+      RunCollective([rank_rows](Inkling2Model& m, int slot) {
+        return m.DecodeBatchDflash((*rank_rows)[static_cast<size_t>(slot)]);
+      });
+  RequireAllEqual(r, "DecodeBatchDflash results");
+  for (size_t i = 0; i < rows.size(); ++i) {
+    if (rows[i].rng == nullptr) continue;
+    for (size_t rk = 1; rk < nranks; ++rk) {
+      if (!((*rank_rngs)[rk][i] == (*rank_rngs)[0][i])) {
+        Diverged("ranks consumed different draws in DecodeBatchDflash row " + std::to_string(i));
+      }
+    }
+    *rows[i].rng = (*rank_rngs)[0][i];
+  }
   return r[0];
 }
 

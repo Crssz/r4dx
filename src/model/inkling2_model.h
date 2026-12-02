@@ -37,12 +37,13 @@
 #include "inkling2_container.h"
 #include "inkling2_dspark.h"
 #include "inkling2_vision_tower.h"
-#include "model_types.h"
+#include "batch_row.h"
 #include "model_types.h"
 #include "r4dx/core/arena.hpp"
 #include "r4dx/core/device_buffer.hpp"
 #include "r4dx/core/pinned_buffer.hpp"
 #include "r4dx/core/stream.hpp"
+#include "r4dx/kernels/inkling2_kernels.h"
 #include "r4dx/core/tp_comm.hpp"
 #include "r4dx/kernels/sampler.hpp"
 #include "r4dx/kernels/summary_sampler.hpp"
@@ -60,6 +61,8 @@ struct Inkling2ModelOptions {
   bool prompt_checkpoint = false;
   bool enable_vision = true;
   std::string dspark_path;    // optional path to mtp.safetensors (or "auto" for bundled dspark.*)
+  int batch_slots = 0;        // 0 = single-sequence only; 2..16 = concurrent batch slots
+  int64_t batch_ctx = 32768;  // max tokens per batch slot (multiple of 16)
   // Tensor parallel (Inkling2TpModel fills these per rank).
   int tp_world = 1;
   int tp_rank = 0;
@@ -89,10 +92,17 @@ class Inkling2Model {
   int TpWorld() const { return opts_.tp_world; }
   bool DsparkEnabled() const { return dspark_ != nullptr; }
   bool HasVision() const { return vision_.HasWeights(); }
+  int BatchSlots() const { return batch_slots_count_; }
+  int64_t BatchSlotCtx() const { return batch_ctx_; }
+  bool BatchDflashEnabled() const { return batch_slots_count_ > 0 && dspark_ != nullptr; }
 
   void Reset();
   void SaveCheckpoint();
   void RestoreCheckpoint();
+  void BatchImport(int slot);
+  void BatchRelease(int slot);
+  std::vector<int32_t> DecodeBatch(const std::vector<BatchDecodeRow>& rows);
+  std::vector<BatchDflashResult> DecodeBatchDflash(const std::vector<BatchDflashRow>& rows);
 
   void EncodeImages(const float* pixel_values, int64_t total_patches, const std::vector<vision::GridThw>& grids,
                     core::DeviceBuffer<uint16_t>* out_bf16);
@@ -122,7 +132,23 @@ class Inkling2Model {
     kernels::RowSummary* out = nullptr;
   };
   struct Chunk;  // the per-chunk fp32 state (inkling2_model.cpp)
+  struct BatchSeqSpan {
+    int batch_slot = 0;
+    int row_off = 0;
+    int len = 1;
+    int64_t pos0 = 0;
+  };
+  struct BatchSlotState {
+    std::vector<core::DeviceBuffer<uint16_t>> kv;
+    std::vector<core::DeviceBuffer<uint8_t>> kv_fp8;
+    core::DeviceBuffer<float> conv, conv_bak, conv_hist;
+    int64_t pos = 0;
+    int64_t adapt_k = 3;
+    bool live = false;
+  };
 
+  void RunBatchForward(const std::vector<int32_t>& ids, const std::vector<BatchSeqSpan>& spans,
+                       bool capture_taps, bool capture_conv_hist);
   std::vector<float> RunChunk(const std::vector<int32_t>& ids, bool want_logits, int32_t* greedy_out,
                               const SummaryRequest* summary, SpanAccumulator* prof,
                               bool verify_conv_hist = false, std::vector<int32_t>* verify_greedy_out = nullptr,
@@ -131,12 +157,16 @@ class Inkling2Model {
                               const std::vector<ImageSpan>* chunk_images = nullptr,
                               const std::function<void()>* while_busy = nullptr);
   void RunVisit(const Inkling2Visit& v, Chunk& c, int64_t T, SpanAccumulator* prof, bool use_pos_dev = false,
-                bool graph_long_ctx = true, bool capture_conv_hist = false);
+                bool graph_long_ctx = true, bool capture_conv_hist = false,
+                const std::vector<BatchSeqSpan>* batch_seqs = nullptr,
+                const R4dxInkling2BatchDesc* batch_desc = nullptr);
   void Attention(const Inkling2Visit& v, const uint16_t* xq, const uint16_t* xk, const uint16_t* xv, uint16_t* out,
                  int64_t T, SpanAccumulator* prof, bool use_pos_dev = false, bool graph_long_ctx = true,
                  bool capture_conv_hist = false, float* out_f32 = nullptr, const uint8_t* xq_fp8 = nullptr,
                  const float* xq_sc = nullptr, const uint8_t* xk_fp8 = nullptr, const float* xk_sc = nullptr,
-                 const uint8_t* xv_fp8 = nullptr, const float* xv_sc = nullptr);
+                 const uint8_t* xv_fp8 = nullptr, const float* xv_sc = nullptr,
+                 const std::vector<BatchSeqSpan>* batch_seqs = nullptr,
+                 const R4dxInkling2BatchDesc* batch_desc = nullptr);
   void Moe(int64_t layer, const uint16_t* x, uint16_t* out, int64_t T, int visit, SpanAccumulator* prof,
            float* out_f32 = nullptr, const uint8_t* x_fp8 = nullptr, const float* x_sc = nullptr);
   void MsgGate(const Inkling2MsgGateWeights& g, const float* x, const float* m, float* out, int64_t T);
@@ -152,6 +182,9 @@ class Inkling2Model {
   int32_t DsparkLogitsArgmax(const uint16_t* base_bf16, const uint16_t* delta_bf16, const uint16_t* bias_bf16);
   void DsparkLogitsArgmaxAsync(const uint16_t* base_bf16, const uint16_t* delta_bf16, const uint16_t* bias_bf16,
                                int32_t* out_tok_dev);
+  void DsparkLogitsArgmaxRowsAsync(const uint16_t* base_bf16, int64_t base_row_stride, const uint16_t* delta_bf16,
+                                   int64_t delta_row_stride, const uint16_t* bias_bf16, int32_t* out_toks_dev,
+                                   int rows);
   void DsparkLogitsSummary(const uint16_t* base_bf16, const uint16_t* delta_bf16, const uint16_t* bias_bf16,
                            float inv_temp, kernels::RowSummary* out);
   void Head(const float* h_row, const std::vector<const float*>& blocks, SpanAccumulator* prof,
@@ -258,6 +291,16 @@ class Inkling2Model {
   core::DeviceBuffer<uint8_t> topk_lse_ws_;
   core::PinnedBuffer<int32_t> argmax_host_, argmax_pair_host_;
   core::PinnedBuffer<int32_t> verify_argmax_host_, verify_pairs_host_;
+
+  int batch_slots_count_ = 0;
+  int64_t batch_ctx_ = 0;
+  int64_t batch_full_blocks_ = 0, batch_ring_blocks_ = 0;
+  int64_t max_verify_rows_ = 8;
+  core::DeviceBuffer<int32_t> table_batch_full_, table_batch_ring_;
+  std::vector<BatchSlotState> batch_slots_;
+  std::vector<R4dxInkling2Ptrs16> batch_kv_ptrs_;
+  std::vector<R4dxInkling2Ptrs16> batch_conv_ptrs_;
+  std::vector<R4dxInkling2Ptrs16> batch_conv_hist_ptrs_;
   core::PinnedBuffer<int32_t> summary_ids_host_, verify_summary_ids_host_;
   core::PinnedBuffer<float> summary_vals_host_, summary_lse_host_;
   core::PinnedBuffer<float> verify_summary_vals_host_, verify_summary_lse_host_;

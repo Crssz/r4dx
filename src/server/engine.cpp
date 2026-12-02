@@ -277,11 +277,21 @@ void Engine::LoadAndStart() {
     BatchExecutor::Options bo;
     bo.slots = slots;
     bo.gather = opts_.batch_gather;
-    batch_exec_ = std::make_unique<BatchExecutor>(bo, [this](const std::vector<r4dx::model::BatchDecodeRow>& rows) {
-      return model_->DecodeBatch(rows);
-    });
-    std::fprintf(stderr, "[r4dx-server] batched decode: %d slots x %lld tokens (a prompt longer than that is refused), serialized prefill\n",
-                 slots, static_cast<long long>(model_->BatchSlotCtx()));
+    BatchExecutor::DflashFn dflash_fn;
+    const bool batch_dflash = model_->BatchDflashEnabled();
+    if (batch_dflash) {
+      dflash_fn = [this](const std::vector<r4dx::model::BatchDflashRow>& rows) {
+        return model_->DecodeBatchDflash(rows);
+      };
+    }
+    batch_exec_ = std::make_unique<BatchExecutor>(
+        bo,
+        [this](const std::vector<r4dx::model::BatchDecodeRow>& rows) { return model_->DecodeBatch(rows); },
+        std::move(dflash_fn));
+    std::fprintf(stderr,
+                 "[r4dx-server] batched decode: %d slots x %lld tokens (a prompt longer than that is refused), serialized prefill%s\n",
+                 slots, static_cast<long long>(model_->BatchSlotCtx()),
+                 batch_dflash ? " (+ DSpark speculative decode)" : "");
     for (int s = 0; s < slots; ++s) batch_workers_.emplace_back(&Engine::BatchWorkerLoop, this, s);
     return;
   }
@@ -727,7 +737,7 @@ void Engine::RunRequest(PendingRequest& req, r4dx::model::TextModel* port) {
     //
     // Computed HERE, before this request's prefill, because it also drives the drafter-injection
     // toggle immediately below -- the decode loop further down just reads it again.
-    const bool use_dflash = !opts_.model_opts.dflash_container.empty();
+    const bool use_dflash = !opts_.model_opts.dflash_container.empty() && (port == nullptr || model->DflashEnabled());
     // Per-request drafter-injection toggle (model.h's SetDflashInjectionEnabled). Every request that
     // has a drafter loaded now uses it -- greedy via DecodeStepDflashGreedy, sampled via
     // DecodeStepDflashSampled (docs/sampling.md section 9.2's lossless sample-and-match) -- so

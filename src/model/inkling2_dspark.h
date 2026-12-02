@@ -60,6 +60,30 @@ using DsparkLogitsArgmaxAsyncFn = std::function<void(const uint16_t* base_bf16, 
 // to out_bf16.
 using DsparkAnchorEmbedFn = std::function<void(int32_t token_id, uint16_t* out_bf16)>;
 
+// Batched callbacks for continuous batching across active slots:
+using DsparkAnchorsEmbedBatchFn =
+    std::function<void(const std::vector<int32_t>& token_ids, uint16_t* out_bf16)>;
+using DsparkLogitsArgmaxRowsAsyncFn = std::function<void(
+    const uint16_t* base_bf16, int64_t base_row_stride, const uint16_t* delta_bf16,
+    int64_t delta_row_stride, const uint16_t* bias_bf16, int32_t* out_toks_dev, int rows)>;
+using DsparkBatchLogitsStepFn = std::function<int32_t(
+    int seq_idx, int64_t step_idx, const uint16_t* base_bf16, const uint16_t* delta_bf16,
+    const uint16_t* bias_bf16)>;
+
+struct InjectTapsBatchItem {
+  int batch_slot = 0;
+  int row_off = 0;
+  int n_keep = 0;
+  int64_t pos0 = 0;
+};
+
+struct DraftBatchItem {
+  int batch_slot = 0;
+  int32_t anchor_token = 0;
+  int64_t anchor_pos = 0;
+  int64_t k = 0;
+};
+
 class Inkling2DsparkDraft {
   public:
     static Inkling2DsparkDraft Load(const std::string& safetensors_path, int64_t max_ctx);
@@ -80,6 +104,11 @@ class Inkling2DsparkDraft {
     void SaveCheckpoint(core::Stream& stream);
     void RestoreCheckpoint(core::Stream& stream);
 
+    void InitBatchSlots(int num_slots, int64_t batch_ctx);
+    void BatchImport(int slot, core::Stream& stream);
+    void BatchRelease(int slot);
+    int BatchSlots() const { return static_cast<int>(batch_slots_.size()); }
+
     // Precompute fold_w = lm_head @ hidden_out.weight ([vl, R] bf16) and fold_b = lm_head @
     // hidden_out.bias ([vl] bf16) so DraftGreedy runs lm_head once (batched M = max_steps) and only
     // [vl, 256] per Markov step.
@@ -91,7 +120,11 @@ class Inkling2DsparkDraft {
     // 1).
     void InjectTaps(const uint16_t* tap0, const uint16_t* tap1, const uint16_t* tap2,
                     const uint16_t* tap3, int64_t n, int64_t pos0, core::Stream& stream,
-                    core::Arena& arena);
+                    core::Arena& arena, int batch_slot = -1);
+
+    void InjectTapsBatch(const uint16_t* tap0, const uint16_t* tap1, const uint16_t* tap2,
+                         const uint16_t* tap3, const std::vector<InjectTapsBatchItem>& items,
+                         core::Stream& stream, core::Arena& arena);
 
   // Draft `max_steps` (in 1..block_size-1; 0 = block_size - 1) speculative tokens starting after `anchor_token`
   // (at position `anchor_pos`). `n_injected_` must equal `anchor_pos`.
@@ -103,7 +136,18 @@ class Inkling2DsparkDraft {
                                    const DsparkLmHeadBatchFn& lm_head_batch = {},
                                    const DsparkLogitsArgmaxFn& logits_argmax = {},
                                    const DsparkLogitsArgmaxAsyncFn& logits_argmax_async = {},
-                                   bool* replayed_full_graph_out = nullptr);
+                                   bool* replayed_full_graph_out = nullptr, int batch_slot = -1);
+
+  std::vector<std::vector<int32_t>> DraftBatch(
+      const std::vector<DraftBatchItem>& items, core::Stream& stream, core::Arena& arena,
+      const DsparkAnchorEmbedFn& embed_anchor,
+      const DsparkAnchorsEmbedBatchFn& embed_anchors_batch,
+      const DsparkLmHeadArgmaxFn& lm_head_argmax,
+      const DsparkLmHeadBatchFn& lm_head_batch,
+      const DsparkLogitsArgmaxFn& logits_argmax,
+      const DsparkLogitsArgmaxAsyncFn& logits_argmax_async,
+      const DsparkLogitsArgmaxRowsAsyncFn& logits_argmax_rows_async,
+      const DsparkBatchLogitsStepFn& per_seq_logits_step = {});
 
   private:
     struct Layer {
@@ -176,6 +220,24 @@ class Inkling2DsparkDraft {
     std::array<bool, 9> draft_full_attempted_{};
     int64_t n_injected_ = 0;
     int64_t ckpt_injected_ = -1;
+
+    struct BatchSlotLayer {
+      core::DeviceBuffer<uint16_t> k_store, v_store;
+      core::DeviceBuffer<uint8_t> k_store_fp8, v_store_fp8;
+      int slots = 0;
+    };
+    struct BatchSlot {
+      std::vector<BatchSlotLayer> layers;
+      core::DeviceBuffer<uint16_t> f_rnn;
+      core::DeviceBuffer<float> frnn_proj;
+      bool frnn_proj_valid = false;
+      int64_t n_injected = 0;
+      bool live = false;
+    };
+    std::vector<BatchSlot> batch_slots_;
+    core::DeviceBuffer<int32_t> batch_draft_toks_dev_;
+    core::PinnedBuffer<int32_t> batch_draft_toks_host_;
+    core::DeviceBuffer<uint16_t> batch_zero_state_;
 
     void ReleaseDraftGraph();
 };

@@ -203,6 +203,7 @@ class TextModel {
   // the PP-2 pipeline -- its state is resharded into the ranks before BatchImport runs, so a slot never knows).
   virtual int BatchSlots() const { return 0; }
   virtual int64_t BatchSlotCtx() const { return 0; }
+  virtual bool BatchDflashEnabled() const { return false; }
   virtual void BatchImport(int /*slot*/) {
     throw std::runtime_error("this model was not loaded for batched decode (ModelOptions::batch_slots, `--batch N`)");
   }
@@ -211,6 +212,9 @@ class TextModel {
   }
   virtual std::vector<int32_t> DecodeBatch(const std::vector<BatchDecodeRow>& /*rows*/) {
     throw std::runtime_error("this model was not loaded for batched decode (ModelOptions::batch_slots, `--batch N`)");
+  }
+  virtual std::vector<BatchDflashResult> DecodeBatchDflash(const std::vector<BatchDflashRow>& /*rows*/) {
+    throw std::runtime_error("this model was not loaded for batched speculative decode (`--batch N --dflash`)");
   }
 
   // ---- diagnostics (TP: throws core::TpUnsupportedError) ---------------------------------------

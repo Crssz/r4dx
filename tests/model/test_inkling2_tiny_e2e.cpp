@@ -47,6 +47,7 @@
 #include <string>
 #include <vector>
 
+#include "batch_row.h"
 #include "inkling2_cpu_graph.h"
 #include "inkling2_local_text_model.h"
 #include "model.h"  // ModelOptions
@@ -368,6 +369,122 @@ int main(int argc, char** argv) {
       tp.mode = TpOptions::Mode::kReal;
       std::unique_ptr<TextModel> m = LoadTextModel(opts(bf16, Layout::kBf16, 256), tp);
       cross(*m, "bf16 TP=2 real");
+    }
+    const auto batch_parity = [&](const fs::path& c, const TpOptions& tp, const std::string& tag) {
+      ModelOptions o = opts(c, Layout::kBf16, 256);
+      o.max_ctx = 128;
+      o.batch_slots = 3;
+      o.batch_ctx = 64;
+      std::unique_ptr<TextModel> bm = LoadTextModel(o, tp);
+      Check(bm->BatchSlots() == 3 && bm->BatchSlotCtx() == 64 && !bm->BatchDflashEnabled(),
+            tag + ": BatchSlots == 3, BatchSlotCtx == 64");
+
+      const std::vector<int32_t> p0(g.ids.begin(), g.ids.begin() + 6);
+      const std::vector<int32_t> p1(g.ids.begin() + 3, g.ids.begin() + 15);
+      const std::vector<int32_t> p2(g.ids.begin() + 7, g.ids.begin() + 13);
+      const std::vector<int32_t> p3(g.ids.begin() + 1, g.ids.begin() + 10);
+      const int32_t t0 = g.ids[6], t1 = g.ids[15], t2 = g.ids[13], t3 = g.ids[10];
+
+      kernels::SampleParams sp_greedy;
+      sp_greedy.temperature = 0.0f;
+      kernels::SampleParams sp_samp;
+      sp_samp.temperature = 0.8f;
+
+      const auto gen_ref = [&](const std::vector<int32_t>& prompt, int32_t first_tok, bool sampled,
+                               uint64_t seed) {
+        std::vector<int32_t> out;
+        bm->Reset();
+        (void)bm->Prefill(prompt);
+        std::mt19937_64 rng(seed);
+        int32_t cur = first_tok;
+        for (int step = 0; step < 4; ++step) {
+          cur = sampled ? bm->DecodeStepSampled(cur, sp_samp, rng) : bm->DecodeStepGreedy(cur);
+          out.push_back(cur);
+        }
+        return out;
+      };
+      const std::vector<int32_t> ref0 = gen_ref(p0, t0, false, 0);
+      const std::vector<int32_t> ref1 = gen_ref(p1, t1, false, 0);
+      const std::vector<int32_t> ref2 = gen_ref(p2, t2, true, 42);
+      const std::vector<int32_t> ref3 = gen_ref(p3, t3, false, 0);
+
+      bm->Reset();
+      (void)bm->Prefill(p0);
+      bm->BatchImport(0);
+      bm->Reset();
+      (void)bm->Prefill(p1);
+      bm->BatchImport(1);
+      bm->Reset();
+      (void)bm->Prefill(p2);
+      bm->BatchImport(2);
+
+      std::mt19937_64 batch_rng(42);
+      int32_t cur0 = t0, cur1 = t1, cur2 = t2;
+      bool parity_ok = true;
+      for (int step = 0; step < 2; ++step) {
+        const std::vector<int32_t> got = bm->DecodeBatch({
+            BatchDecodeRow{0, cur0, sp_greedy, nullptr},
+            BatchDecodeRow{1, cur1, sp_greedy, nullptr},
+            BatchDecodeRow{2, cur2, sp_samp, &batch_rng},
+        });
+        const bool step_ok = got.size() == 3 && got[0] == ref0[static_cast<size_t>(step)] &&
+                             got[1] == ref1[static_cast<size_t>(step)] &&
+                             got[2] == ref2[static_cast<size_t>(step)];
+        if (!step_ok) {
+          std::printf("  %s step %d mismatch: got [%d, %d, %d], ref [%d, %d, %d]\n", tag.c_str(), step,
+                      got.size() > 0 ? got[0] : -1, got.size() > 1 ? got[1] : -1, got.size() > 2 ? got[2] : -1,
+                      ref0[static_cast<size_t>(step)], ref1[static_cast<size_t>(step)], ref2[static_cast<size_t>(step)]);
+        }
+        parity_ok = parity_ok && step_ok;
+        if (got.size() == 3) {
+          cur0 = got[0];
+          cur1 = got[1];
+          cur2 = got[2];
+        }
+      }
+      // Release slot 1, import p3 into slot 1, and continue batched decode for 2 more steps.
+      bm->BatchRelease(1);
+      bm->Reset();
+      (void)bm->Prefill(p3);
+      bm->BatchImport(1);
+      int32_t cur3 = t3;
+      for (int step = 2; step < 4; ++step) {
+        const std::vector<int32_t> got = bm->DecodeBatch({
+            BatchDecodeRow{0, cur0, sp_greedy, nullptr},
+            BatchDecodeRow{1, cur3, sp_greedy, nullptr},
+            BatchDecodeRow{2, cur2, sp_samp, &batch_rng},
+        });
+        const bool step_ok = got.size() == 3 && got[0] == ref0[static_cast<size_t>(step)] &&
+                             got[1] == ref3[static_cast<size_t>(step - 2)] &&
+                             got[2] == ref2[static_cast<size_t>(step)];
+        if (!step_ok) {
+          std::printf("  %s reuse step %d mismatch: got [%d, %d, %d], ref [%d, %d, %d]\n", tag.c_str(), step,
+                      got.size() > 0 ? got[0] : -1, got.size() > 1 ? got[1] : -1, got.size() > 2 ? got[2] : -1,
+                      ref0[static_cast<size_t>(step)], ref3[static_cast<size_t>(step - 2)], ref2[static_cast<size_t>(step)]);
+        }
+        parity_ok = parity_ok && step_ok;
+        if (got.size() == 3) {
+          cur0 = got[0];
+          cur3 = got[1];
+          cur2 = got[2];
+        }
+      }
+      bm->BatchRelease(0);
+      bm->BatchRelease(1);
+      bm->BatchRelease(2);
+      Check(parity_ok, tag + ": DecodeBatch (greedy + sampled + slot reuse) matches single-sequence tokens bit for bit");
+    };
+    if (!tp2_real_only) {
+      {
+        TpOptions tp;
+        batch_parity(bf16, tp, "bf16 TP=1 batch");
+      }
+      {
+        TpOptions tp;
+        tp.world = 2;
+        tp.mode = TpOptions::Mode::kEmulate;
+        batch_parity(bf16, tp, "bf16 TP=2 emulate batch");
+      }
     }
     if (g_failures != 0) {
       std::printf("%d check(s) FAILED\n", g_failures);

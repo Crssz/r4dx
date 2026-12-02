@@ -33,6 +33,9 @@ class Inkling2LocalTextModel final : public TextModel {
   bool MtpEnabled() const override { return false; }
   bool MtpUsingReducedVocabDraft() const override { return false; }
   bool DflashEnabled() const override { return m_.DsparkEnabled(); }
+  int BatchSlots() const override { return m_.BatchSlots(); }
+  int64_t BatchSlotCtx() const override { return m_.BatchSlotCtx(); }
+  bool BatchDflashEnabled() const override { return m_.BatchDflashEnabled(); }
   int64_t SampledFallbackRows() const override { return m_.SampledFallbackRows(); }
   int64_t PositionCount() const override { return m_.PositionCount(); }
   int64_t NumLoadedLayers() const override { return m_.GetContainer().NumLoadedLayers(); }
@@ -63,6 +66,12 @@ class Inkling2LocalTextModel final : public TextModel {
   std::vector<int32_t> DecodeStepDflashGreedy(int32_t, int64_t, float, int64_t, int64_t* = nullptr) override;
   std::vector<int32_t> DecodeStepDflashSampled(int32_t, int64_t, float, int64_t, const kernels::SampleParams&,
                                                std::mt19937_64&, int64_t* = nullptr) override;
+  void BatchImport(int slot) override { m_.BatchImport(slot); }
+  void BatchRelease(int slot) override { m_.BatchRelease(slot); }
+  std::vector<int32_t> DecodeBatch(const std::vector<BatchDecodeRow>& rows) override { return m_.DecodeBatch(rows); }
+  std::vector<BatchDflashResult> DecodeBatchDflash(const std::vector<BatchDflashRow>& rows) override {
+    return m_.DecodeBatchDflash(rows);
+  }
 
   StepProfile DecodeStepProfiled(int32_t token_id) override { return m_.DecodeStepProfiled(token_id); }
   StepProfile PrefillProfiled(const std::vector<int32_t>& token_ids) override { return m_.PrefillProfiled(token_ids); }

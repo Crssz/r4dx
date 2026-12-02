@@ -87,9 +87,8 @@ Inkling2ModelOptions MakeInkling2ModelOptions(const ModelOptions& opts) {
   if (opts.mtp_draft_k > 0) throw std::invalid_argument(std::string("LoadTextModel: ") + kNoMtp);
   if (!opts.dflash_container.empty()) o.dspark_path = opts.dflash_container;
   o.enable_vision = (opts.vision != ModelOptions::VisionMode::kOff);
-  if (opts.batch_slots > 0)
-    throw std::invalid_argument("LoadTextModel: --batch " + std::to_string(opts.batch_slots) +
-                                " does not support inkling2_loop (no batched decode path; drop --batch)");
+  o.batch_slots = opts.batch_slots;
+  o.batch_ctx = opts.batch_ctx;
   return o;
 }
 

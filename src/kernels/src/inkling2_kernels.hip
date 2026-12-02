@@ -6822,3 +6822,1366 @@ void r4dx_inkling2_sigmoid_gate_mul_strided_fp8(int64_t o, int64_t g, int64_t g_
 }
 
 }  // extern "C"
+
+namespace {
+
+__device__ __forceinline__ int FindBatchSeq(const R4dxInkling2BatchDesc& desc, int row, int* local_t) {
+  for (int b = 0; b < desc.n_seqs; ++b) {
+    if (row < desc.row_off[b] + desc.len[b]) {
+      *local_t = row - desc.row_off[b];
+      return b;
+    }
+  }
+  *local_t = 0;
+  return 0;
+}
+
+__global__ __launch_bounds__(kThreads) void HeadClipQRBatchKernel(
+    const uint16_t* __restrict__ q_in, int64_t q_in_stride, const float* __restrict__ q_scale, float q_thresh,
+    uint16_t* __restrict__ q_out, int q_d, const uint16_t* __restrict__ r_in, int64_t r_in_stride,
+    const float* __restrict__ r_scale, float r_thresh, float* __restrict__ r_out, int r_d,
+    R4dxInkling2BatchDesc desc, float log_alpha, float log_floor, int heads) {
+  const int wave = (blockIdx.x * kThreads + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (wave >= desc.total_rows * heads) return;
+  const int t = wave / heads;
+  const int h = wave % heads;
+  int local_t = 0;
+  const int b = FindBatchSeq(desc, t, &local_t);
+  const int64_t pos_t = static_cast<int64_t>(desc.pos0[b]) + local_t;
+
+  const bool is_r = (blockIdx.y != 0);
+  const uint16_t* xin = is_r ? r_in : q_in;
+  const int64_t stride = is_r ? r_in_stride : q_in_stride;
+  const float* sc = is_r ? r_scale : q_scale;
+  const float thresh = is_r ? r_thresh : q_thresh;
+  const int d = is_r ? r_d : q_d;
+
+  float v[4];
+  float ss = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int i = lane + 32 * j;
+    v[j] = 0.0f;
+    if (i < d) {
+      float xv = r4dx::core::Bf16ToFloat(xin[static_cast<int64_t>(t) * stride + static_cast<int64_t>(h) * d + i]);
+      if (sc != nullptr) xv = xv * sc[static_cast<int64_t>(h) * d + i];
+      v[j] = xv;
+      ss += xv * xv;
+    }
+  }
+  ss = WaveSum(ss);
+  const float f = fminf(1.0f, thresh / (sqrtf(ss) + 1e-6f));
+  float tau = 1.0f;
+  if (log_alpha != 0.0f) {
+    const float r = static_cast<float>(pos_t + 1) / log_floor;
+    tau = 1.0f + log_alpha * logf(fmaxf(r, 1.0f));
+  }
+  const int64_t out_base = (static_cast<int64_t>(t) * heads + h) * d;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int i = lane + 32 * j;
+    if (i >= d) continue;
+    float y = v[j] * f;
+    if (log_alpha != 0.0f) y = y * tau;
+    if (is_r) {
+      r_out[out_base + i] = y;
+    } else {
+      q_out[out_base + i] = r4dx::core::FloatToBf16(y);
+    }
+  }
+}
+
+__global__ __launch_bounds__(32) void SconvKvPagedBf16BatchKernel(
+    const uint16_t* __restrict__ xk, const uint16_t* __restrict__ xv, const float* __restrict__ wk,
+    const float* __restrict__ wv, R4dxInkling2Ptrs16 state_k, R4dxInkling2Ptrs16 state_v,
+    R4dxInkling2Ptrs16 hist_k, R4dxInkling2Ptrs16 hist_v, float qk_clip, float eps, R4dxInkling2Ptrs16 kv_out,
+    const int32_t* __restrict__ block_table, int block_size, int64_t kv_block_stride, int64_t kv_head_stride,
+    R4dxInkling2BatchDesc desc, int kv_heads) {
+  constexpr int kHd = 128;
+  const int h = static_cast<int>(blockIdx.x);
+  const bool is_v = (blockIdx.y != 0);
+  const int b = static_cast<int>(blockIdx.z);
+  const int sl = desc.slot[b];
+  const int T = desc.len[b];
+  const int row_off = desc.row_off[b];
+  const int64_t pos0 = desc.pos0[b];
+  const int lane = threadIdx.x;
+  const int C = kv_heads * kHd;
+
+  const uint16_t* x = (is_v ? xv : xk) + static_cast<int64_t>(row_off) * C;
+  const float4* w4 = reinterpret_cast<const float4*>(is_v ? wv : wk);
+  float* state = reinterpret_cast<float*>((is_v ? state_v : state_k).p[sl]);
+  float* hist = reinterpret_cast<float*>((is_v ? hist_v : hist_k).p[sl]);
+  uint16_t* kv_dst = reinterpret_cast<uint16_t*>(kv_out.p[sl]);
+  const int col_offset = is_v ? kHd : 0;
+  const float inv_s5 = sqrtf(5.0f);
+
+  float h0[4], h1[4], h2[4];
+  float4 wc[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int c = h * kHd + lane + 32 * j;
+    h0[j] = state[c];
+    h1[j] = state[C + c];
+    h2[j] = state[2 * C + c];
+    wc[j] = w4[c];
+  }
+  for (int t = 0; t < T; ++t) {
+    float v[4];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int c = h * kHd + lane + 32 * j;
+      const int64_t idx = static_cast<int64_t>(t) * C + c;
+      const float xt = r4dx::core::Bf16ToFloat(x[idx]);
+      if (hist != nullptr) hist[idx] = xt;
+      const float conv = wc[j].x * h0[j] + wc[j].y * h1[j] + wc[j].z * h2[j] + wc[j].w * xt;
+      const float y = (conv + xt) / inv_s5;
+      v[j] = y;
+      ss += y * y;
+      h0[j] = h1[j];
+      h1[j] = h2[j];
+      h2[j] = xt;
+    }
+    ss = WaveSum(ss);
+    const float f = is_v ? (1.0f / sqrtf(ss / static_cast<float>(kHd) + eps))
+                         : fminf(1.0f, qk_clip / (sqrtf(ss) + 1e-6f));
+    const int64_t p = pos0 + t;
+    const int64_t base = static_cast<int64_t>(block_table[p / block_size]) * kv_block_stride +
+                         static_cast<int64_t>(h) * kv_head_stride + (p % block_size) * (2 * kHd) + col_offset;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      kv_dst[base + lane + 32 * j] = r4dx::core::FloatToBf16(v[j] * f);
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int c = h * kHd + lane + 32 * j;
+    state[c] = h0[j];
+    state[C + c] = h1[j];
+    state[2 * C + c] = h2[j];
+  }
+}
+
+__global__ __launch_bounds__(32) void SconvDynKvPagedBatchKernel(
+    const uint16_t* __restrict__ xk, const uint16_t* __restrict__ xv, const float* __restrict__ dyn_k,
+    const float* __restrict__ dyn_v, const float* __restrict__ sw_k, const float* __restrict__ sw_v,
+    R4dxInkling2Ptrs16 state_k, R4dxInkling2Ptrs16 state_v, R4dxInkling2Ptrs16 hist_k, R4dxInkling2Ptrs16 hist_v,
+    float qk_clip, float eps, R4dxInkling2Ptrs16 kv_out, int out_fp8, const int32_t* __restrict__ block_table,
+    int block_size, int64_t kv_block_stride, int64_t kv_head_stride, R4dxInkling2BatchDesc desc, int kv_heads) {
+  constexpr int kHd = 128;
+  const int h = static_cast<int>(blockIdx.x);
+  const bool is_v = (blockIdx.y != 0);
+  const int b = static_cast<int>(blockIdx.z);
+  const int sl = desc.slot[b];
+  const int T = desc.len[b];
+  const int row_off = desc.row_off[b];
+  const int64_t pos0 = desc.pos0[b];
+  const int lane = threadIdx.x;
+  const int C = kv_heads * kHd;
+
+  const uint16_t* x = (is_v ? xv : xk) + static_cast<int64_t>(row_off) * C;
+  const float* dyn = (is_v ? dyn_v : dyn_k) + static_cast<int64_t>(row_off) * kv_heads * 4;
+  const float* sw = is_v ? sw_v : sw_k;
+  float* state = reinterpret_cast<float*>((is_v ? state_v : state_k).p[sl]);
+  float* hist = reinterpret_cast<float*>((is_v ? hist_v : hist_k).p[sl]);
+  void* kv_dst = reinterpret_cast<void*>(kv_out.p[sl]);
+  const int col_offset = is_v ? kHd : 0;
+
+  float h0[4], h1[4], h2[4];
+  float s0[4], s1[4], s2[4], s3[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int c = h * kHd + lane + 32 * j;
+    h0[j] = state[c];
+    h1[j] = state[C + c];
+    h2[j] = state[2 * C + c];
+    s0[j] = sw[c];
+    s1[j] = sw[C + c];
+    s2[j] = sw[2 * C + c];
+    s3[j] = sw[3 * C + c];
+  }
+  for (int t = 0; t < T; ++t) {
+    const int64_t di = static_cast<int64_t>(t) * kv_heads * 4 + h * 4;
+    const float d0 = dyn[di + 0], d1 = dyn[di + 1], d2 = dyn[di + 2], d3 = dyn[di + 3];
+    float v[4];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int c = h * kHd + lane + 32 * j;
+      const int64_t idx = static_cast<int64_t>(t) * C + c;
+      const float xt = r4dx::core::Bf16ToFloat(x[idx]);
+      if (hist != nullptr) hist[idx] = xt;
+      const float sum = xt * (s0[j] + d0) + h2[j] * (s1[j] + d1) + h1[j] * (s2[j] + d2) + h0[j] * (s3[j] + d3);
+      const float y = (sum + xt) / 3.0f;
+      v[j] = y;
+      ss += y * y;
+      h0[j] = h1[j];
+      h1[j] = h2[j];
+      h2[j] = xt;
+    }
+    ss = WaveSum(ss);
+    const float f = is_v ? (1.0f / sqrtf(ss / static_cast<float>(kHd) + eps))
+                         : fminf(1.0f, qk_clip / (sqrtf(ss) + 1e-6f));
+    const int64_t p = pos0 + t;
+    const int64_t base = static_cast<int64_t>(block_table[p / block_size]) * kv_block_stride +
+                         static_cast<int64_t>(h) * kv_head_stride + (p % block_size) * (2 * kHd) + col_offset;
+    if (out_fp8) {
+      uint8_t* dst = reinterpret_cast<uint8_t*>(kv_dst) + base;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) dst[lane + 32 * j] = FloatToFp8E4m3Fn(v[j] * f);
+    } else {
+      uint16_t* dst = reinterpret_cast<uint16_t*>(kv_dst) + base;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) dst[lane + 32 * j] = r4dx::core::FloatToBf16(v[j] * f);
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int c = h * kHd + lane + 32 * j;
+    state[c] = h0[j];
+    state[C + c] = h1[j];
+    state[2 * C + c] = h2[j];
+  }
+}
+
+template <int GQA>
+__global__ __launch_bounds__(kFusedWaves * 32) void Inkling2AttnDecodeSplitBatchKernel(
+    const R4dxInkling2AttnFusedArgs a, R4dxInkling2BatchDesc desc, R4dxInkling2Ptrs16 kv_ptrs, int n_splits) {
+  __shared__ float s_tile[GQA][kDecTile];
+  __shared__ float sm[kFusedWaves];
+  __shared__ float sl[kFusedWaves];
+  __shared__ float so[kFusedWaves][kFusedHd];
+
+  const int kvh = static_cast<int>(blockIdx.x);
+  const int split = static_cast<int>(blockIdx.y);
+  const int t = static_cast<int>(blockIdx.z);
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int qh0 = kvh * GQA;
+  const int64_t t_qoff = static_cast<int64_t>(t) * a.q_heads;
+
+  int local_t = 0;
+  const int b = FindBatchSeq(desc, t, &local_t);
+  const int qpos = desc.pos0[b] + local_t;
+  const int sl_idx = desc.slot[b];
+  const int klow = r4d_win_klow(qpos, a.window);
+  const int klen = qpos - klow + 1;
+  int active_splits = (klen > kDecTile && n_splits > 1) ? ((klen + kDecTile - 1) / kDecTile) : 1;
+  if (active_splits > n_splits) active_splits = n_splits;
+  if (split >= active_splits) return;
+
+  const int per_split = (klen + active_splits - 1) / active_splits;
+  const int s_begin = klow + split * per_split;
+  const int s_end = (s_begin + per_split < qpos + 1) ? (s_begin + per_split) : (qpos + 1);
+
+  const uint16_t* q_ptr = reinterpret_cast<const uint16_t*>(a.q);
+  const int64_t kv_base_addr = kv_ptrs.p[sl_idx];
+  const uint16_t* kv_ptr = reinterpret_cast<const uint16_t*>(kv_base_addr);
+  const uint8_t* kv_fp8_ptr = reinterpret_cast<const uint8_t*>(kv_base_addr);
+  const int* bt = reinterpret_cast<const int*>(a.block_table);
+  const float* r_ptr = a.r ? reinterpret_cast<const float*>(a.r) : nullptr;
+  const float* proj_ptr = a.rel_proj ? reinterpret_cast<const float*>(a.rel_proj) : nullptr;
+  const bool has_rel = (r_ptr != nullptr && proj_ptr != nullptr && a.d_rel > 0 && a.rel_extent > 0);
+  const int64_t q_stride = a.q_row_stride > 0 ? a.q_row_stride : static_cast<int64_t>(a.q_heads) * kFusedHd;
+  const int64_t g_stride = a.gate_row_stride > 0 ? a.gate_row_stride : static_cast<int64_t>(a.q_heads) * kFusedHd;
+
+  float q0[GQA], q1[GQA], q2[GQA], q3[GQA];
+  float o0[GQA], o1[GQA], o2[GQA], o3[GQA];
+  float mv[GQA], lv[GQA];
+  float rv[GQA];
+#pragma unroll
+  for (int g = 0; g < GQA; ++g) {
+    const uint2 qv = *reinterpret_cast<const uint2*>(q_ptr + static_cast<int64_t>(t) * q_stride +
+                                                       static_cast<int64_t>(qh0 + g) * kFusedHd + lane * 4);
+    Unpack4Bf16(qv, q0[g], q1[g], q2[g], q3[g]);
+    o0[g] = o1[g] = o2[g] = o3[g] = 0.0f;
+    mv[g] = -INFINITY;
+    lv[g] = 0.0f;
+    rv[g] = (has_rel && lane < a.d_rel) ? r_ptr[(t_qoff + qh0 + g) * a.d_rel + lane] : 0.0f;
+  }
+
+  const int bs = a.block_size;
+  for (int tb = s_begin; tb < s_end; tb += kDecTile) {
+    const int tlen = (s_end - tb < kDecTile) ? (s_end - tb) : kDecTile;
+    float tm[GQA];
+#pragma unroll
+    for (int g = 0; g < GQA; ++g) tm[g] = -INFINITY;
+    for (int j = wave; j < tlen; j += kFusedWaves) {
+      const int k = tb + j;
+      const int64_t pblk = a.kv_identity_table ? static_cast<int64_t>(k / bs) : static_cast<int64_t>(bt[k / bs]);
+      const int64_t base = pblk * a.kv_block_stride + static_cast<int64_t>(kvh) * a.kv_head_stride +
+                           static_cast<int64_t>(k % bs) * (2 * kFusedHd);
+      float k0, k1, k2, k3;
+      if (a.kv_fp8) {
+        const uint32_t p = *reinterpret_cast<const uint32_t*>(kv_fp8_ptr + base + lane * 4);
+        Unpack4Fp8(p, k0, k1, k2, k3);
+      } else {
+        const uint2 kv_k = *reinterpret_cast<const uint2*>(kv_ptr + base + lane * 4);
+        Unpack4Bf16(kv_k, k0, k1, k2, k3);
+      }
+      const int dist = qpos - k;
+      const bool use_rel = has_rel && dist < a.rel_extent;
+      const float pj = (use_rel && lane < a.d_rel) ? proj_ptr[static_cast<int64_t>(lane) * a.rel_extent + dist] : 0.0f;
+#pragma unroll
+      for (int g = 0; g < GQA; ++g) {
+        float dot = q0[g] * k0 + q1[g] * k1 + q2[g] * k2 + q3[g] * k3;
+        dot = WaveSum(dot) * a.scale;
+        if (use_rel) {
+          float rb = rv[g] * pj;
+          rb = WaveSum(rb);
+          dot += rb;
+        }
+        if (lane == 0) s_tile[g][j] = dot;
+        tm[g] = fmaxf(tm[g], dot);
+      }
+    }
+    float tile_m[GQA];
+#pragma unroll
+    for (int g = 0; g < GQA; ++g) {
+      if (lane == 0) sm[wave] = tm[g];
+      __syncthreads();
+      float mg = sm[0];
+#pragma unroll
+      for (int w = 1; w < kFusedWaves; ++w) mg = fmaxf(mg, sm[w]);
+      tile_m[g] = mg;
+      __syncthreads();
+    }
+    float tl[GQA], to0[GQA], to1[GQA], to2[GQA], to3[GQA];
+#pragma unroll
+    for (int g = 0; g < GQA; ++g) {
+      tl[g] = 0.0f;
+      to0[g] = to1[g] = to2[g] = to3[g] = 0.0f;
+    }
+    for (int j = wave; j < tlen; j += kFusedWaves) {
+      const int k = tb + j;
+      const int64_t pblk = a.kv_identity_table ? static_cast<int64_t>(k / bs) : static_cast<int64_t>(bt[k / bs]);
+      const int64_t base = pblk * a.kv_block_stride + static_cast<int64_t>(kvh) * a.kv_head_stride +
+                           static_cast<int64_t>(k % bs) * (2 * kFusedHd);
+      float v0, v1, v2, v3;
+      if (a.kv_fp8) {
+        const uint32_t p = *reinterpret_cast<const uint32_t*>(kv_fp8_ptr + base + kFusedHd + lane * 4);
+        Unpack4Fp8(p, v0, v1, v2, v3);
+      } else {
+        const uint2 kv_v = *reinterpret_cast<const uint2*>(kv_ptr + base + kFusedHd + lane * 4);
+        Unpack4Bf16(kv_v, v0, v1, v2, v3);
+      }
+#pragma unroll
+      for (int g = 0; g < GQA; ++g) {
+        const float p = expf(s_tile[g][j] - tile_m[g]);
+        tl[g] += p;
+        to0[g] += p * v0;
+        to1[g] += p * v1;
+        to2[g] += p * v2;
+        to3[g] += p * v3;
+      }
+    }
+#pragma unroll
+    for (int g = 0; g < GQA; ++g) {
+      if (mv[g] == -INFINITY) {
+        mv[g] = tile_m[g];
+        lv[g] = tl[g];
+        o0[g] = to0[g];
+        o1[g] = to1[g];
+        o2[g] = to2[g];
+        o3[g] = to3[g];
+      } else {
+        const float mn = fmaxf(mv[g], tile_m[g]);
+        const float a0 = expf(mv[g] - mn);
+        const float a1 = expf(tile_m[g] - mn);
+        lv[g] = lv[g] * a0 + tl[g] * a1;
+        o0[g] = o0[g] * a0 + to0[g] * a1;
+        o1[g] = o1[g] * a0 + to1[g] * a1;
+        o2[g] = o2[g] * a0 + to2[g] * a1;
+        o3[g] = o3[g] * a0 + to3[g] * a1;
+        mv[g] = mn;
+      }
+    }
+    __syncthreads();
+  }
+
+  const float* sink_ptr = a.sink ? reinterpret_cast<const float*>(a.sink) : nullptr;
+  uint16_t* out_ptr = reinterpret_cast<uint16_t*>(a.out);
+  float* ws_ptr = reinterpret_cast<float*>(a.workspace);
+
+#pragma unroll
+  for (int g = 0; g < GQA; ++g) {
+    if (lane == 0) {
+      sm[wave] = mv[g];
+      sl[wave] = lv[g];
+    }
+    so[wave][lane * 4 + 0] = o0[g];
+    so[wave][lane * 4 + 1] = o1[g];
+    so[wave][lane * 4 + 2] = o2[g];
+    so[wave][lane * 4 + 3] = o3[g];
+    __syncthreads();
+
+    if (wave == 0) {
+      float m_all = -INFINITY;
+#pragma unroll
+      for (int w = 0; w < kFusedWaves; ++w) m_all = fmaxf(m_all, sm[w]);
+      float l_all = 0.0f;
+      float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kFusedWaves; ++w) {
+        if (sl[w] > 0.0f) {
+          const float scale_w = expf(sm[w] - m_all);
+          l_all += sl[w] * scale_w;
+          r0 += so[w][lane * 4 + 0] * scale_w;
+          r1 += so[w][lane * 4 + 1] * scale_w;
+          r2 += so[w][lane * 4 + 2] * scale_w;
+          r3 += so[w][lane * 4 + 3] * scale_w;
+        }
+      }
+      const int64_t th = t_qoff + qh0 + g;
+      if (n_splits == 1) {
+        if (sink_ptr != nullptr) {
+          const float sv = sink_ptr[th];
+          const float mn = fmaxf(m_all, sv);
+          const float alpha = (m_all == -INFINITY) ? 0.0f : expf(m_all - mn);
+          l_all = l_all * alpha + expf(sv - mn);
+          r0 *= alpha;
+          r1 *= alpha;
+          r2 *= alpha;
+          r3 *= alpha;
+        }
+        const float inv = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+        float y0 = r0 * inv, y1 = r1 * inv, y2 = r2 * inv, y3 = r3 * inv;
+        if (a.gate != 0) {
+          const uint2 gv = *reinterpret_cast<const uint2*>(
+              reinterpret_cast<const uint16_t*>(a.gate) + static_cast<int64_t>(t) * g_stride +
+              static_cast<int64_t>(qh0 + g) * kFusedHd + lane * 4);
+          float g0, g1, g2, g3;
+          Unpack4Bf16(gv, g0, g1, g2, g3);
+          y0 = r4dx::core::Bf16ToFloat(r4dx::core::FloatToBf16(y0)) * SigmoidF(g0);
+          y1 = r4dx::core::Bf16ToFloat(r4dx::core::FloatToBf16(y1)) * SigmoidF(g1);
+          y2 = r4dx::core::Bf16ToFloat(r4dx::core::FloatToBf16(y2)) * SigmoidF(g2);
+          y3 = r4dx::core::Bf16ToFloat(r4dx::core::FloatToBf16(y3)) * SigmoidF(g3);
+        }
+        *reinterpret_cast<uint2*>(out_ptr + th * kFusedHd + lane * 4) = Pack4Bf16(y0, y1, y2, y3);
+      } else {
+        float* dst = ws_ptr + (th * n_splits + split) * (kFusedHd + 2);
+        if (lane == 0) {
+          dst[0] = m_all;
+          dst[1] = l_all;
+        }
+        dst[2 + lane * 4 + 0] = r0;
+        dst[2 + lane * 4 + 1] = r1;
+        dst[2 + lane * 4 + 2] = r2;
+        dst[2 + lane * 4 + 3] = r3;
+      }
+    }
+    __syncthreads();
+  }
+}
+
+__global__ __launch_bounds__(32) void Inkling2AttnDecodeCombineBatchKernel(
+    const float* __restrict__ ws, const float* __restrict__ sink, const uint16_t* __restrict__ gate,
+    int64_t gate_row_stride, uint16_t* __restrict__ out, int q_heads, R4dxInkling2BatchDesc desc, int window,
+    int n_splits) {
+  const int h = static_cast<int>(blockIdx.x);
+  const int t = static_cast<int>(blockIdx.y);
+  const int64_t th = static_cast<int64_t>(t) * q_heads + h;
+  const int lane = threadIdx.x;
+  int local_t = 0;
+  const int b = FindBatchSeq(desc, t, &local_t);
+  const int qpos = desc.pos0[b] + local_t;
+  const int klen = qpos - r4d_win_klow(qpos, window) + 1;
+  int active_splits = (klen > kDecTile && n_splits > 1) ? ((klen + kDecTile - 1) / kDecTile) : 1;
+  if (active_splits > n_splits) active_splits = n_splits;
+
+  const float* base = ws + th * n_splits * (kFusedHd + 2);
+  float m_all = (sink != nullptr) ? sink[th] : -INFINITY;
+  for (int s = 0; s < active_splits; ++s) {
+    const float ms = base[static_cast<int64_t>(s) * (kFusedHd + 2) + 0];
+    m_all = fmaxf(m_all, ms);
+  }
+  float l_all = (sink != nullptr) ? expf(sink[th] - m_all) : 0.0f;
+  float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+  for (int s = 0; s < active_splits; ++s) {
+    const float* src = base + static_cast<int64_t>(s) * (kFusedHd + 2);
+    const float ls = src[1];
+    if (ls > 0.0f) {
+      const float sc = expf(src[0] - m_all);
+      l_all += ls * sc;
+      r0 += src[2 + lane * 4 + 0] * sc;
+      r1 += src[2 + lane * 4 + 1] * sc;
+      r2 += src[2 + lane * 4 + 2] * sc;
+      r3 += src[2 + lane * 4 + 3] * sc;
+    }
+  }
+  const float inv = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+  float y0 = r0 * inv, y1 = r1 * inv, y2 = r2 * inv, y3 = r3 * inv;
+  if (gate != nullptr) {
+    const int64_t g_stride = gate_row_stride > 0 ? gate_row_stride : static_cast<int64_t>(q_heads) * kFusedHd;
+    const uint2 gv = *reinterpret_cast<const uint2*>(gate + static_cast<int64_t>(t) * g_stride +
+                                                      static_cast<int64_t>(h) * kFusedHd + lane * 4);
+    float g0, g1, g2, g3;
+    Unpack4Bf16(gv, g0, g1, g2, g3);
+    y0 = r4dx::core::Bf16ToFloat(r4dx::core::FloatToBf16(y0)) * SigmoidF(g0);
+    y1 = r4dx::core::Bf16ToFloat(r4dx::core::FloatToBf16(y1)) * SigmoidF(g1);
+    y2 = r4dx::core::Bf16ToFloat(r4dx::core::FloatToBf16(y2)) * SigmoidF(g2);
+    y3 = r4dx::core::Bf16ToFloat(r4dx::core::FloatToBf16(y3)) * SigmoidF(g3);
+  }
+  *reinterpret_cast<uint2*>(out + th * kFusedHd + lane * 4) = Pack4Bf16(y0, y1, y2, y3);
+}
+
+__global__ __launch_bounds__(kThreads) void SconvStaticDecodeNormBatchKernel(
+    const void* __restrict__ x, int x_bf16, const float* __restrict__ w, R4dxInkling2Ptrs16 state_ptrs,
+    const float* residual, float* out, R4dxInkling2Ptrs16 hist_ptrs, float* __restrict__ inv_out,
+    R4dxInkling2BatchDesc desc, int C, float eps) {
+  __shared__ float red[kWaves];
+  const int b = static_cast<int>(blockIdx.x);
+  const int sl = desc.slot[b];
+  const int row = desc.row_off[b];
+  const float inv5 = sqrtf(5.0f);
+  const void* xb_row = x_bf16 ? static_cast<const void*>(reinterpret_cast<const uint16_t*>(x) + static_cast<int64_t>(row) * C)
+                              : static_cast<const void*>(reinterpret_cast<const float*>(x) + static_cast<int64_t>(row) * C);
+  float* state = reinterpret_cast<float*>(state_ptrs.p[sl]);
+  const float* res_row = (residual != nullptr) ? (residual + static_cast<int64_t>(row) * C) : nullptr;
+  float* out_row = out + static_cast<int64_t>(row) * C;
+  float* hist = reinterpret_cast<float*>(hist_ptrs.p[sl]);
+  float ss = 0.0f;
+  if ((C & 3) == 0 && (reinterpret_cast<uintptr_t>(state) & 15) == 0 && (reinterpret_cast<uintptr_t>(out_row) & 15) == 0 &&
+      (res_row == nullptr || (reinterpret_cast<uintptr_t>(res_row) & 15) == 0) &&
+      (hist == nullptr || (reinterpret_cast<uintptr_t>(hist) & 15) == 0)) {
+    const int C4 = C >> 2;
+    float4* st0 = reinterpret_cast<float4*>(state);
+    float4* st1 = reinterpret_cast<float4*>(state + C);
+    float4* st2 = reinterpret_cast<float4*>(state + 2 * C);
+    const float4* res4 = res_row != nullptr ? reinterpret_cast<const float4*>(res_row) : nullptr;
+    float4* out4 = reinterpret_cast<float4*>(out_row);
+    float4* hist4 = hist != nullptr ? reinterpret_cast<float4*>(hist) : nullptr;
+    const float4* w4 = reinterpret_cast<const float4*>(w);
+    for (int c4 = threadIdx.x; c4 < C4; c4 += kThreads) {
+      const float4 h0 = st0[c4], h1 = st1[c4], h2 = st2[c4];
+      float4 xt;
+      if (x_bf16) {
+        const uint2 xb = reinterpret_cast<const uint2*>(xb_row)[c4];
+        xt.x = r4dx::core::Bf16ToFloat(static_cast<uint16_t>(xb.x & 0xFFFFu));
+        xt.y = r4dx::core::Bf16ToFloat(static_cast<uint16_t>(xb.x >> 16));
+        xt.z = r4dx::core::Bf16ToFloat(static_cast<uint16_t>(xb.y & 0xFFFFu));
+        xt.w = r4dx::core::Bf16ToFloat(static_cast<uint16_t>(xb.y >> 16));
+      } else {
+        xt = reinterpret_cast<const float4*>(xb_row)[c4];
+      }
+      if (hist4 != nullptr) hist4[c4] = xt;
+      const int c0 = c4 << 2;
+      const float4 wv0 = w4[c0 + 0], wv1 = w4[c0 + 1], wv2 = w4[c0 + 2], wv3 = w4[c0 + 3];
+      float4 y;
+      y.x = ((wv0.x * h0.x + wv0.y * h1.x + wv0.z * h2.x + wv0.w * xt.x) + xt.x) / inv5;
+      y.y = ((wv1.x * h0.y + wv1.y * h1.y + wv1.z * h2.y + wv1.w * xt.y) + xt.y) / inv5;
+      y.z = ((wv2.x * h0.z + wv2.y * h1.z + wv2.z * h2.z + wv2.w * xt.z) + xt.z) / inv5;
+      y.w = ((wv3.x * h0.w + wv3.y * h1.w + wv3.z * h2.w + wv3.w * xt.w) + xt.w) / inv5;
+      if (res4 != nullptr) {
+        const float4 rv = res4[c4];
+        y.x = rv.x + y.x;
+        y.y = rv.y + y.y;
+        y.z = rv.z + y.z;
+        y.w = rv.w + y.w;
+      }
+      out4[c4] = y;
+      st0[c4] = h1;
+      st1[c4] = h2;
+      st2[c4] = xt;
+      ss += (y.x * y.x + y.y * y.y) + (y.z * y.z + y.w * y.w);
+    }
+  } else {
+    for (int c = threadIdx.x; c < C; c += kThreads) {
+      const float h0 = state[c], h1 = state[C + c], h2 = state[2 * C + c];
+      const float4 wv = reinterpret_cast<const float4*>(w)[c];
+      const float xt = LoadF(xb_row, c, x_bf16);
+      if (hist != nullptr) hist[c] = xt;
+      const float conv = wv.x * h0 + wv.y * h1 + wv.z * h2 + wv.w * xt;
+      float y = (conv + xt) / inv5;
+      if (res_row != nullptr) y = res_row[c] + y;
+      out_row[c] = y;
+      state[c] = h1;
+      state[C + c] = h2;
+      state[2 * C + c] = xt;
+      ss += y * y;
+    }
+  }
+  ss = WaveSum(ss);
+  if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float total = red[0];
+#pragma unroll
+    for (int i = 1; i < kWaves; ++i) total += red[i];
+    inv_out[row] = rsqrtf(total / static_cast<float>(C) + eps);
+  }
+}
+
+__global__ __launch_bounds__(kThreads) void SconvStaticBatchKernel(
+    const void* __restrict__ x, int x_bf16, const float* __restrict__ w, R4dxInkling2Ptrs16 state_ptrs,
+    const float* residual, float* out, R4dxInkling2Ptrs16 hist_ptrs, R4dxInkling2BatchDesc desc, int C) {
+  const int c = blockIdx.x * kThreads + threadIdx.x;
+  if (c >= C) return;
+  const int b = static_cast<int>(blockIdx.y);
+  const int sl = desc.slot[b];
+  const int T = desc.len[b];
+  const int row_off = desc.row_off[b];
+  const float inv = sqrtf(5.0f);
+  float* state = reinterpret_cast<float*>(state_ptrs.p[sl]);
+  float* hist = reinterpret_cast<float*>(hist_ptrs.p[sl]);
+  float h0 = state[c], h1 = state[C + c], h2 = state[2 * C + c];
+  const float4 wc = reinterpret_cast<const float4*>(w)[c];
+  for (int t = 0; t < T; ++t) {
+    const int64_t gi = static_cast<int64_t>(row_off + t) * C + c;
+    const float xt = LoadF(x, gi, x_bf16);
+    if (hist != nullptr) hist[static_cast<int64_t>(t) * C + c] = xt;
+    const float conv = wc.x * h0 + wc.y * h1 + wc.z * h2 + wc.w * xt;
+    float y = (conv + xt) / inv;
+    if (residual != nullptr) y = residual[gi] + y;
+    out[gi] = y;
+    h0 = h1;
+    h1 = h2;
+    h2 = xt;
+  }
+  state[c] = h0;
+  state[C + c] = h1;
+  state[2 * C + c] = h2;
+}
+
+__global__ __launch_bounds__(kThreads) void DsparkInitResidBatchKernel(
+    const uint16_t* __restrict__ anchors_bf16, const uint16_t* __restrict__ mask_embed,
+    uint16_t* __restrict__ resid_out, int B, int H) {
+  const int h = static_cast<int>(blockIdx.x) * kThreads + threadIdx.x;
+  const int pos = static_cast<int>(blockIdx.y);
+  const int s = static_cast<int>(blockIdx.z);
+  if (h >= H) return;
+  const uint16_t val = (pos == 0) ? anchors_bf16[static_cast<int64_t>(s) * H + h] : mask_embed[h];
+  resid_out[(static_cast<int64_t>(s) * B + pos) * H + h] = val;
+}
+
+__global__ __launch_bounds__(kThreads) void DsparkGatherSpecBatchKernel(
+    const uint16_t* __restrict__ head_h, uint16_t* __restrict__ spec_out, int B, int max_k, int H) {
+  const int h = static_cast<int>(blockIdx.x) * kThreads + threadIdx.x;
+  const int j = static_cast<int>(blockIdx.y);
+  const int s = static_cast<int>(blockIdx.z);
+  if (h >= H) return;
+  spec_out[(static_cast<int64_t>(s) * max_k + j) * H + h] = head_h[(static_cast<int64_t>(s) * B + 1 + j) * H + h];
+}
+
+__global__ __launch_bounds__(64) void DsparkHeadNormRopeBatchKernel(
+    uint16_t* __restrict__ x, int64_t row_stride, const uint16_t* __restrict__ w, int B, int heads, int head_dim,
+    R4dxInkling2Ptrs16 pos0_16, float rope_theta, float eps) {
+  const int h = static_cast<int>(blockIdx.x);
+  const int t = static_cast<int>(blockIdx.y);
+  const int s_idx = static_cast<int>(blockIdx.z);
+  const int lane = threadIdx.x;
+  const int half = head_dim >> 1;
+  if (lane >= half) return;
+  const int64_t p0 = pos0_16.p[s_idx];
+  const int64_t global_t = static_cast<int64_t>(s_idx) * B + t;
+  uint16_t* row = x + global_t * row_stride + static_cast<int64_t>(h) * head_dim;
+  float x1 = r4dx::core::Bf16ToFloat(row[lane]);
+  float x2 = r4dx::core::Bf16ToFloat(row[half + lane]);
+  if (w != nullptr) {
+    __shared__ float sm[2];
+    const float sq = x1 * x1 + x2 * x2;
+    const float ws = WaveSum(sq);
+    if ((lane & 31) == 0) sm[lane >> 5] = ws;
+    __syncthreads();
+    const float total = sm[0] + (half > 32 ? sm[1] : 0.0f);
+    const float inv = 1.0f / sqrtf(total / static_cast<float>(head_dim) + eps);
+    x1 = r4dx::core::Bf16ToFloat(r4dx::core::FloatToBf16(x1 * inv * r4dx::core::Bf16ToFloat(w[lane])));
+    x2 = r4dx::core::Bf16ToFloat(r4dx::core::FloatToBf16(x2 * inv * r4dx::core::Bf16ToFloat(w[half + lane])));
+  }
+  const float pos = static_cast<float>(p0 + t);
+  const float inv_freq = powf(rope_theta, -2.0f * static_cast<float>(lane) / static_cast<float>(head_dim));
+  const float angle = pos * inv_freq;
+  float s, c;
+  sincosf(angle, &s, &c);
+  row[lane] = r4dx::core::FloatToBf16(x1 * c - x2 * s);
+  row[half + lane] = r4dx::core::FloatToBf16(x2 * c + x1 * s);
+}
+
+__global__ __launch_bounds__(128) void DsparkAttnBatchKernel(R4dxInkling2DsparkAttnBatchArgs a) {
+  const int qh = static_cast<int>(blockIdx.x);
+  const int t = static_cast<int>(blockIdx.y);
+  const int s_idx = static_cast<int>(blockIdx.z);
+  const int n_inj = a.n_injected[s_idx];
+  __shared__ float sm[4];
+  __shared__ float sl[4];
+  __shared__ float so[4][128];
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int gqa = a.q_heads / a.kv_heads;
+  const int kvh = qh / gqa;
+  const int64_t kv_row_stride = static_cast<int64_t>(a.kv_heads) * 128;
+  const int64_t q_row_off = static_cast<int64_t>(s_idx) * a.B;
+
+  const uint16_t* q_ptr = reinterpret_cast<const uint16_t*>(a.q);
+  const uint16_t* kb_ptr = reinterpret_cast<const uint16_t*>(a.k_block) + q_row_off * kv_row_stride;
+  const uint16_t* vb_ptr = reinterpret_cast<const uint16_t*>(a.v_block) + q_row_off * kv_row_stride;
+  const void* ks_ptr = reinterpret_cast<const void*>(a.k_store[s_idx]);
+  const void* vs_ptr = reinterpret_cast<const void*>(a.v_store[s_idx]);
+  uint16_t* out_ptr = reinterpret_cast<uint16_t*>(a.out);
+
+  const uint2 qv =
+      *reinterpret_cast<const uint2*>(q_ptr + ((q_row_off + t) * a.q_heads + qh) * 128 + lane * 4);
+  float q0, q1, q2, q3;
+  Unpack4Bf16(qv, q0, q1, q2, q3);
+
+  float mv = -INFINITY, lv = 0.0f;
+  float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+  const int k_begin = (a.window > 0 && n_inj > a.window) ? (n_inj - a.window) : 0;
+  const int ctx_len = n_inj - k_begin;
+  const int total_k = ctx_len + a.B;
+
+  for (int idx = wave; idx < total_k; idx += 4) {
+    float k0, k1, k2, k3, v0, v1, v2, v3;
+    if (idx < ctx_len) {
+      const int64_t slot = (k_begin + idx) % a.slots;
+      const int64_t off = slot * kv_row_stride + static_cast<int64_t>(kvh) * 128;
+      if (a.kv_fp8) {
+        Unpack4Fp8(*reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(ks_ptr) + off + lane * 4),
+                   k0, k1, k2, k3);
+        Unpack4Fp8(*reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(vs_ptr) + off + lane * 4),
+                   v0, v1, v2, v3);
+      } else {
+        Unpack4Bf16(*reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(ks_ptr) + off + lane * 4),
+                    k0, k1, k2, k3);
+        Unpack4Bf16(*reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(vs_ptr) + off + lane * 4),
+                    v0, v1, v2, v3);
+      }
+    } else {
+      const int64_t off = static_cast<int64_t>(idx - ctx_len) * kv_row_stride + static_cast<int64_t>(kvh) * 128;
+      Unpack4Bf16(*reinterpret_cast<const uint2*>(kb_ptr + off + lane * 4), k0, k1, k2, k3);
+      Unpack4Bf16(*reinterpret_cast<const uint2*>(vb_ptr + off + lane * 4), v0, v1, v2, v3);
+    }
+    float dot = (q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3);
+    dot = WaveSum(dot) * a.scale;
+    const float mn = fmaxf(mv, dot);
+    const float alpha = (mv == -INFINITY) ? 0.0f : expf(mv - mn);
+    const float p = expf(dot - mn);
+    lv = lv * alpha + p;
+    o0 = o0 * alpha + p * v0;
+    o1 = o1 * alpha + p * v1;
+    o2 = o2 * alpha + p * v2;
+    o3 = o3 * alpha + p * v3;
+    mv = mn;
+  }
+
+  if (lane == 0) {
+    sm[wave] = mv;
+    sl[wave] = lv;
+  }
+  so[wave][lane * 4 + 0] = o0;
+  so[wave][lane * 4 + 1] = o1;
+  so[wave][lane * 4 + 2] = o2;
+  so[wave][lane * 4 + 3] = o3;
+  __syncthreads();
+
+  if (wave == 0) {
+    float m_all = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+    float l_all = 0.0f, r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      if (sl[w] > 0.0f) {
+        const float sc = expf(sm[w] - m_all);
+        l_all += sl[w] * sc;
+        r0 += so[w][lane * 4 + 0] * sc;
+        r1 += so[w][lane * 4 + 1] * sc;
+        r2 += so[w][lane * 4 + 2] * sc;
+        r3 += so[w][lane * 4 + 3] * sc;
+      }
+    }
+    const float inv = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+    *reinterpret_cast<uint2*>(out_ptr + ((q_row_off + t) * a.q_heads + qh) * 128 + lane * 4) =
+        Pack4Bf16(r0 * inv, r1 * inv, r2 * inv, r3 * inv);
+  }
+}
+
+__global__ __launch_bounds__(96) void DsparkMarkovStepBatchKernel(
+    const uint16_t* __restrict__ markov_w1, const int32_t* __restrict__ prev_tok_dev, int64_t vocab_size,
+    const uint16_t* __restrict__ state_in, const float* __restrict__ head_proj, int64_t head_proj_stride,
+    R4dxInkling2Ptrs16 frnn_ptrs, const uint16_t* __restrict__ w_rnn2r, const uint16_t* __restrict__ bias,
+    uint16_t* __restrict__ state_out, uint16_t* __restrict__ latent_out, int R) {
+  __shared__ uint16_t s_x[256];
+  __shared__ int64_t s_tok;
+  __shared__ float s_raw[3];
+  const int c = static_cast<int>(blockIdx.x);
+  const int b = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  if (tid == 0) {
+    int64_t tok = static_cast<int64_t>(prev_tok_dev[b]);
+    if (tok < 0 || tok >= vocab_size) tok = 0;
+    s_tok = tok;
+  }
+  __syncthreads();
+  const uint16_t* emb_row = markov_w1 + s_tok * R;
+  const uint16_t* st_in_b = state_in + static_cast<int64_t>(b) * R;
+  const int total_k = 2 * R;
+  const int row = wave * R + c;
+  const uint16_t* w_row = w_rnn2r + static_cast<int64_t>(row) * total_k;
+  float acc = 0.0f;
+  for (int k0 = 0; k0 < total_k; k0 += 256) {
+    const int n_k = (total_k - k0 < 256) ? (total_k - k0) : 256;
+    for (int i = tid; i < n_k; i += 96) {
+      const int k = k0 + i;
+      s_x[i] = (k < R) ? st_in_b[k] : emb_row[k - R];
+    }
+    __syncthreads();
+    for (int i = lane; i < n_k; i += 32) {
+      acc += r4dx::core::Bf16ToFloat(w_row[k0 + i]) * r4dx::core::Bf16ToFloat(s_x[i]);
+    }
+    __syncthreads();
+  }
+  acc = WaveSum(acc);
+  if (lane == 0) {
+    if (head_proj != nullptr) acc += head_proj[static_cast<int64_t>(b) * head_proj_stride + row];
+    const float* fr = reinterpret_cast<const float*>(frnn_ptrs.p[b]);
+    if (fr != nullptr) acc += fr[row];
+    s_raw[wave] = RoundBf16F(acc);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float g_in = s_raw[0];
+    float cand_in = s_raw[1];
+    float out_in = s_raw[2];
+    if (bias != nullptr) {
+      g_in = RoundBf16F(g_in + r4dx::core::Bf16ToFloat(bias[c]));
+      cand_in = RoundBf16F(cand_in + r4dx::core::Bf16ToFloat(bias[R + c]));
+      out_in = RoundBf16F(out_in + r4dx::core::Bf16ToFloat(bias[2 * R + c]));
+    }
+    const float st = r4dx::core::Bf16ToFloat(st_in_b[c]);
+    const float gate = RoundBf16F(1.0f / (1.0f + expf(-g_in)));
+    const float cand = RoundBf16F(tanhf(cand_in));
+    const float keep = RoundBf16F(gate * st);
+    const float upd = RoundBf16F(RoundBf16F(1.0f - gate) * cand);
+    state_out[static_cast<int64_t>(b) * R + c] = r4dx::core::FloatToBf16(keep + upd);
+    latent_out[static_cast<int64_t>(b) * R + c] = r4dx::core::FloatToBf16(tanhf(out_in));
+  }
+}
+
+__global__ __launch_bounds__(kThreads) void DsparkAddArgmaxRowsPartKernel(
+    const uint16_t* __restrict__ base, int64_t base_row_stride, const uint16_t* __restrict__ delta,
+    int64_t delta_row_stride, const uint16_t* __restrict__ bias, float* __restrict__ part_val,
+    int32_t* __restrict__ part_idx, int nblocks, int64_t n) {
+  const int r = static_cast<int>(blockIdx.y);
+  const uint16_t* row_base = base + static_cast<int64_t>(r) * base_row_stride;
+  const uint16_t* row_delta = (delta != nullptr) ? (delta + static_cast<int64_t>(r) * delta_row_stride) : nullptr;
+  float best_v = -INFINITY;
+  int32_t best_i = 0x7fffffff;
+  const int64_t stride = static_cast<int64_t>(nblocks) * kThreads;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x; i < n; i += stride) {
+    float x = r4dx::core::Bf16ToFloat(row_base[i]);
+    if (row_delta != nullptr) x += r4dx::core::Bf16ToFloat(row_delta[i]);
+    if (bias != nullptr) x += r4dx::core::Bf16ToFloat(bias[i]);
+    const int32_t idx = static_cast<int32_t>(i);
+    if (x > best_v || (x == best_v && idx < best_i)) {
+      best_v = x;
+      best_i = idx;
+    }
+  }
+  __shared__ float s_val[kThreads];
+  __shared__ int32_t s_idx[kThreads];
+  s_val[threadIdx.x] = best_v;
+  s_idx[threadIdx.x] = best_i;
+  __syncthreads();
+  for (int off = kThreads / 2; off > 0; off >>= 1) {
+    if (threadIdx.x < off) {
+      const float ov = s_val[threadIdx.x + off];
+      const int32_t oi = s_idx[threadIdx.x + off];
+      const float mv = s_val[threadIdx.x];
+      const int32_t mi = s_idx[threadIdx.x];
+      if (ov > mv || (ov == mv && oi < mi)) {
+        s_val[threadIdx.x] = ov;
+        s_idx[threadIdx.x] = oi;
+      }
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    const int off = r * nblocks + static_cast<int>(blockIdx.x);
+    part_val[off] = s_val[0];
+    part_idx[off] = s_idx[0];
+  }
+}
+
+__global__ __launch_bounds__(kThreads) void DsparkAddArgmaxRowsFinalKernel(
+    const float* __restrict__ part_val, const int32_t* __restrict__ part_idx, int32_t* __restrict__ out,
+    int write_pair, int nblocks) {
+  const int r = static_cast<int>(blockIdx.x);
+  const int off = r * nblocks;
+  __shared__ float s_val[kThreads];
+  __shared__ int32_t s_idx[kThreads];
+  const int tid = threadIdx.x;
+  s_val[tid] = (tid < nblocks) ? part_val[off + tid] : -INFINITY;
+  s_idx[tid] = (tid < nblocks) ? part_idx[off + tid] : 0x7fffffff;
+  __syncthreads();
+  for (int o = kThreads / 2; o > 0; o >>= 1) {
+    if (tid < o) {
+      const float ov = s_val[tid + o];
+      const int32_t oi = s_idx[tid + o];
+      const float mv = s_val[tid];
+      const int32_t mi = s_idx[tid];
+      if (ov > mv || (ov == mv && oi < mi)) {
+        s_val[tid] = ov;
+        s_idx[tid] = oi;
+      }
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    if (write_pair) {
+      out[2 * r + 0] = s_idx[0];
+      out[2 * r + 1] = __float_as_int(s_val[0]);
+    } else {
+      out[r] = s_idx[0];
+    }
+  }
+}
+
+struct DsparkMix4BatchArgs {
+  float c[4][4];
+  const uint16_t* w[4];
+  uint16_t* out[4];
+  R4dxInkling2BatchDesc desc;
+  int out_off[16];
+};
+
+__global__ __launch_bounds__(kThreads) void DsparkMix4RmsNormBatchKernel(
+    const uint16_t* __restrict__ t0, const uint16_t* __restrict__ t1, const uint16_t* __restrict__ t2,
+    const uint16_t* __restrict__ t3, DsparkMix4BatchArgs args, int H, float eps) {
+  __shared__ float red[kWaves];
+  const int l = static_cast<int>(blockIdx.y);
+  const int x_idx = static_cast<int>(blockIdx.x);
+  int src_row = -1;
+  int dst_row = x_idx;
+  if (l < 3) {
+    if (x_idx >= args.desc.total_rows) return;
+    for (int b = 0; b < args.desc.n_seqs; ++b) {
+      if (x_idx < args.out_off[b] + args.desc.len[b]) {
+        src_row = args.desc.row_off[b] + (x_idx - args.out_off[b]);
+        break;
+      }
+    }
+  } else {
+    if (x_idx >= args.desc.n_seqs) return;
+    src_row = args.desc.row_off[x_idx] + args.desc.len[x_idx] - 1;
+  }
+  const float a0 = args.c[l][0], a1 = args.c[l][1], a2 = args.c[l][2], a3 = args.c[l][3];
+  const uint16_t* w = args.w[l];
+  uint16_t* dst = args.out[l] + static_cast<int64_t>(dst_row) * H;
+  const int64_t off = static_cast<int64_t>(src_row) * H;
+  float ss = 0.0f;
+  for (int h = threadIdx.x; h < H; h += kThreads) {
+    const float m = a0 * r4dx::core::Bf16ToFloat(t0[off + h]) + a1 * r4dx::core::Bf16ToFloat(t1[off + h]) +
+                    a2 * r4dx::core::Bf16ToFloat(t2[off + h]) + a3 * r4dx::core::Bf16ToFloat(t3[off + h]);
+    ss += m * m;
+  }
+  ss = BlockSum(ss, red);
+  const float inv = rsqrtf(ss / static_cast<float>(H) + eps);
+  for (int h = threadIdx.x; h < H; h += kThreads) {
+    const float m = a0 * r4dx::core::Bf16ToFloat(t0[off + h]) + a1 * r4dx::core::Bf16ToFloat(t1[off + h]) +
+                    a2 * r4dx::core::Bf16ToFloat(t2[off + h]) + a3 * r4dx::core::Bf16ToFloat(t3[off + h]);
+    dst[h] = r4dx::core::FloatToBf16(m * inv * r4dx::core::Bf16ToFloat(w[h]));
+  }
+}
+
+__global__ __launch_bounds__(64) void DsparkCtxKvWriteBatchKernel(R4dxInkling2DsparkCtxKvBatchArgs a) {
+  const int h = static_cast<int>(blockIdx.x);
+  const int t = static_cast<int>(blockIdx.y);
+  const int z = static_cast<int>(blockIdx.z);
+  const int layer = z >> 1;
+  const bool is_v = (z & 1) != 0;
+  const int lane = threadIdx.x;
+  const int half = a.head_dim >> 1;
+  if (lane >= half) return;
+
+  int local_t = 0;
+  const int b = FindBatchSeq(a.desc, t, &local_t);
+  const int sl = a.desc.slot[b];
+  const int64_t abs_pos = static_cast<int64_t>(a.desc.pos0[b]) + local_t;
+
+  const int64_t kv_stride = static_cast<int64_t>(a.kv_heads) * a.head_dim;
+  const uint16_t* row = reinterpret_cast<const uint16_t*>(a.kv_in[layer]) + static_cast<int64_t>(t) * (2 * kv_stride) +
+                        (is_v ? kv_stride : 0) + static_cast<int64_t>(h) * a.head_dim;
+  float x1 = r4dx::core::Bf16ToFloat(row[lane]);
+  float x2 = r4dx::core::Bf16ToFloat(row[half + lane]);
+  const uint16_t* w = reinterpret_cast<const uint16_t*>(is_v ? a.v_norm[layer] : a.k_norm[layer]);
+  if (w != nullptr) {
+    __shared__ float sm[2];
+    const float sq = x1 * x1 + x2 * x2;
+    const float ws = WaveSum(sq);
+    if ((lane & 31) == 0) sm[lane >> 5] = ws;
+    __syncthreads();
+    const float total = sm[0] + (half > 32 ? sm[1] : 0.0f);
+    const float inv = 1.0f / sqrtf(total / static_cast<float>(a.head_dim) + a.eps);
+    x1 = r4dx::core::Bf16ToFloat(r4dx::core::FloatToBf16(x1 * inv * r4dx::core::Bf16ToFloat(w[lane])));
+    x2 = r4dx::core::Bf16ToFloat(r4dx::core::FloatToBf16(x2 * inv * r4dx::core::Bf16ToFloat(w[half + lane])));
+  }
+  if (!is_v) {
+    const float pos = static_cast<float>(abs_pos);
+    const float inv_freq = powf(a.rope_theta, -2.0f * static_cast<float>(lane) / static_cast<float>(a.head_dim));
+    float s, c;
+    sincosf(pos * inv_freq, &s, &c);
+    const float rx1 = x1 * c - x2 * s;
+    const float rx2 = x2 * c + x1 * s;
+    x1 = rx1;
+    x2 = rx2;
+  }
+  const int64_t slot = abs_pos % a.slots[layer];
+  const int64_t dst_off = slot * kv_stride + static_cast<int64_t>(h) * a.head_dim;
+  if (a.kv_fp8[layer]) {
+    uint8_t* dst = reinterpret_cast<uint8_t*>(is_v ? a.v_stores[layer].p[sl] : a.k_stores[layer].p[sl]) + dst_off;
+    dst[lane] = FloatToFp8E4m3Fn(RoundBf16F(x1));
+    dst[half + lane] = FloatToFp8E4m3Fn(RoundBf16F(x2));
+  } else {
+    uint16_t* dst = reinterpret_cast<uint16_t*>(is_v ? a.v_stores[layer].p[sl] : a.k_stores[layer].p[sl]) + dst_off;
+    dst[lane] = r4dx::core::FloatToBf16(x1);
+    dst[half + lane] = r4dx::core::FloatToBf16(x2);
+  }
+}
+
+template <typename T>
+__global__ __launch_bounds__(kThreads) void DsparkScatterRowsKernel(
+    const T* __restrict__ src, R4dxInkling2Ptrs16 dst_ptrs, int cols) {
+  const int c = static_cast<int>(blockIdx.x) * kThreads + threadIdx.x;
+  const int b = static_cast<int>(blockIdx.y);
+  if (c >= cols) return;
+  reinterpret_cast<T*>(dst_ptrs.p[b])[c] = src[static_cast<int64_t>(b) * cols + c];
+}
+
+}  // namespace
+
+extern "C" {
+
+void r4dx_inkling2_head_clip_qr_batch(int64_t q_in, int64_t q_in_stride, int64_t q_scale, float q_thresh, int64_t q_out,
+                                      int q_d, int64_t r_in, int64_t r_in_stride, int64_t r_scale, float r_thresh,
+                                      int64_t r_out, int r_d, const R4dxInkling2BatchDesc* desc, float log_alpha,
+                                      float log_floor, int heads, int64_t stream) {
+  const char* fn = "r4dx_inkling2_head_clip_qr_batch";
+  if (desc == nullptr || desc->n_seqs <= 0 || desc->total_rows <= 0 || heads <= 0) return;
+  if (q_in == 0 || q_out == 0 || r_in == 0 || r_out == 0 || q_d < 1 || q_d > 128 || r_d < 1 || r_d > 128 ||
+      desc->n_seqs > 16)
+    Fail(fn, "invalid args");
+  const int64_t waves = static_cast<int64_t>(desc->total_rows) * heads;
+  const unsigned bx = static_cast<unsigned>((waves + kWaves - 1) / kWaves);
+  hipLaunchKernelGGL(HeadClipQRBatchKernel, dim3(bx, 2u), dim3(kThreads), 0, reinterpret_cast<hipStream_t>(stream),
+                     reinterpret_cast<const uint16_t*>(q_in), q_in_stride, reinterpret_cast<const float*>(q_scale),
+                     q_thresh, reinterpret_cast<uint16_t*>(q_out), q_d, reinterpret_cast<const uint16_t*>(r_in),
+                     r_in_stride, reinterpret_cast<const float*>(r_scale), r_thresh, reinterpret_cast<float*>(r_out),
+                     r_d, *desc, log_alpha, log_floor, heads);
+  CheckLaunch(fn);
+}
+
+void r4dx_inkling2_sconv_kv_paged_bf16_batch(int64_t x_k, int64_t x_v, int64_t w_k, int64_t w_v,
+                                             const R4dxInkling2Ptrs16* state_k, const R4dxInkling2Ptrs16* state_v,
+                                             const R4dxInkling2Ptrs16* hist_k, const R4dxInkling2Ptrs16* hist_v,
+                                             float qk_clip, float eps, const R4dxInkling2Ptrs16* kv_out,
+                                             int64_t block_table, int block_size, int64_t kv_block_stride,
+                                             int64_t kv_head_stride, const R4dxInkling2BatchDesc* desc, int kv_heads,
+                                             int64_t stream) {
+  const char* fn = "r4dx_inkling2_sconv_kv_paged_bf16_batch";
+  if (desc == nullptr || desc->n_seqs <= 0 || kv_heads <= 0) return;
+  if (x_k == 0 || x_v == 0 || w_k == 0 || w_v == 0 || state_k == nullptr || state_v == nullptr || kv_out == nullptr ||
+      block_table == 0 || block_size <= 0 || desc->n_seqs > 16)
+    Fail(fn, "invalid args");
+  const R4dxInkling2Ptrs16 zero_ptrs{};
+  hipLaunchKernelGGL(SconvKvPagedBf16BatchKernel,
+                     dim3(static_cast<unsigned>(kv_heads), 2u, static_cast<unsigned>(desc->n_seqs)), dim3(32), 0,
+                     reinterpret_cast<hipStream_t>(stream), reinterpret_cast<const uint16_t*>(x_k),
+                     reinterpret_cast<const uint16_t*>(x_v), reinterpret_cast<const float*>(w_k),
+                     reinterpret_cast<const float*>(w_v), *state_k, *state_v, hist_k ? *hist_k : zero_ptrs,
+                     hist_v ? *hist_v : zero_ptrs, qk_clip, eps, *kv_out,
+                     reinterpret_cast<const int32_t*>(block_table), block_size, kv_block_stride, kv_head_stride, *desc,
+                     kv_heads);
+  CheckLaunch(fn);
+}
+
+void r4dx_inkling2_sconv_dyn_kv_paged_batch(int64_t x_k, int64_t x_v, int64_t dyn_k, int64_t dyn_v, int64_t sw_k,
+                                            int64_t sw_v, const R4dxInkling2Ptrs16* state_k,
+                                            const R4dxInkling2Ptrs16* state_v, const R4dxInkling2Ptrs16* hist_k,
+                                            const R4dxInkling2Ptrs16* hist_v, float qk_clip, float eps,
+                                            const R4dxInkling2Ptrs16* kv_out, int out_fp8, int64_t block_table,
+                                            int block_size, int64_t kv_block_stride, int64_t kv_head_stride,
+                                            const R4dxInkling2BatchDesc* desc, int kv_heads, int64_t stream) {
+  const char* fn = "r4dx_inkling2_sconv_dyn_kv_paged_batch";
+  if (desc == nullptr || desc->n_seqs <= 0 || kv_heads <= 0) return;
+  if (x_k == 0 || x_v == 0 || dyn_k == 0 || dyn_v == 0 || sw_k == 0 || sw_v == 0 || state_k == nullptr ||
+      state_v == nullptr || kv_out == nullptr || block_table == 0 || block_size <= 0 || desc->n_seqs > 16)
+    Fail(fn, "invalid args");
+  const R4dxInkling2Ptrs16 zero_ptrs{};
+  hipLaunchKernelGGL(SconvDynKvPagedBatchKernel,
+                     dim3(static_cast<unsigned>(kv_heads), 2u, static_cast<unsigned>(desc->n_seqs)), dim3(32), 0,
+                     reinterpret_cast<hipStream_t>(stream), reinterpret_cast<const uint16_t*>(x_k),
+                     reinterpret_cast<const uint16_t*>(x_v), reinterpret_cast<const float*>(dyn_k),
+                     reinterpret_cast<const float*>(dyn_v), reinterpret_cast<const float*>(sw_k),
+                     reinterpret_cast<const float*>(sw_v), *state_k, *state_v, hist_k ? *hist_k : zero_ptrs,
+                     hist_v ? *hist_v : zero_ptrs, qk_clip, eps, *kv_out, out_fp8,
+                     reinterpret_cast<const int32_t*>(block_table), block_size, kv_block_stride, kv_head_stride, *desc,
+                     kv_heads);
+  CheckLaunch(fn);
+}
+
+int r4dx_inkling2_attn_fused_batch_bf16kv(const R4dxInkling2AttnFusedArgs* a, const R4dxInkling2BatchDesc* desc,
+                                          const R4dxInkling2Ptrs16* kv_ptrs, int64_t stream) {
+  if (a == nullptr || desc == nullptr || kv_ptrs == nullptr) return -1;
+  if (desc->n_seqs <= 0 || desc->n_seqs > 16 || desc->total_rows <= 0) return -3;
+  if (a->q == 0 || a->block_table == 0 || a->out == 0) return -2;
+  if (a->q_heads <= 0 || a->kv_heads <= 0 || a->head_dim != kFusedHd || a->block_size <= 0) return -3;
+  if (a->q_heads % a->kv_heads != 0) return -4;
+  const int gqa = a->q_heads / a->kv_heads;
+  if (gqa < 1 || gqa > kFusedMaxGqa) return -4;
+  if (a->window < 0) return -5;
+  if (a->r != 0 && (a->rel_proj == 0 || a->d_rel <= 0 || a->d_rel > kFusedMaxDrel || a->rel_extent <= 0)) return -6;
+
+  int max_klen = 1;
+  for (int b = 0; b < desc->n_seqs; ++b) {
+    if (kv_ptrs->p[desc->slot[b]] == 0) return -2;
+    const int qpos = desc->pos0[b] + desc->len[b] - 1;
+    const int klow = r4d_win_klow(qpos, a->window);
+    const int klen = qpos - klow + 1;
+    if (klen > max_klen) max_klen = klen;
+  }
+  int n_splits = 1;
+  if (max_klen > kDecTile && a->workspace != 0 && a->max_splits > 1) {
+    n_splits = (max_klen + kDecTile - 1) / kDecTile;
+    if (n_splits > a->max_splits) n_splits = a->max_splits;
+  }
+
+  hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+  const dim3 grid(static_cast<unsigned>(a->kv_heads), static_cast<unsigned>(n_splits),
+                  static_cast<unsigned>(desc->total_rows));
+  const dim3 block(kFusedWaves * 32);
+#define INK2_DEC_BATCH_CASE(G) \
+  case G: hipLaunchKernelGGL((Inkling2AttnDecodeSplitBatchKernel<G>), grid, block, 0, st, *a, *desc, *kv_ptrs, n_splits); break
+  switch (gqa) {
+    INK2_DEC_BATCH_CASE(1);
+    INK2_DEC_BATCH_CASE(2);
+    INK2_DEC_BATCH_CASE(3);
+    INK2_DEC_BATCH_CASE(4);
+    INK2_DEC_BATCH_CASE(6);
+    INK2_DEC_BATCH_CASE(8);
+    default: return -4;
+  }
+#undef INK2_DEC_BATCH_CASE
+  hipError_t e = hipGetLastError();
+  if (e != hipSuccess) return -100 - static_cast<int>(e);
+  r4dx_kernel_launch_counter_add(1);
+  if (n_splits > 1) {
+    hipLaunchKernelGGL(Inkling2AttnDecodeCombineBatchKernel,
+                       dim3(static_cast<unsigned>(a->q_heads), static_cast<unsigned>(desc->total_rows)), dim3(32), 0,
+                       st, reinterpret_cast<const float*>(a->workspace), reinterpret_cast<const float*>(a->sink),
+                       reinterpret_cast<const uint16_t*>(a->gate), a->gate_row_stride,
+                       reinterpret_cast<uint16_t*>(a->out), a->q_heads, *desc, a->window, n_splits);
+    e = hipGetLastError();
+    if (e != hipSuccess) return -100 - static_cast<int>(e);
+    r4dx_kernel_launch_counter_add(1);
+  }
+  return 0;
+}
+
+void r4dx_inkling2_sconv_static_hist_norm_batch_f32(int64_t x, int x_bf16, int64_t weight,
+                                                    const R4dxInkling2Ptrs16* state_ptrs, int64_t residual, int64_t out,
+                                                    const R4dxInkling2Ptrs16* hist_ptrs, int64_t inv_out,
+                                                    const R4dxInkling2BatchDesc* desc, int C, float eps, int64_t stream) {
+  const char* fn = "r4dx_inkling2_sconv_static_hist_norm_batch_f32";
+  if (desc == nullptr || desc->n_seqs <= 0 || desc->total_rows <= 0 || C <= 0) return;
+  if (x == 0 || weight == 0 || state_ptrs == nullptr || out == 0 || desc->n_seqs > 16) Fail(fn, "invalid args");
+  const R4dxInkling2Ptrs16 zero_ptrs{};
+  bool all_len1 = (inv_out != 0);
+  for (int b = 0; b < desc->n_seqs; ++b) {
+    if (desc->len[b] != 1) all_len1 = false;
+  }
+  if (all_len1) {
+    hipLaunchKernelGGL(SconvStaticDecodeNormBatchKernel, dim3(static_cast<unsigned>(desc->n_seqs)), dim3(kThreads), 0,
+                       reinterpret_cast<hipStream_t>(stream), reinterpret_cast<const void*>(x), x_bf16,
+                       reinterpret_cast<const float*>(weight), *state_ptrs, reinterpret_cast<const float*>(residual),
+                       reinterpret_cast<float*>(out), hist_ptrs ? *hist_ptrs : zero_ptrs,
+                       reinterpret_cast<float*>(inv_out), *desc, C, eps);
+    CheckLaunch(fn);
+    return;
+  }
+  hipLaunchKernelGGL(SconvStaticBatchKernel,
+                     dim3(static_cast<unsigned>((C + kThreads - 1) / kThreads), static_cast<unsigned>(desc->n_seqs)),
+                     dim3(kThreads), 0, reinterpret_cast<hipStream_t>(stream), reinterpret_cast<const void*>(x), x_bf16,
+                     reinterpret_cast<const float*>(weight), *state_ptrs, reinterpret_cast<const float*>(residual),
+                     reinterpret_cast<float*>(out), hist_ptrs ? *hist_ptrs : zero_ptrs, *desc, C);
+  CheckLaunch(fn);
+  if (inv_out != 0) r4dx_inkling2_row_inv_rms_f32(out, inv_out, desc->total_rows, C, eps, stream);
+}
+
+void r4dx_inkling2_dspark_init_resid_batch_bf16(int64_t anchors_bf16, int64_t mask_embed, int64_t resid_out, int n_seqs,
+                                                int B, int H, int64_t stream) {
+  const char* fn = "r4dx_inkling2_dspark_init_resid_batch_bf16";
+  if (n_seqs <= 0 || B <= 0 || H <= 0) return;
+  if (anchors_bf16 == 0 || mask_embed == 0 || resid_out == 0) Fail(fn, "null pointer");
+  hipLaunchKernelGGL(DsparkInitResidBatchKernel,
+                     dim3(static_cast<unsigned>((H + kThreads - 1) / kThreads), static_cast<unsigned>(B),
+                          static_cast<unsigned>(n_seqs)),
+                     dim3(kThreads), 0, reinterpret_cast<hipStream_t>(stream),
+                     reinterpret_cast<const uint16_t*>(anchors_bf16), reinterpret_cast<const uint16_t*>(mask_embed),
+                     reinterpret_cast<uint16_t*>(resid_out), B, H);
+  CheckLaunch(fn);
+}
+
+void r4dx_inkling2_dspark_gather_spec_bf16(int64_t head_h, int64_t spec_out, int n_seqs, int B, int max_k, int H,
+                                           int64_t stream) {
+  const char* fn = "r4dx_inkling2_dspark_gather_spec_bf16";
+  if (n_seqs <= 0 || max_k <= 0 || H <= 0) return;
+  if (head_h == 0 || spec_out == 0 || B < 1 + max_k) Fail(fn, "invalid args");
+  hipLaunchKernelGGL(DsparkGatherSpecBatchKernel,
+                     dim3(static_cast<unsigned>((H + kThreads - 1) / kThreads), static_cast<unsigned>(max_k),
+                          static_cast<unsigned>(n_seqs)),
+                     dim3(kThreads), 0, reinterpret_cast<hipStream_t>(stream), reinterpret_cast<const uint16_t*>(head_h),
+                     reinterpret_cast<uint16_t*>(spec_out), B, max_k, H);
+  CheckLaunch(fn);
+}
+
+void r4dx_inkling2_dspark_head_norm_rope_batch_bf16(int64_t x, int64_t x_row_stride, int64_t weight, int B, int heads,
+                                                    int head_dim, const int64_t* pos0_16, int n_seqs, float rope_theta,
+                                                    float eps, int64_t stream) {
+  const char* fn = "r4dx_inkling2_dspark_head_norm_rope_batch_bf16";
+  if (n_seqs <= 0 || B <= 0 || heads <= 0) return;
+  if (x == 0 || pos0_16 == nullptr || head_dim != 128 || n_seqs > 16) Fail(fn, "invalid args");
+  R4dxInkling2Ptrs16 p{};
+  for (int i = 0; i < n_seqs; ++i) p.p[i] = pos0_16[i];
+  hipLaunchKernelGGL(DsparkHeadNormRopeBatchKernel,
+                     dim3(static_cast<unsigned>(heads), static_cast<unsigned>(B), static_cast<unsigned>(n_seqs)),
+                     dim3(64), 0, reinterpret_cast<hipStream_t>(stream), reinterpret_cast<uint16_t*>(x), x_row_stride,
+                     reinterpret_cast<const uint16_t*>(weight), B, heads, head_dim, p, rope_theta, eps);
+  CheckLaunch(fn);
+}
+
+void r4dx_inkling2_dspark_attn_batch(const R4dxInkling2DsparkAttnBatchArgs* a, int64_t stream) {
+  const char* fn = "r4dx_inkling2_dspark_attn_batch";
+  if (a == nullptr || a->n_seqs <= 0 || a->B <= 0) return;
+  if (a->n_seqs > 16 || a->q == 0 || a->k_block == 0 || a->v_block == 0 || a->out == 0 || a->head_dim != 128 ||
+      a->kv_heads <= 0 || a->q_heads % a->kv_heads != 0)
+    Fail(fn, "invalid args");
+  hipLaunchKernelGGL(DsparkAttnBatchKernel,
+                     dim3(static_cast<unsigned>(a->q_heads), static_cast<unsigned>(a->B),
+                          static_cast<unsigned>(a->n_seqs)),
+                     dim3(128), 0, reinterpret_cast<hipStream_t>(stream), *a);
+  CheckLaunch(fn);
+}
+
+void r4dx_inkling2_dspark_markov_step_batch_bf16(int64_t markov_w1_dev, int64_t prev_tok_dev, int64_t vocab_size,
+                                                 int64_t state_in, int64_t head_proj_f32, int64_t head_proj_stride,
+                                                 const R4dxInkling2Ptrs16* frnn_ptrs, int64_t w_rnn2r, int64_t rnn_bias,
+                                                 int64_t state_out, int64_t latent_out, int n_seqs, int R,
+                                                 int64_t stream) {
+  const char* fn = "r4dx_inkling2_dspark_markov_step_batch_bf16";
+  if (n_seqs <= 0 || R <= 0) return;
+  if (n_seqs > 16 || markov_w1_dev == 0 || prev_tok_dev == 0 || vocab_size < 1 || state_in == 0 ||
+      frnn_ptrs == nullptr || w_rnn2r == 0 || state_out == 0 || latent_out == 0)
+    Fail(fn, "invalid args");
+  hipLaunchKernelGGL(DsparkMarkovStepBatchKernel, dim3(static_cast<unsigned>(R), static_cast<unsigned>(n_seqs)),
+                     dim3(96), 0, reinterpret_cast<hipStream_t>(stream), reinterpret_cast<const uint16_t*>(markov_w1_dev),
+                     reinterpret_cast<const int32_t*>(prev_tok_dev), vocab_size,
+                     reinterpret_cast<const uint16_t*>(state_in), reinterpret_cast<const float*>(head_proj_f32),
+                     head_proj_stride, *frnn_ptrs, reinterpret_cast<const uint16_t*>(w_rnn2r),
+                     reinterpret_cast<const uint16_t*>(rnn_bias), reinterpret_cast<uint16_t*>(state_out),
+                     reinterpret_cast<uint16_t*>(latent_out), R);
+  CheckLaunch(fn);
+}
+
+void r4dx_inkling2_dspark_add_argmax_rows_bf16(int64_t base, int64_t base_row_stride, int64_t delta,
+                                               int64_t delta_row_stride, int64_t bias, int64_t ws,
+                                               int64_t out_pairs_or_idx, int write_pair, int rows, int n,
+                                               int64_t stream) {
+  const char* fn = "r4dx_inkling2_dspark_add_argmax_rows_bf16";
+  if (rows <= 0 || n <= 0) return;
+  if (base == 0 || ws == 0 || out_pairs_or_idx == 0) Fail(fn, "null pointer");
+  const int nblocks =
+      static_cast<int>(std::min<int64_t>(kDsparkArgmaxBlocks, (n + kThreads - 1) / kThreads));
+  float* part_val = reinterpret_cast<float*>(ws);
+  int32_t* part_idx =
+      reinterpret_cast<int32_t*>(ws + static_cast<int64_t>(rows) * kDsparkArgmaxBlocks * sizeof(float));
+  hipStream_t sr = reinterpret_cast<hipStream_t>(stream);
+  hipLaunchKernelGGL(DsparkAddArgmaxRowsPartKernel, dim3(static_cast<unsigned>(nblocks), static_cast<unsigned>(rows)),
+                     dim3(kThreads), 0, sr, reinterpret_cast<const uint16_t*>(base), base_row_stride,
+                     reinterpret_cast<const uint16_t*>(delta), delta_row_stride, reinterpret_cast<const uint16_t*>(bias),
+                     part_val, part_idx, nblocks, n);
+  CheckLaunch(fn);
+  hipLaunchKernelGGL(DsparkAddArgmaxRowsFinalKernel, dim3(static_cast<unsigned>(rows)), dim3(kThreads), 0, sr, part_val,
+                     part_idx, reinterpret_cast<int32_t*>(out_pairs_or_idx), write_pair, nblocks);
+  CheckLaunch(fn);
+}
+
+void r4dx_inkling2_dspark_mix4_rmsnorm_batch_bf16(int64_t tap0, int64_t tap1, int64_t tap2, int64_t tap3,
+                                                  const float* coeffs_16, const int64_t* weights_4,
+                                                  const int64_t* outs_4, const R4dxInkling2BatchDesc* desc,
+                                                  int64_t stream, int H, float eps) {
+  const char* fn = "r4dx_inkling2_dspark_mix4_rmsnorm_batch_bf16";
+  if (desc == nullptr || desc->n_seqs <= 0 || desc->total_rows <= 0) return;
+  if (desc->n_seqs > 16 || tap0 == 0 || tap1 == 0 || tap2 == 0 || tap3 == 0 || coeffs_16 == nullptr ||
+      weights_4 == nullptr || outs_4 == nullptr || H < 1)
+    Fail(fn, "invalid args");
+  DsparkMix4BatchArgs args{};
+  args.desc = *desc;
+  int cur_off = 0;
+  for (int b = 0; b < desc->n_seqs; ++b) {
+    args.out_off[b] = cur_off;
+    cur_off += desc->len[b];
+  }
+  for (int l = 0; l < 4; ++l) {
+    if (weights_4[l] == 0 || outs_4[l] == 0) Fail(fn, "null layer pointer");
+    for (int k = 0; k < 4; ++k) args.c[l][k] = coeffs_16[l * 4 + k];
+    args.w[l] = reinterpret_cast<const uint16_t*>(weights_4[l]);
+    args.out[l] = reinterpret_cast<uint16_t*>(outs_4[l]);
+  }
+  const int gx = std::max(desc->total_rows, desc->n_seqs);
+  hipLaunchKernelGGL(DsparkMix4RmsNormBatchKernel, dim3(static_cast<unsigned>(gx), 4u), dim3(kThreads), 0,
+                     reinterpret_cast<hipStream_t>(stream), reinterpret_cast<const uint16_t*>(tap0),
+                     reinterpret_cast<const uint16_t*>(tap1), reinterpret_cast<const uint16_t*>(tap2),
+                     reinterpret_cast<const uint16_t*>(tap3), args, H, eps);
+  CheckLaunch(fn);
+}
+
+void r4dx_inkling2_dspark_ctx_kv_write_batch(const R4dxInkling2DsparkCtxKvBatchArgs* a, int64_t stream) {
+  const char* fn = "r4dx_inkling2_dspark_ctx_kv_write_batch";
+  if (a == nullptr || a->n_layers <= 0 || a->desc.n_seqs <= 0 || a->desc.total_rows <= 0 || a->kv_heads <= 0) return;
+  if (a->n_layers > 4 || a->desc.n_seqs > 16 || a->head_dim != 128) Fail(fn, "invalid dimensions");
+  R4dxInkling2DsparkCtxKvBatchArgs ca = *a;
+  // Convert desc.row_off[b] into contiguous out_off matching kv_in[layer] packed rows [0..total_rows).
+  int cur_off = 0;
+  for (int b = 0; b < ca.desc.n_seqs; ++b) {
+    ca.desc.row_off[b] = cur_off;
+    cur_off += ca.desc.len[b];
+  }
+  for (int l = 0; l < ca.n_layers; ++l) {
+    if (ca.slots[l] <= 0 || ca.kv_in[l] == 0) Fail(fn, "invalid layer args");
+  }
+  hipLaunchKernelGGL(DsparkCtxKvWriteBatchKernel,
+                     dim3(static_cast<unsigned>(ca.kv_heads), static_cast<unsigned>(ca.desc.total_rows),
+                          static_cast<unsigned>(2 * ca.n_layers)),
+                     dim3(64), 0, reinterpret_cast<hipStream_t>(stream), ca);
+  CheckLaunch(fn);
+}
+
+void r4dx_inkling2_dspark_scatter_rows_f32(int64_t src, const R4dxInkling2Ptrs16* dst_ptrs, int n_seqs, int cols,
+                                           int64_t stream) {
+  const char* fn = "r4dx_inkling2_dspark_scatter_rows_f32";
+  if (n_seqs <= 0 || cols <= 0) return;
+  if (src == 0 || dst_ptrs == nullptr || n_seqs > 16) Fail(fn, "invalid args");
+  hipLaunchKernelGGL(DsparkScatterRowsKernel<float>,
+                     dim3(static_cast<unsigned>((cols + kThreads - 1) / kThreads), static_cast<unsigned>(n_seqs)),
+                     dim3(kThreads), 0, reinterpret_cast<hipStream_t>(stream), reinterpret_cast<const float*>(src),
+                     *dst_ptrs, cols);
+  CheckLaunch(fn);
+}
+
+void r4dx_inkling2_dspark_scatter_rows_bf16(int64_t src, const R4dxInkling2Ptrs16* dst_ptrs, int n_seqs, int cols,
+                                            int64_t stream) {
+  const char* fn = "r4dx_inkling2_dspark_scatter_rows_bf16";
+  if (n_seqs <= 0 || cols <= 0) return;
+  if (src == 0 || dst_ptrs == nullptr || n_seqs > 16) Fail(fn, "invalid args");
+  hipLaunchKernelGGL(DsparkScatterRowsKernel<uint16_t>,
+                     dim3(static_cast<unsigned>((cols + kThreads - 1) / kThreads), static_cast<unsigned>(n_seqs)),
+                     dim3(kThreads), 0, reinterpret_cast<hipStream_t>(stream), reinterpret_cast<const uint16_t*>(src),
+                     *dst_ptrs, cols);
+  CheckLaunch(fn);
+}
+
+}  // extern "C"

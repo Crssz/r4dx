@@ -38,12 +38,23 @@
 
 #include <algorithm>
 #include <array>
+#include <filesystem>
 #include <fstream>
 #include <queue>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include "hy_v3_split.h"
 #include "nlohmann/json.hpp"
@@ -105,8 +116,29 @@ const std::string kLlama3SplitExpected =
     "[\\r\\n]+|\\s+(?!\\S)|\\s+";
 const std::string& kLlama3SplitTrigger = kLlama3SplitExpected;
 
+std::filesystem::path path_from_utf8(const std::string& path) {
+#ifdef _WIN32
+    if (path.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(),
+                                  static_cast<int>(path.size()), nullptr, 0);
+    UINT cp = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    if (len <= 0) {
+        cp = CP_ACP;
+        flags = 0;
+        len = MultiByteToWideChar(cp, flags, path.data(), static_cast<int>(path.size()), nullptr, 0);
+    }
+    if (len <= 0) return std::filesystem::path(path);
+    std::wstring w(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(cp, flags, path.data(), static_cast<int>(path.size()), w.data(), len);
+    return std::filesystem::path(std::move(w));
+#else
+    return std::filesystem::path(path);
+#endif
+}
+
 std::string read_file_or_throw(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(path_from_utf8(path), std::ios::binary);
     if (!f) {
         throw std::runtime_error("Tokenizer: failed to open " + path);
     }
@@ -116,7 +148,7 @@ std::string read_file_or_throw(const std::string& path) {
 }
 
 std::string read_file_optional(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(path_from_utf8(path), std::ios::binary);
     if (!f) return {};
     std::ostringstream ss;
     ss << f.rdbuf();

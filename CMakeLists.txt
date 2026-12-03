@@ -35,6 +35,7 @@ include_directories(${CMAKE_SOURCE_DIR}/src/core/include)
 option(R4DX_BUILD_TESTS "Build tests" ON)
 option(R4DX_BUILD_SERVER "Build the OpenAI-compatible chat server" ON)
 option(R4DX_BUILD_CONVERT "Build the HF -> r4dx weight converter" ON)
+option(R4DX_BUILD_TRANSCRIBE "Build the MOSS-Transcribe-Diarize CLI (r4dx-transcribe)" ON)
 
 # ---- w4a16 group size ----------------------------------------------------------------------------
 #
@@ -67,6 +68,9 @@ add_subdirectory(src/audio)
 add_subdirectory(src/model)
 add_subdirectory(src/server)
 add_subdirectory(src/cli)
+if(R4DX_BUILD_TRANSCRIBE)
+  add_subdirectory(src/transcribe)
+endif()
 
 if(R4DX_BUILD_TESTS)
   enable_testing()

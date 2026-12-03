@@ -45,6 +45,10 @@ add_subdirectory(cli)
 # those paths.
 add_subdirectory(server)
 
+if(R4DX_BUILD_TRANSCRIBE)
+  add_subdirectory(transcribe)
+endif()
+
 # The Python reference tests below need a reference interpreter with torch + transformers + numpy
 # importable. Candidates, the first one that exists AND imports all three at CONFIGURE time wins:
 #   1. -DR4DX_REFERENCE_PYTHON=<python.exe> (explicit; e.g. an interpreter that is not in a venv);

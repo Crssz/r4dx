@@ -37,6 +37,9 @@ struct HyperConnWeights {
   const QuantLinear* inject = nullptr; // [hc, hc * hidden]; nullptr for the final mixer
 };
 
+// Profiler hook (thread-local): when set, HyperConn::Prep / Inject call it after each sub-step with a phase name.
+std::function<void(const char*)>& HcMarkHook();
+
 class HyperConn {
  public:
   // Throws std::runtime_error when a weight's shape disagrees with `cfg` or a required weight is missing.

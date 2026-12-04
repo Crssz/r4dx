@@ -1313,6 +1313,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
   if (bounded) m.submit.Reset();
   m.pf_active = m.pf_on && c.is_prefill && !m.capture && c.only_layer < 0;
   m.PfMark("start");
+  qwen4moe::HcMarkHook() = m.pf_active ? std::function<void(const char*)>([&m](const char* p) { m.PfMark(p); }) : nullptr;
   if (m.has_qsa) {
     for (int64_t t = 0; t < T; ++t) m.positions_host[static_cast<size_t>(t)] = static_cast<int32_t>(c.first_pos + t);
     R4DX_HIP_CHECK(hipMemcpyAsync(m.positions.data(), m.positions_host.data(), static_cast<size_t>(T) * 4,
@@ -1428,6 +1429,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
     }
     m.CapBf16(L.index, "residual_out", m.h.data(), T, m.wide, c.first_pos);
   }
+  qwen4moe::HcMarkHook() = nullptr;
   if (m.spec_window > 1 && !c.is_prefill && c.only_layer < 0) {
     if (c.verify) {
       m.book.OnVerifyLaunched(T);

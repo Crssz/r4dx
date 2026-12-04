@@ -79,3 +79,4 @@ target_link_libraries(tool_q4moe_prefill_bench PRIVATE r4dx_model r4dx_core r4d_
 # NgramReader on the sidecar alone (no GPU): per-batch latency of random-row reads.
 add_executable(tool_ngram_read_bench tool_ngram_read_bench.cpp)
 target_link_libraries(tool_ngram_read_bench PRIVATE r4dx_model_qwen4moe_kernels r4dx_core r4d_core)
+q4moe_add_test(test_gpu_hc_prefill KERNELS GPU SINGLE_DEVICE)

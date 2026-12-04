@@ -277,7 +277,7 @@ __global__ __launch_bounds__(dev::kBlock) void SiluMulToF16Kernel(const uint16_t
 __global__ __launch_bounds__(dev::kBlock) void CombineRowsKernel(
     const uint16_t* __restrict__ yp_bf16, const int32_t* __restrict__ pos_of_src, const float* __restrict__ weights,
     const uint16_t* __restrict__ shared_y, const uint16_t* __restrict__ shared_gate_logit,
-    uint16_t* __restrict__ out_bf16, int top_k, int hidden) {
+    uint16_t* __restrict__ out_bf16, int top_k, int hidden, int64_t gate_ld) {
   const int r = blockIdx.x;
   const int d = blockIdx.y * blockDim.x + threadIdx.x;
   if (d >= hidden) return;
@@ -288,7 +288,7 @@ __global__ __launch_bounds__(dev::kBlock) void CombineRowsKernel(
     acc += Bf16ToFloat(yp_bf16[static_cast<size_t>(p) * static_cast<size_t>(hidden) + d]) * weights[src];
   }
   if (shared_y != nullptr) {
-    const float gate = Rb(dev::Sigmoid(Bf16ToFloat(shared_gate_logit[r])));
+    const float gate = Rb(dev::Sigmoid(Bf16ToFloat(shared_gate_logit[r * gate_ld])));
     acc += Rb(gate * Bf16ToFloat(shared_y[static_cast<size_t>(r) * static_cast<size_t>(hidden) + d]));
   }
   out_bf16[static_cast<size_t>(r) * static_cast<size_t>(hidden) + d] = FloatToBf16(acc);
@@ -390,13 +390,14 @@ hipError_t GroupedW4a16SiluMulToF16(const uint16_t* gu_bf16, uint16_t* out_f16, 
 
 hipError_t GroupedW4a16CombineRows(const uint16_t* yp_bf16, const int32_t* pos_of_src, const float* weights,
                                    const uint16_t* shared_y, const uint16_t* shared_gate_logit,
-                                   uint16_t* out_bf16, int rows, int top_k, int hidden, void* stream) {
+                                   uint16_t* out_bf16, int rows, int top_k, int hidden, void* stream,
+                                   int64_t gate_ld) {
   if (rows <= 0) return hipSuccess;
   if ((shared_y == nullptr) != (shared_gate_logit == nullptr)) return hipErrorInvalidValue;
   const unsigned chunks = static_cast<unsigned>((hidden + dev::kBlock - 1) / dev::kBlock);
   hipLaunchKernelGGL(CombineRowsKernel, dim3(static_cast<unsigned>(rows), chunks), dim3(dev::kBlock), 0,
                      static_cast<hipStream_t>(stream), yp_bf16, pos_of_src, weights, shared_y, shared_gate_logit,
-                     out_bf16, top_k, hidden);
+                     out_bf16, top_k, hidden, gate_ld);
   return hipGetLastError();
 }
 

@@ -30,6 +30,9 @@ extern "C" {
 // tie anything. experts <= 1024, k <= 16, k <= experts.
 int q4x_moe_route_bf16(const void* logits, int32_t* ids, float* weights, int32_t* counts, int64_t rows, int experts,
                        int k, int norm_topk, void* stream);
+// Same, the logits matrix has a row stride of `logits_ld` elements (>= experts), e.g. a column slice of a wider GEMM output.
+int q4x_moe_route_bf16_ld(const void* logits, int64_t logits_ld, int32_t* ids, float* weights, int32_t* counts, int64_t rows,
+                          int experts, int k, int norm_topk, void* stream);
 
 // out[p, :] = x[row_idx[p], :] for p in [0, n): the rows of the routed (row, expert) pairs, sorted by expert, as one
 // contiguous [n, hidden] block (expert e owns the slice [offset[e], offset[e+1]) of it). bf16.

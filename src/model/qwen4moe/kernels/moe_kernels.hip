@@ -22,15 +22,15 @@ constexpr int kMaxTopK = 16;
 // the LDS entries i == lane (mod 32), so no barrier is needed once the row is loaded (the load itself is a
 // wave-local LDS round trip: a barrier orders it).
 __global__ __launch_bounds__(kRouteWaves * dev::kWave) void RouteKernel(
-    const uint16_t* __restrict__ logits, int32_t* ids, float* weights, int32_t* counts, int64_t rows, int experts,
-    int k, int norm_topk) {
+    const uint16_t* __restrict__ logits, int64_t logits_ld, int32_t* ids, float* weights, int32_t* counts, int64_t rows,
+    int experts, int k, int norm_topk) {
   extern __shared__ float lds[];
   const int lane = threadIdx.x & (dev::kWave - 1), wave = threadIdx.x / dev::kWave;
   const int64_t row = static_cast<int64_t>(blockIdx.x) * kRouteWaves + wave;
   const bool valid = row < rows;
   float* l = lds + static_cast<size_t>(wave) * experts;
 
-  for (int i = lane; i < experts; i += dev::kWave) l[i] = valid ? Bf16ToFloat(logits[row * experts + i]) : 0.0f;
+  for (int i = lane; i < experts; i += dev::kWave) l[i] = valid ? Bf16ToFloat(logits[row * logits_ld + i]) : 0.0f;
   __syncthreads();
 
   float m = -INFINITY;
@@ -120,15 +120,21 @@ __global__ __launch_bounds__(dev::kBlock) void CombineKernel(
 
 }  // namespace
 
-extern "C" int q4x_moe_route_bf16(const void* logits, int32_t* ids, float* weights, int32_t* counts, int64_t rows,
-                                   int experts, int k, int norm_topk, void* stream) {
+extern "C" int q4x_moe_route_bf16_ld(const void* logits, int64_t logits_ld, int32_t* ids, float* weights, int32_t* counts,
+                                      int64_t rows, int experts, int k, int norm_topk, void* stream) {
   if (rows <= 0) return 0;
+  if (logits_ld < experts) return hipErrorInvalidValue;
   if (experts < 1 || experts > kMaxExperts || k < 1 || k > kMaxTopK || k > experts) return hipErrorInvalidValue;
   const unsigned blocks = static_cast<unsigned>((rows + kRouteWaves - 1) / kRouteWaves);
   const size_t lds = static_cast<size_t>(kRouteWaves) * experts * sizeof(float);
   hipLaunchKernelGGL(RouteKernel, dim3(blocks), dim3(kRouteWaves * dev::kWave), lds, static_cast<hipStream_t>(stream),
-                     static_cast<const uint16_t*>(logits), ids, weights, counts, rows, experts, k, norm_topk);
+                     static_cast<const uint16_t*>(logits), logits_ld, ids, weights, counts, rows, experts, k, norm_topk);
   return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int q4x_moe_route_bf16(const void* logits, int32_t* ids, float* weights, int32_t* counts, int64_t rows,
+                                   int experts, int k, int norm_topk, void* stream) {
+  return q4x_moe_route_bf16_ld(logits, experts, ids, weights, counts, rows, experts, k, norm_topk, stream);
 }
 
 extern "C" int q4x_moe_gather_rows_bf16(const void* x, const int32_t* row_idx, void* out, int64_t n, int hidden,

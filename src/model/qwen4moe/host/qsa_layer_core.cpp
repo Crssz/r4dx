@@ -1,6 +1,7 @@
 // QsaLayerCore: see include/r4dx/model/qwen4moe/qsa.h.
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -16,6 +17,14 @@ namespace {
 
 constexpr int kTileTokens = 256;
 constexpr size_t kScoreScratchBytes = size_t{16} << 20;  // target size of the score scratch
+
+bool QsaWmmaEnabled() {
+  static const bool v = [] {
+    const char* e = std::getenv("R4DX_Q4_QSA_WMMA");
+    return e != nullptr && e[0] != '0' && e[0] != 0;
+  }();
+  return v;
+}
 
 int CeilDiv(int a, int b) { return (a + b - 1) / b; }
 
@@ -169,6 +178,7 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
   prep.kv_block_stride = kv.KvBlockStride();
   prep.kv_head_stride = kv.KvHeadStride();
   R4DX_HIP_CHECK(r4dx_q4_qsa_prep(&prep, stream));
+  if (mark_fn) mark_fn("qsa.prep");
 
   // ---- 2. block keys of the blocks completing in this chunk ----
   Q4QsaBlockKeyArgs bk{};
@@ -183,6 +193,7 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
   bk.rotary_dim = dims_.rotary_dim;
   bk.eps = dims_.rms_eps;
   R4DX_HIP_CHECK(r4dx_q4_qsa_block_keys(&bk, stream));
+  if (mark_fn) mark_fn("qsa.bkeys");
 
   // ---- 3. selection for the rows that see more than topk complete blocks ----
   // Query p is sparse iff (p + 1) / ratio > topk, i.e. p >= ratio * (topk + 1) - 1; p grows with the row.
@@ -202,6 +213,7 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
     sc.ratio = ratio;
     sc.topk = topk_;
     R4DX_HIP_CHECK(r4dx_q4_qsa_scores(&sc, stream));
+    if (mark_fn) mark_fn("qsa.scores");
     Q4QsaSelectArgs sel{};
     sel.scores = scores_.data();
     sel.positions = positions;
@@ -214,6 +226,7 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
     sel.ratio = ratio;
     sel.topk = topk_;
     R4DX_HIP_CHECK(r4dx_q4_qsa_select(&sel, stream));
+    if (mark_fn) mark_fn("qsa.select");
   }
 
   // ---- 4. attention over the selected tokens + output gate ----
@@ -248,9 +261,12 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
   // heads of each kv head over four workgroups (three heads each; bit-identical, see qsa_attn.hip; 4 measured best of
   // 1 / 2 / 3 / 4 / 6 / 12 at 243 and 2000 tokens). R4DX_Q4_FUSE_QSA=0 keeps one workgroup per kv head.
   at.head_split = (T == 1 && (FuseMask() & kFuseQsa) != 0) ? 4 : 1;
+  // WMMA prefill kernel for chunks that run one split per (query, kv head) (T > 64); opt-in with R4DX_Q4_QSA_WMMA=1 (default: scalar, bit-exact vs the fp32 reference path).
+  at.wmma = (T > 64 && QsaWmmaEnabled() && static_cast<uint64_t>(kv.KvBlockStride()) * static_cast<uint64_t>(kv.MaxBlocks()) < (uint64_t{1} << 32)) ? 1 : 0;
   at.kv_block_stride = kv.KvBlockStride();
   at.kv_head_stride = kv.KvHeadStride();
   R4DX_HIP_CHECK(r4dx_q4_qsa_attn(&at, stream));
+  if (mark_fn) mark_fn("qsa.attn");
 
   valid_pos_ = first_pos + T;
   last_idx_q_ = idx_q;

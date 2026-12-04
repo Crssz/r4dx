@@ -86,3 +86,5 @@ target_include_directories(tool_q4moe_gemm_sweep PRIVATE ${CMAKE_SOURCE_DIR}/thi
 target_link_libraries(tool_q4moe_gemm_sweep PRIVATE r4dx_model r4dx_core r4d_core)
 
 q4moe_add_test(test_gpu_w4a16_wide MODEL GPU SINGLE_DEVICE)
+
+q4moe_add_test(test_gpu_qsa_wmma KERNELS GPU SINGLE_DEVICE)

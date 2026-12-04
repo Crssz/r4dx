@@ -302,6 +302,7 @@ struct Qwen4MoeStage::Impl {
   // synchronize the gap before each mark is added to that mark's phase. Summed over the chunks and printed to stderr (one
   // line per stage) by Reset() and the destructor. Each event costs a few us of GPU time: use it for the breakdown, not tok/s.
   bool pf_on = false;
+  bool pf_sync = false;  // R4DX_Q4_PREFILL_PROFILE=2: synchronize before every mark (exact per-phase attribution, slower)
   bool pf_active = false;  // the current chunk is being profiled
   std::vector<hipEvent_t> pf_pool;
   std::vector<std::pair<const char*, hipEvent_t>> pf_marks;
@@ -319,6 +320,7 @@ struct Qwen4MoeStage::Impl {
       R4DX_HIP_CHECK(hipEventCreate(&e));
       pf_pool.push_back(e);
     }
+    if (pf_sync) R4DX_HIP_CHECK(hipStreamSynchronize(stream.get()));
     R4DX_HIP_CHECK(hipEventRecord(pf_pool[i], stream.get()));
     pf_marks.emplace_back(phase, pf_pool[i]);
   }
@@ -601,6 +603,7 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
       L->qsa_w.k_descale = a.k_descale;
       L->qsa_w.v_descale = a.v_descale;
       L->qsa_core = std::make_unique<qwen4moe::QsaLayerCore>(qd);
+      L->qsa_core->mark_fn = [&m](const char* p) { m.PfMark(p); };
       L->kv = std::make_unique<attention::PagedKvCache>(qd.heads_kv, qd.head_dim, /*block_size=*/16,
                                                         static_cast<int>(options.max_ctx));
       const int64_t Rq = std::min<int64_t>(R, qwen4moe::QsaLayerCore::kMaxChunk);  // RunQsa's piece
@@ -867,6 +870,7 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
   }
   if (const char* e = std::getenv("R4DX_Q4_PREFILL_PROFILE"); e != nullptr && *e != '\0' && std::string(e) != "0") {
     m.pf_on = true;
+    m.pf_sync = std::string(e) == "2";
     Impl* mp = &m;
     m.pf_mark_fn = [mp](const char* phase) { mp->PfMark(phase); };
   }
@@ -1005,6 +1009,7 @@ void Qwen4MoeStage::Impl::RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, con
   qwen4moe::ApplyBf16Linear(s, arena, *L.k, x_in, k, T);
   qwen4moe::ApplyBf16Linear(s, arena, *L.v, x_in, v, T);
   qwen4moe::ApplyBf16Linear(s, arena, *L.idx_qk, x_in, idxqk, T);
+  PfMark("qsa.proj");
   qwen4moe::QsaInputs in;
   in.qg = qg;
   in.k = k;
@@ -1023,6 +1028,7 @@ void Qwen4MoeStage::Impl::RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, con
     }
     qwen4moe::ApplyBf16Linear(s, arena, *L.o, attn, blk_out, T);
   }
+  PfMark("qsa.o");
 }
 
 void Qwen4MoeStage::Impl::RunQsa(LayerRt& L, const Qwen4MoeChunk& c) {

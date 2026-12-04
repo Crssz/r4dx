@@ -24,6 +24,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 #include "r4dx/core/arena.hpp"
 #include "r4dx/core/device_buffer.hpp"
@@ -72,6 +73,10 @@ class QsaLayerCore {
   explicit QsaLayerCore(const QsaDims& dims);
 
   const QsaDims& Dims() const { return dims_; }
+
+  // Optional profiling hook: called with a phase name after each stage of Forward is enqueued (qsa.prep, qsa.bkeys, qsa.scores,
+  // qsa.select, qsa.attn). Unset (empty) in normal runs.
+  std::function<void(const char*)> mark_fn;
 
   // Arena bytes one Forward(T) allocates (q, indexer q, attn_out, split partials, alignment padding).
   size_t ArenaBytes(int T) const;

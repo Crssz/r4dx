@@ -254,6 +254,221 @@ hipError_t LaunchQsaAttn(const Q4QsaAttnArgs* a, int hs, hipStream_t stream) {
   return hipGetLastError();
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// WMMA prefill kernel (gfx12, wave32). One wave per (query, kv head, split); same math as AttnPartialKernel (fp32 accumulation,
+// online softmax over the same token list), writes the same partial buffers, so AttnCombineKernel is shared.
+//   S^T[token, head] = K[token, d] * Q^T[d, head]   bf16 x bf16 -> fp32 (fp8 K and bf16 q are both exact in bf16),
+//   O^T[d, head]    += V^T[d, token] * P^T[token, head]   f16 x f16 -> fp32 (V fp8 exact in f16, p in [0, 1] rounded to f16).
+// Rows = tokens / head-dim slabs, columns = query heads (kG padded to 16 with zero columns), so the C fragment of S^T (lane =
+// head, 8 consecutive tokens) is directly the B fragment of the PV product and the softmax statistics are lane-local.
+// The contraction index of each WMMA is permuted freely (the same permutation on both operands):
+//   QK: lane (token n = lane % 16, kg = lane / 16) loads 16 bytes of the token's K row at d = 32 c + 16 kg (c = 0..7); the
+//       two 8-element halves are the k-steps 2c, 2c + 1. Q (bf16) sits in LDS in that layout, private to the wave.
+//   PV: lane (d slab n = lane % 16, kg) loads 16 bytes of the V rows of tokens 8 kg + 0..7 at d = 16 n..16 n + 15 and transposes
+//       them in registers (v_perm) so fragment j holds, for d = 16 n + j, the 8 tokens' values; the C row of acc[j] is the slab n.
+// ---------------------------------------------------------------------------------------------------------------------
+typedef short v8s __attribute__((ext_vector_type(8)));
+typedef _Float16 v8h __attribute__((ext_vector_type(8)));
+typedef __fp16 v2h __attribute__((ext_vector_type(2)));
+typedef float v8f __attribute__((ext_vector_type(8)));
+typedef unsigned u4v __attribute__((ext_vector_type(4)));
+
+constexpr int kWmmaWaves = 4;
+constexpr float kLog2e = 1.4426950408889634f;
+
+template <bool kHi>
+__device__ __forceinline__ unsigned PackBf16(unsigned w) {
+  const v2f f = __builtin_amdgcn_cvt_pk_f32_fp8(w, kHi);
+  return __builtin_amdgcn_perm(__float_as_uint(f.y), __float_as_uint(f.x), 0x07060302u);  // {bf16(f.x), bf16(f.y)}: top halves
+}
+
+__device__ __forceinline__ v8s KFrag(unsigned w0, unsigned w1) {
+  union {
+    unsigned u[4];
+    v8s v;
+  } x;
+  x.u[0] = PackBf16<false>(w0);
+  x.u[1] = PackBf16<true>(w0);
+  x.u[2] = PackBf16<false>(w1);
+  x.u[3] = PackBf16<true>(w1);
+  return x.v;
+}
+
+// Two fp32 -> f16x2 with round-to-nearest-even (the softmax probabilities; RTZ would bias every p low) ...
+__device__ __forceinline__ unsigned PkHalfRne(float a, float b) {
+  const _Float16 ha = static_cast<_Float16>(a), hb = static_cast<_Float16>(b);
+  return static_cast<unsigned>(__builtin_bit_cast(unsigned short, ha)) | (static_cast<unsigned>(__builtin_bit_cast(unsigned short, hb)) << 16);
+}
+
+// ... and exact (fp8-derived values) with the one-instruction round-to-zero pack.
+__device__ __forceinline__ unsigned PkHalf(float a, float b) {
+  union {
+    v2h h;
+    unsigned u;
+  } x;
+  x.h = __builtin_amdgcn_cvt_pkrtz(a, b);
+  return x.u;
+}
+template <int kG>
+__global__ __launch_bounds__(kWmmaWaves * 32) void AttnWmmaKernel(Q4QsaAttnArgs a) {
+  __shared__ __attribute__((aligned(16))) u4v q_lds[kWmmaWaves * 512];
+  const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int t = blockIdx.z * kWmmaWaves + wave;
+  const int sp = blockIdx.x, g = blockIdx.y;
+  if (t >= a.T) return;  // no workgroup-level barrier below
+  const int p = a.positions[t];
+  const bool sparse = (p + 1) / a.ratio > a.topk;
+  const int n_tok = sparse ? a.sel_count[t] : p + 1;
+  const int ntiles = (n_tok + kTile - 1) / kTile;
+  const int tile0 = sp * a.tiles_per_split;
+  if (tile0 >= ntiles) return;
+  const int tbeg = tile0 * kTile;
+  const int tend = min(n_tok, min(ntiles, tile0 + a.tiles_per_split) * kTile);
+  const int m = lane & 15, kg = lane >> 4;
+
+  u4v* ql = q_lds + wave * 512;
+  {
+    const u4v* qsrc = reinterpret_cast<const u4v*>(a.q + (static_cast<int64_t>(t) * a.heads_q + g * kG + (m < kG ? m : 0)) * kHD);
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      u4v lo = {0u, 0u, 0u, 0u}, hi = {0u, 0u, 0u, 0u};
+      if (m < kG) {
+        lo = qsrc[(32 * c + 16 * kg) / 8];
+        hi = qsrc[(32 * c + 16 * kg) / 8 + 1];
+      }
+      ql[((2 * c) * 2 + kg) * 16 + m] = lo;
+      ql[((2 * c + 1) * 2 + kg) * 16 + m] = hi;
+    }
+  }
+
+  const float k_scale = a.k_descale[g] * kScale;
+  const int32_t* list = a.sel_tokens + static_cast<int64_t>(t) * a.sel_stride;
+  const uint8_t* head_base = a.kv_cache + static_cast<int64_t>(g) * a.kv_head_stride;
+  const uint32_t blk_stride = static_cast<uint32_t>(a.kv_block_stride);
+
+  v8f acc[16];
+#pragma unroll
+  for (int j = 0; j < 16; ++j) acc[j] = (v8f){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float m_run = -INFINITY, lsum = 0.0f;
+
+  for (int i0 = tbeg; i0 < tend; i0 += 16) {
+    const int ti = i0 + m;
+    int tok = 0;
+    if (ti < tend) tok = sparse ? list[ti] : ti;
+    const uint32_t off = static_cast<uint32_t>(a.block_table[tok >> 4]) * blk_stride + static_cast<uint32_t>(tok & 15) * (2 * kHD);
+
+    u4v kr[8], vr[8];
+    {
+      const uint8_t* krow = head_base + off + 16 * kg;
+#pragma unroll
+      for (int c = 0; c < 8; ++c) kr[c] = *reinterpret_cast<const u4v*>(krow + 32 * c);
+    }
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const uint32_t o = __shfl(off, 8 * kg + e, 32);
+      vr[e] = *reinterpret_cast<const u4v*>(head_base + o + kHD + 16 * m);
+    }
+
+    v8f s = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const v8s kf = KFrag(kr[c][2 * h], kr[c][2 * h + 1]);
+        union {
+          u4v u;
+          v8s v;
+        } qf;
+        qf.u = ql[((2 * c + h) * 2 + kg) * 16 + m];
+        s = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(kf, qf.v, s);
+      }
+    }
+
+    float sc[8], mt = -INFINITY;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      sc[e] = (i0 + 8 * kg + e < tend) ? s[e] * k_scale : -INFINITY;
+      mt = fmaxf(mt, sc[e]);
+    }
+    mt = fmaxf(mt, __shfl_xor(mt, 16, 32));
+    const float m_new = fmaxf(m_run, mt);
+    const float alpha = __builtin_amdgcn_exp2f((m_run - m_new) * kLog2e);
+    m_run = m_new;
+    float pr[8], ps = 0.0f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      pr[e] = __builtin_amdgcn_exp2f((sc[e] - m_new) * kLog2e);
+      ps += pr[e];
+    }
+    lsum = lsum * alpha + ps;
+    if (__ballot(alpha != 1.0f) != 0) {
+#pragma unroll
+      for (int j = 0; j < 16; ++j) acc[j] *= alpha;
+    }
+    union {
+      unsigned u[4];
+      v8h v;
+    } pf, pl;  // p = p_hi + p_lo, both f16 (~22 bits): two PV products into the same fp32 accumulator
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const _Float16 h0 = static_cast<_Float16>(pr[2 * i]), h1 = static_cast<_Float16>(pr[2 * i + 1]);
+      pf.u[i] = static_cast<unsigned>(__builtin_bit_cast(unsigned short, h0)) | (static_cast<unsigned>(__builtin_bit_cast(unsigned short, h1)) << 16);
+      pl.u[i] = PkHalfRne(pr[2 * i] - static_cast<float>(h0), pr[2 * i + 1] - static_cast<float>(h1));
+    }
+
+#pragma unroll
+    for (int jp = 0; jp < 8; ++jp) {
+      const int j = 2 * jp, k = j >> 2, b = j & 3;
+      const unsigned sel = static_cast<unsigned>(b) | (static_cast<unsigned>(4 + b) << 8) | (static_cast<unsigned>(b + 1) << 16) |
+                           (static_cast<unsigned>(5 + b) << 24);
+      union {
+        unsigned u[4];
+        v8h v;
+      } f0, f1;
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        const unsigned x = __builtin_amdgcn_perm(vr[2 * w + 1][k], vr[2 * w][k], sel);  // {A.b, B.b, A.b+1, B.b+1}
+        const v2f lo = __builtin_amdgcn_cvt_pk_f32_fp8(x, false);
+        const v2f hi = __builtin_amdgcn_cvt_pk_f32_fp8(x, true);
+        f0.u[w] = PkHalf(lo.x, lo.y);
+        f1.u[w] = PkHalf(hi.x, hi.y);
+      }
+      acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(f0.v, pf.v, acc[j]);
+      acc[j + 1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(f1.v, pf.v, acc[j + 1]);
+      acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(f0.v, pl.v, acc[j]);
+      acc[j + 1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(f1.v, pl.v, acc[j + 1]);
+    }
+  }
+
+  const float l = lsum + __shfl_xor(lsum, 16, 32);
+  const int64_t slot = (static_cast<int64_t>(t) * a.heads_kv + g) * a.nsplit + sp;
+  if (m < kG) {
+    if (kg == 0) {
+      a.part_ml[(slot * kG + m) * 2 + 0] = m_run;
+      a.part_ml[(slot * kG + m) * 2 + 1] = l;
+    }
+    float* dst = a.part_acc + (slot * kG + m) * kHD + 128 * kg;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const float4 v = make_float4(acc[4 * q][e], acc[4 * q + 1][e], acc[4 * q + 2][e], acc[4 * q + 3][e]);
+        *reinterpret_cast<float4*>(dst + 16 * e + 4 * q) = v;
+      }
+    }
+  }
+}
+
+template <int kG>
+hipError_t LaunchQsaAttnWmma(const Q4QsaAttnArgs* a, hipStream_t stream) {
+  const dim3 grid(static_cast<unsigned>(a->nsplit), static_cast<unsigned>(a->heads_kv),
+                  static_cast<unsigned>((a->T + kWmmaWaves - 1) / kWmmaWaves));
+  hipLaunchKernelGGL(AttnWmmaKernel<kG>, grid, dim3(kWmmaWaves * 32), 0, stream, *a);
+  hipLaunchKernelGGL(AttnCombineKernel<kG>, dim3(static_cast<unsigned>(a->heads_q), static_cast<unsigned>(a->T)), dim3(kHD), 0,
+                     stream, *a);
+  return hipGetLastError();
+}
+
 }  // namespace
 
 extern "C" hipError_t r4dx_q4_qsa_attn(const Q4QsaAttnArgs* a, hipStream_t stream) {
@@ -263,6 +478,11 @@ extern "C" hipError_t r4dx_q4_qsa_attn(const Q4QsaAttnArgs* a, hipStream_t strea
   }
   const int gqa = a->heads_q / a->heads_kv;
   const int hs = a->head_split <= 0 ? 1 : a->head_split;  // workgroups per kv head
+  if (a->wmma) {
+    if (gqa == 12) return LaunchQsaAttnWmma<12>(a, stream);
+    if (gqa == 8) return LaunchQsaAttnWmma<8>(a, stream);
+    return hipErrorInvalidValue;
+  }
   if (gqa == 12) return LaunchQsaAttn<12>(a, hs, stream);
   if (gqa == 8) return LaunchQsaAttn<8>(a, hs, stream);
   return hipErrorInvalidValue;

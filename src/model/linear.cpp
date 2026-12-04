@@ -1282,7 +1282,11 @@ void ApplyLinear(hipStream_t stream, core::Arena& arena, const QuantLinear& w, c
     if (temporal_weight_loads && w.layout == Layout::kTrellis) t.NT = 0;
     // ScopedW4a16WideRows (qwen4_moe GDN prefill only): two row tiles per block and normal weight loads -- 20-30% under the
     // fallback's MB 1 / NT 1 at N 10240 / 6144 / 2560 (tool_q4moe_gemm_sweep). MB and NT change no arithmetic.
-    if (w4_step > kMaxChunkM && m > kRowTile && t.MB == 1 && t.NPW == 1) { t.MB = 2; t.NT = 0; }
+    // At a wide launch (m >= 128, N >= 2048) three row tiles x four column tiles per wave (WV 2): ~10% over MB 2 / NPW 1 on these shapes.
+    if (w4_step > kMaxChunkM && m > kRowTile && t.MB == 1 && t.NPW == 1) {
+      t.NT = 0;
+      if (m >= 128 && N >= 2048 && t.WV * 4 * t.SK <= 64) { t.MB = 3; t.NPW = 4; t.WV = 2; } else { t.MB = 2; }
+    }
     // R4DX_PROFILE_LINEARS (debug_probe.h): the stamp between the input stage and the GEMM, inside
     // an open "gemm:" span only; one static pointer test otherwise.
     DebugProbe* const probe = DebugProbe::Linears();

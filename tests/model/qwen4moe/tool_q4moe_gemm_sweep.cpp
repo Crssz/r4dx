@@ -29,10 +29,14 @@
 int main(int argc, char** argv) {
   int dev = 0;
   int rows = 1024;
+  int step = 64;
+  int only_sk = 0;
   std::vector<std::pair<int, int>> shapes;
   std::vector<int> nums;
   for (int i = 1; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--device") && i + 1 < argc) dev = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--sk") && i + 1 < argc) only_sk = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--step") && i + 1 < argc) step = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--rows") && i + 1 < argc) rows = std::atoi(argv[++i]);
     else nums.push_back(std::atoi(argv[i]));
   }
@@ -65,13 +69,13 @@ int main(int argc, char** argv) {
         for (int mb : {1, 2, 3, 4})
           for (int npw : {1, 4})
             for (int nt : {0, 1}) {
-              if (wv * sk * 32 > 1024 || K % (sk * 64) != 0) continue;
+              if ((only_sk && sk != only_sk) || wv * sk * 32 > 1024 || K % (sk * 64) != 0) continue;
               if (wv * npw * sk > 64) continue;
               if (N % (16 * wv * npw) != 0 && false) continue;
               auto run = [&]() {
-                for (int m0 = 0; m0 < rows; m0 += 64)
+                for (int m0 = 0; m0 < rows; m0 += step)
                   r4dx::core::r4d::GemmW4a16NtM64(static_cast<uint16_t*>(a) + size_t(m0) * K, wq, wsz,
-                                                  static_cast<uint16_t*>(c) + size_t(m0) * N, 64, K, N, wv, sk, mb, npw,
+                                                  static_cast<uint16_t*>(c) + size_t(m0) * N, step, K, N, wv, sk, mb, npw,
                                                   nt, s);
               };
               try {

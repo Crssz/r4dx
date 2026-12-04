@@ -27,3 +27,6 @@ tests/kernels/golden/
 # scratch probes in the repo root
 /cross_dev_ev.*
 /p2p_check.*
+
+.vscode
+.clangd

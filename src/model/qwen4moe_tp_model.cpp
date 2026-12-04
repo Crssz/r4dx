@@ -141,6 +141,10 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
     }
   }
   Qwen4MoeModelOptions g = MakeQwen4MoeModelOptions(opts);
+  if (g.mtp_draft_k > 7) {
+    throw std::invalid_argument("Qwen4MoeTpModel::Load: --mtp must be <= 7 under tensor parallelism (got " +
+                                std::to_string(g.mtp_draft_k) + ")");
+  }
   const int64_t warmup_positions = Qwen4MoeModel::WarmupPositions();
   if (g.max_ctx > 0 && g.max_ctx < warmup_positions) {
     throw std::invalid_argument("Qwen4MoeTpModel::Load: --max-ctx must be at least " + std::to_string(warmup_positions) +
@@ -402,6 +406,7 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
   m->num_loaded_layers_ = caps[0].layers;
   m->cached_position_ = 0;
   m->cached_fallback_rows_ = 0;
+  m->mtp_enabled_ = (g.mtp_draft_k > 0);
 
   if (tp.fault_rank >= 0) m->ArmFaultInjection(tp.fault_rank, tp.fault_at_allreduce, tp.fault_kind);
   m->state_ = State::kReady;
@@ -748,12 +753,28 @@ std::vector<float> Qwen4MoeTpModel::PrefillMultimodal(const std::vector<int32_t>
   return Prefill(token_ids);
 }
 
-std::vector<int32_t> Qwen4MoeTpModel::DecodeStepMtpGreedy(int32_t, int64_t) {
-  throw std::runtime_error("Qwen4MoeTpModel: MTP is not available for qwen4_moe");
+std::vector<int32_t> Qwen4MoeTpModel::DecodeStepMtpGreedy(int32_t token_id, int64_t k) {
+  if (!mtp_enabled_) {
+    throw std::runtime_error("Qwen4MoeTpModel::DecodeStepMtpGreedy: MTP is not enabled on this model");
+  }
+  const std::vector<std::vector<int32_t>> r =
+      RunCollective([token_id, k](Qwen4MoeModel& m, int) { return m.DecodeStepMtpGreedy(token_id, k); });
+  RequireAllEqual(r, "DecodeStepMtpGreedy round");
+  return r[0];
 }
-std::vector<int32_t> Qwen4MoeTpModel::DecodeStepMtpSampled(int32_t, int64_t, const kernels::SampleParams&,
-                                                           std::mt19937_64&) {
-  throw std::runtime_error("Qwen4MoeTpModel: MTP is not available for qwen4_moe");
+std::vector<int32_t> Qwen4MoeTpModel::DecodeStepMtpSampled(int32_t token_id, int64_t k,
+                                                           const kernels::SampleParams& params, std::mt19937_64& rng) {
+  if (!mtp_enabled_) {
+    throw std::runtime_error("Qwen4MoeTpModel::DecodeStepMtpSampled: MTP is not enabled on this model");
+  }
+  auto rngs = std::make_shared<std::vector<std::mt19937_64>>(ranks_.size(), rng);
+  const std::vector<std::vector<int32_t>> r = RunCollective([token_id, k, params, rngs](Qwen4MoeModel& m, int slot) {
+    return m.DecodeStepMtpSampled(token_id, k, params, (*rngs)[static_cast<size_t>(slot)]);
+  });
+  RequireAllEqual(r, "DecodeStepMtpSampled round");
+  RequireRngsEqual(*rngs, "DecodeStepMtpSampled");
+  rng = (*rngs)[0];
+  return r[0];
 }
 std::vector<int32_t> Qwen4MoeTpModel::DecodeStepDflashGreedy(int32_t, int64_t, float, int64_t, int64_t*) {
   throw std::runtime_error("Qwen4MoeTpModel: DFlash is not available for qwen4_moe");

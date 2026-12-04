@@ -65,6 +65,10 @@ struct Qwen4MoeModelOptions {
   // reference path (see Qwen4MoeGdnCall::prefill_recurrent). Also on when R4DX_Q4_GDN_PREFILL=recurrent.
   bool gdn_prefill_recurrent = false;
 
+  // speculative decoding / MTP
+  int64_t mtp_draft_k = 0;  // --mtp K (0 = off; requires a container converted with --mtp on)
+  int64_t spec_window = 1;  // max verify window rows (raised to >= mtp_draft_k + 1 when mtp_draft_k > 0)
+
   // ---- tensor parallelism (--tp 2; qwen4moe_tp_model.h drives one of these per rank) --------------------------------------
   int tp_world = 1;
   int tp_rank = 0;
@@ -105,6 +109,9 @@ class Qwen4MoeModel {
   int64_t PositionCount() const { return pos_; }
   int64_t MaxCtx() const { return opt_.max_ctx; }
   int64_t SampledFallbackRows() const { return sampled_fallback_rows_; }
+  bool MtpEnabled() const { return mtp_draft_k_ > 0; }
+  int64_t MtpDraftK() const { return mtp_draft_k_; }
+  int64_t SpecWindow() const { return spec_window_; }
 
   // ---- sequence state -----------------------------------------------------------------------------------------------
   void Reset();
@@ -118,6 +125,9 @@ class Qwen4MoeModel {
   std::vector<float> DecodeStep(int32_t token_id);
   int32_t DecodeStepGreedy(int32_t token_id);
   int32_t DecodeStepSampled(int32_t token_id, const kernels::SampleParams& params, std::mt19937_64& rng);
+  std::vector<int32_t> DecodeStepMtpGreedy(int32_t token_id, int64_t k);
+  std::vector<int32_t> DecodeStepMtpSampled(int32_t token_id, int64_t k, const kernels::SampleParams& params,
+                                            std::mt19937_64& rng);
   // ---- diagnostics / tests --------------------------------------------------------------------------------------------
   // Installs `fn` on every stage (see Qwen4MoeCapture). With a capture installed every chunk of a Prefill also runs the
   // head so `mixer_out` / `logits` cover all rows. An empty function removes it.
@@ -166,7 +176,9 @@ class Qwen4MoeModel {
     const uint16_t* residual_in;  // this chunk's rows [rows, hc * hidden]
   };
   void RunChunk(const int32_t* tokens, int64_t rows, bool is_prefill, const Qwen4MoeHeadRequest* head, HeadOut* out,
-                const IsolatedLayer* iso = nullptr);
+                const IsolatedLayer* iso = nullptr, bool verify = false);
+  std::vector<int32_t> DecodeStepMtpImpl(int32_t token_id, int64_t k, const kernels::SampleParams* params,
+                                         std::mt19937_64* rng);
   const uint16_t* WaitNgramRows();  // the PLE rows callback
   void DrainNgram() noexcept;
   // R4DX_Q4_PROFILE=1: every decode step's Timings is summed; the mean is printed to stderr by Reset() and the destructor.
@@ -198,6 +210,8 @@ class Qwen4MoeModel {
   core::PinnedBuffer<uint16_t> handoff_host_;     // [kChunkRows, hc * hidden]
 
   int64_t pos_ = 0;
+  int64_t mtp_draft_k_ = 0;
+  int64_t spec_window_ = 1;
   bool at_prefill_end_ = false;
   bool prompt_checkpoint_ = false;
   int64_t ckpt_pos_ = -1;

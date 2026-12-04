@@ -380,7 +380,10 @@ std::string CheckQwen4MoeFlags(const Qwen4MoeFlags& f) {
     add("--tp " + std::to_string(f.tp) + " (qwen4_moe supports only --tp 1 and --tp 2)");
   }
   if (f.pp == 2) add("--pp 2 (qwen4_moe already runs as a two-stage pipeline of its own; there is no --pp)");
-  if (f.mtp > 0) add("--mtp " + std::to_string(f.mtp) + " (the qwen4_moe MTP head is not implemented)");
+  const int64_t mtp_cap = (f.tp == 2) ? 7 : 15;
+  if (f.mtp < 0 || f.mtp > mtp_cap) {
+    add("--mtp " + std::to_string(f.mtp) + " (qwen4_moe supports --mtp in [0, " + std::to_string(mtp_cap) + "])");
+  }
   if (f.dflash) add("--dflash (there is no DFlash drafter for qwen4_moe)");
   if (f.vision_on) add("--vision on (qwen4_moe is text only)");
   if (f.images) add("--image (qwen4_moe is text only)");

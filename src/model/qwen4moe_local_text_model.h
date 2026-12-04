@@ -32,7 +32,7 @@ class Qwen4MoeLocalTextModel final : public TextModel {
   int64_t ImageTokenId() const override { return -1; }
   int64_t VisionMergeSize() const override { return 2; }  // the default of a model without a vision tower
   bool HasVision() const override { return false; }
-  bool MtpEnabled() const override { return false; }
+  bool MtpEnabled() const override { return m_->MtpEnabled(); }
   bool MtpUsingReducedVocabDraft() const override { return false; }
   bool DflashEnabled() const override { return false; }
   int64_t SampledFallbackRows() const override { return m_->SampledFallbackRows(); }

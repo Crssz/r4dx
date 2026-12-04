@@ -84,6 +84,16 @@ __global__ void InjectKernel(const uint16_t* h, const uint16_t* __restrict__ blo
   h_out[i] = FloatToBf16(Bf16ToFloat(h[i]) + injection);
 }
 
+__global__ void MtpFuseAddKernel(const uint16_t* h_proj, const uint16_t* __restrict__ e_proj, uint16_t* out,
+                                 int64_t rows, int hc, int hidden) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t width = static_cast<int64_t>(hc) * hidden;
+  if (i >= rows * width) return;
+  const int64_t r = i / width;
+  const int d = static_cast<int>(i % hidden);
+  out[i] = FloatToBf16(Bf16ToFloat(h_proj[i]) + Bf16ToFloat(e_proj[r * hidden + d]));
+}
+
 unsigned Blocks(int64_t n) { return static_cast<unsigned>((n + dev::kBlock - 1) / dev::kBlock); }
 
 }  // namespace
@@ -128,5 +138,15 @@ extern "C" int q4x_hc_inject_bf16(const void* h, const void* block_out, const vo
                      static_cast<hipStream_t>(stream), static_cast<const uint16_t*>(h),
                      static_cast<const uint16_t*>(block_out), static_cast<const uint16_t*>(inj),
                      static_cast<uint16_t*>(h_out), rows, hc, hidden);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int q4x_mtp_fuse_add_bf16(const void* h_proj, const void* e_proj, void* out, int64_t rows, int hc,
+                                     int hidden, void* stream) {
+  if (rows <= 0) return 0;
+  if (hc < 1 || hidden < 1) return hipErrorInvalidValue;
+  hipLaunchKernelGGL(MtpFuseAddKernel, dim3(Blocks(rows * hc * hidden)), dim3(dev::kBlock), 0,
+                     static_cast<hipStream_t>(stream), static_cast<const uint16_t*>(h_proj),
+                     static_cast<const uint16_t*>(e_proj), static_cast<uint16_t*>(out), rows, hc, hidden);
   return static_cast<int>(hipGetLastError());
 }

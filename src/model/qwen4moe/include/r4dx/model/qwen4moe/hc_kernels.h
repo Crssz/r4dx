@@ -49,4 +49,9 @@ int q4x_hc_inject_bf16(const void* h, const void* block_out, const void* inj, vo
 int q4x_embed_gather_repeat_bf16(const void* table, const int32_t* ids, void* out, int64_t rows, int64_t vocab,
                                   int hidden, int repeat, void* stream);
 
+// MTP input fusion broadcast add: out[r, g*hidden + d] = bf16(f32(h_proj[r, g*hidden + d]) + f32(e_proj[r, d])).
+// h_proj, out: bf16 [rows, hc * hidden] (out may alias h_proj); e_proj: bf16 [rows, hidden].
+int q4x_mtp_fuse_add_bf16(const void* h_proj, const void* e_proj, void* out, int64_t rows, int hc, int hidden,
+                          void* stream);
+
 }  // extern "C"

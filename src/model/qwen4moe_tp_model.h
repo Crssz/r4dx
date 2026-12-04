@@ -45,7 +45,7 @@ class Qwen4MoeTpModel final : public TextModel, public TpDiagnostics {
   int64_t ImageTokenId() const override { return -1; }
   int64_t VisionMergeSize() const override { return 2; }
   bool HasVision() const override { return false; }
-  bool MtpEnabled() const override { return false; }
+  bool MtpEnabled() const override { return mtp_enabled_; }
   bool MtpUsingReducedVocabDraft() const override { return false; }
   bool DflashEnabled() const override { return false; }
   int64_t SampledFallbackRows() const override { return cached_fallback_rows_; }
@@ -218,6 +218,7 @@ class Qwen4MoeTpModel final : public TextModel, public TpDiagnostics {
   int64_t num_loaded_layers_ = 0;
   int64_t cached_position_ = 0;
   int64_t cached_fallback_rows_ = 0;
+  bool mtp_enabled_ = false;
   mutable std::vector<VramReport> cached_vram_;
 };
 

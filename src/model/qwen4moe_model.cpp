@@ -89,8 +89,7 @@ Qwen4MoeHcRefs HcRefs(const qwen4moe::HcWeights& w) {
 }
 
 // The borrowed pointers of one resident layer (the container outlives the stage that uses them).
-Qwen4MoeLayerRefs LayerRefs(const Qwen4MoeContainer& c, int64_t i) {
-  const qwen4moe::LayerWeights& lw = c.Layer(i);
+Qwen4MoeLayerRefs LayerRefsFromWeights(const qwen4moe::LayerWeights& lw, int64_t i) {
   Qwen4MoeLayerRefs r;
   r.index = i;
   r.qsa = lw.qsa;
@@ -159,6 +158,22 @@ Qwen4MoeLayerRefs LayerRefs(const Qwen4MoeContainer& c, int64_t i) {
   return r;
 }
 
+Qwen4MoeLayerRefs LayerRefs(const Qwen4MoeContainer& c, int64_t i) {
+  return LayerRefsFromWeights(c.Layer(i), i);
+}
+
+Qwen4MoeMtpRefs MtpRefs(const Qwen4MoeContainer& c) {
+  const qwen4moe::MtpWeights& mw = c.Mtp();
+  Qwen4MoeMtpRefs r;
+  r.pre_fc_norm_embedding = mw.pre_fc_norm_embedding.data();
+  r.pre_fc_norm_hidden = mw.pre_fc_norm_hidden.data();
+  r.fc_embedding = mw.fc_embedding.data();
+  r.fc_hidden = mw.fc_hidden.data();
+  r.layer = LayerRefsFromWeights(mw.layer, -1);
+  r.hc_final = HcRefs(mw.hc_final);
+  return r;
+}
+
 }  // namespace
 
 // ---- load -----------------------------------------------------------------------------------------------------------
@@ -171,6 +186,16 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
 
   const Qwen4MoeContainerInfo info =
       Qwen4MoeContainer::Inspect(options.container_path, options.layout, options.lm_head_layout);
+  if (options.mtp_draft_k < 0 || options.spec_window < 1) {
+    throw std::invalid_argument("Qwen4MoeModel::Load: mtp_draft_k >= 0 and spec_window >= 1 required");
+  }
+  if (options.mtp_draft_k > 0 && !info.has_mtp) {
+    throw std::runtime_error("Qwen4MoeModel::Load: --mtp " + std::to_string(options.mtp_draft_k) +
+                             " requested, but container has no mtp.* weights (convert with --mtp on)");
+  }
+  const int64_t eff_spec = std::max<int64_t>(options.spec_window, options.mtp_draft_k > 0 ? options.mtp_draft_k + 1 : 1);
+  m.mtp_draft_k_ = options.mtp_draft_k;
+  m.spec_window_ = eff_spec;
   m.global_cfg_ = info.config;
   const bool tp = options.tp_world > 1;
   if (tp) {
@@ -284,6 +309,7 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     lo.layer_last = r.last;
     lo.load_embed = r.embed;
     lo.load_head = r.head;
+    lo.load_mtp = r.head && (options.mtp_draft_k > 0);
     lo.tp_world = options.tp_world;
     lo.tp_rank = options.tp_rank;
     lo.shared_embed_host = options.shared_embed_host;
@@ -307,10 +333,13 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     so.max_ctx = options.max_ctx;
     so.max_rows = kChunkRows;
     so.prompt_checkpoint = options.prompt_checkpoint;
+    so.spec_window = eff_spec;
     so.tp_comm = options.tp_comm;
     so.tp_submit_layers = options.tp_submit_layers;
     so.tp_max_inflight_units = options.tp_max_inflight_units;
-    m.stages_.push_back(std::make_unique<Qwen4MoeStage>(so, std::move(layers), std::move(head)));
+    std::optional<Qwen4MoeMtpRefs> mtp =
+        (r.head && options.mtp_draft_k > 0) ? std::make_optional(MtpRefs(c)) : std::nullopt;
+    m.stages_.push_back(std::make_unique<Qwen4MoeStage>(so, std::move(layers), std::move(head), std::move(mtp)));
     {
       Qwen4MoeDeviceScope dev(r.device);
       m.containers_[s]->ZeroTrellisTickets(m.stages_[s]->Stream());
@@ -439,8 +468,9 @@ void Qwen4MoeModel::DrainNgram() noexcept {
 // ---- one chunk -------------------------------------------------------------------------------------------------------
 
 void Qwen4MoeModel::RunChunk(const int32_t* tokens, int64_t rows, bool is_prefill, const Qwen4MoeHeadRequest* head,
-                             HeadOut* out, const IsolatedLayer* iso) {
+                             HeadOut* out, const IsolatedLayer* iso, bool verify) {
   if (rows < 1 || rows > kChunkRows) Fail("a chunk is 1.." + std::to_string(kChunkRows) + " rows");
+  if (verify && is_prefill) Fail("verify chunk cannot be prefill");
   if (pos_ + rows > opt_.max_ctx) {
     Fail("position " + std::to_string(pos_ + rows) + " exceeds max_ctx " + std::to_string(opt_.max_ctx));
   }
@@ -482,6 +512,7 @@ void Qwen4MoeModel::RunChunk(const int32_t* tokens, int64_t rows, bool is_prefil
   chunk.rows = rows;
   chunk.first_pos = pos_;
   chunk.is_prefill = is_prefill;
+  chunk.verify = verify;
   chunk.gdn_prefill_recurrent = gdn_recurrent_;
   chunk.ple_rows = [this]() { return WaitNgramRows(); };
   if (iso != nullptr) chunk.only_layer = iso->layer;
@@ -519,6 +550,24 @@ void Qwen4MoeModel::RunChunk(const int32_t* tokens, int64_t rows, bool is_prefil
   }
   // a stage without a PLE layer in range never consumed the rows: still settle the reads before the buffers are reused
   DrainNgram();
+
+  if (iso == nullptr && !verify && MtpEnabled()) {
+    Qwen4MoeStage& last = *stages_.back();
+    if (pos_ > 0) {
+      last.MtpPrimeKv(pos_ - 1, 0, 1, embed_rows_host_.data(), /*from_seed=*/true, /*staging_offset=*/0);
+    }
+    if (rows > 1) {
+      last.MtpPrimeKv(pos_, 0, rows - 1, embed_rows_host_.data() + hidden, /*from_seed=*/false, /*staging_offset=*/1);
+    }
+    last.SaveMtpSeed(rows - 1);
+    if (head == nullptr) last.SyncStream();
+  }
+
+  if (verify) {
+    last_.rows = rows;
+    ++last_.chunks;
+    return;
+  }
 
   if (head != nullptr) {
     Qwen4MoeStage& last = *stages_.back();
@@ -624,6 +673,117 @@ int32_t Qwen4MoeModel::DecodeStepSampled(int32_t token_id, const kernels::Sample
   return kernels::SampleCanonical(row.data(), vocab, params, u);
 }
 
+std::vector<int32_t> Qwen4MoeModel::DecodeStepMtpGreedy(int32_t token_id, int64_t k) {
+  return DecodeStepMtpImpl(token_id, k, /*params=*/nullptr, /*rng=*/nullptr);
+}
+
+std::vector<int32_t> Qwen4MoeModel::DecodeStepMtpSampled(int32_t token_id, int64_t k,
+                                                          const kernels::SampleParams& params, std::mt19937_64& rng) {
+  if (params.temperature <= 0.0f) return DecodeStepMtpImpl(token_id, k, /*params=*/nullptr, /*rng=*/nullptr);
+  return DecodeStepMtpImpl(token_id, k, &params, &rng);
+}
+
+std::vector<int32_t> Qwen4MoeModel::DecodeStepMtpImpl(int32_t token_id, int64_t k,
+                                                      const kernels::SampleParams* params, std::mt19937_64* rng) {
+  if (!MtpEnabled()) Fail("DecodeStepMtp: MTP is not enabled on this model");
+  if (k < 0 || k > mtp_draft_k_) {
+    Fail("DecodeStepMtp: k must be in [0, " + std::to_string(mtp_draft_k_) + "], got " + std::to_string(k));
+  }
+  if (pos_ < 1) Fail("DecodeStepMtp: Prefill must run before DecodeStepMtp");
+  if (pos_ + 1 > opt_.max_ctx) {
+    Fail("DecodeStepMtp: position " + std::to_string(pos_ + 1) + " exceeds max_ctx " + std::to_string(opt_.max_ctx));
+  }
+  k = std::min<int64_t>(k, opt_.max_ctx - pos_ - 1);
+  const auto t0 = Clock::now();
+  last_ = Timings{};
+  at_prefill_end_ = false;
+
+  std::vector<int32_t> drafts;
+  if (k > 0) {
+    drafts = stages_.back()->MtpDraft(pos_ - 1, k, token_id, containers_.front()->EmbedTokensHost(), cfg_.vocab_size);
+  } else {
+    const int64_t hidden = cfg_.hidden_size;
+    if (token_id < 0 || token_id >= cfg_.vocab_size) {
+      throw std::out_of_range("Qwen4MoeModel: token id " + std::to_string(token_id) + " is outside [0, " +
+                              std::to_string(cfg_.vocab_size) + ")");
+    }
+    std::copy_n(containers_.front()->EmbedTokensHost() + static_cast<int64_t>(token_id) * hidden, hidden,
+                embed_rows_host_.data());
+    stages_.back()->MtpPrimeKv(pos_ - 1, 0, 1, embed_rows_host_.data(), /*from_seed=*/true, /*staging_offset=*/0);
+  }
+
+  std::vector<int32_t> candidates;
+  candidates.reserve(drafts.size() + 1);
+  candidates.push_back(token_id);
+  candidates.insert(candidates.end(), drafts.begin(), drafts.end());
+  const int64_t T = static_cast<int64_t>(candidates.size());
+
+  qwen4moe::NgramIds::State verify_ngram_pre;
+  if (ple_enabled_) verify_ngram_pre = ngram_ids_->Snapshot();
+
+  RunChunk(candidates.data(), T, /*is_prefill=*/false, nullptr, nullptr, nullptr, /*verify=*/true);
+
+  const bool sampled = (params != nullptr && params->temperature > 0.0f);
+  const float inv_t = sampled ? SummaryInvTemperature(*params) : 0.0f;
+  const bool use_summaries = sampled && inv_t > 0.0f;
+  std::vector<int32_t> preds;
+  std::vector<kernels::RowSummary> summaries;
+  if (use_summaries) {
+    summaries = stages_.back()->HeadRowsSummary(T, inv_t);
+  } else {
+    preds = stages_.back()->HeadRows(T);
+  }
+
+  const int64_t vocab = cfg_.vocab_size;
+  const int64_t m = static_cast<int64_t>(drafts.size());
+  std::vector<int32_t> round;
+  round.reserve(static_cast<size_t>(T));
+  int64_t i = 0;
+  for (;; ++i) {
+    int32_t tok = -1;
+    if (!sampled) {
+      tok = preds[static_cast<size_t>(i)];
+    } else if (use_summaries) {
+      const double u = kernels::DrawUniform01(*rng);
+      const kernels::SummarySampleResult r = kernels::SampleFromSummary(summaries[static_cast<size_t>(i)], *params, u);
+      if (r.resolved) {
+        tok = r.token;
+      } else {
+        ++sampled_fallback_rows_;
+        const std::vector<float> row = stages_.back()->LastHeadRowsLogitsRow(i);
+        tok = kernels::SampleCanonical(row.data(), vocab, *params, u);
+      }
+    } else {
+      const std::vector<float> row = stages_.back()->LastHeadRowsLogitsRow(i);
+      tok = kernels::SampleCanonical(row.data(), vocab, *params, kernels::DrawUniform01(*rng));
+    }
+    round.push_back(tok);
+    if (i < m && tok == drafts[static_cast<size_t>(i)]) continue;
+    break;
+  }
+  const int64_t num_accepted = i;
+  const int64_t num_committed = num_accepted + 1;
+
+  for (auto& st : stages_) st->CommitVerified(num_committed, pos_);
+  if (ple_enabled_) {
+    ngram_ids_->Restore(verify_ngram_pre);
+    std::vector<int64_t> ngram_tmp(static_cast<size_t>(num_committed * qwen4moe::NgramIds::kHeads));
+    ngram_ids_->Generate(candidates.data(), static_cast<size_t>(num_committed), ngram_tmp.data());
+  }
+  Qwen4MoeStage& last = *stages_.back();
+  last.MtpTruncate(pos_);
+  if (num_accepted > 0) {
+    last.MtpPrimeKv(pos_, 0, num_accepted, embed_rows_host_.data() + cfg_.hidden_size, /*from_seed=*/false,
+                    /*staging_offset=*/0);
+  }
+  last.SaveMtpSeed(num_accepted);
+  last.SyncStream();
+  pos_ += num_committed;
+  at_prefill_end_ = false;
+  last_.total_ms = MsSince(t0);
+  return round;
+}
+
 // ---- state ------------------------------------------------------------------------------------------------------------
 
 void Qwen4MoeModel::Reset() {
@@ -713,6 +873,10 @@ void Qwen4MoeModel::TpWarmup() {
   std::mt19937_64 rng(0x7e57);
   (void)DecodeStepSampled(1, sp, rng);
   (void)DecodeStep(2);  // full-row gather
+  if (MtpEnabled()) {
+    (void)DecodeStepMtpGreedy(3, opt_.mtp_draft_k);
+    (void)DecodeStepMtpSampled(4, opt_.mtp_draft_k, sp, rng);
+  }
   Reset();
 }
 

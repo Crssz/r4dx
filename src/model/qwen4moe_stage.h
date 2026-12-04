@@ -114,12 +114,22 @@ struct Qwen4MoeHeadRefs {
   const QuantLinear* lm_head = nullptr;   // [vocab, hidden]
 };
 
+struct Qwen4MoeMtpRefs {
+  const uint16_t* pre_fc_norm_embedding = nullptr;  // [hidden]
+  const uint16_t* pre_fc_norm_hidden = nullptr;     // [hc * hidden]
+  const uint16_t* fc_embedding = nullptr;           // [hidden, hidden]
+  const uint16_t* fc_hidden = nullptr;              // [hidden, hidden]
+  Qwen4MoeLayerRefs layer;                          // mtp.layers.0 (index = -1, qsa = true, ple = nullopt)
+  Qwen4MoeHcRefs hc_final;                          // inject null
+};
+
 struct Qwen4MoeStageOptions {
   int device = 0;
   Qwen4MoeConfig config;
   int64_t max_ctx = 0;       // KV / QSA capacity in tokens
   int64_t max_rows = 256;    // rows per chunk (<= QsaLayerCore::kMaxChunk)
   bool prompt_checkpoint = false;
+  int64_t spec_window = 1;   // > 1 enables GDN write-once + PLE conv spec + HeadRows
   // --tp 2: non-null on every rank when config.tp_world > 1 (world / rank must match).
   core::TpComm* tp_comm = nullptr;
   // Bounded prefill submission under TP: 0 = unbounded (see tp/tp_submit.h).
@@ -148,6 +158,8 @@ struct Qwen4MoeChunk {
   int64_t rows = 0;       // 1..max_rows
   int64_t first_pos = 0;  // sequence position of row 0
   bool is_prefill = true; // false: a decode step (rows == 1) -- the GDN recurrent kernels, not the chunked scan
+  // false + verify: a speculative verify window (rows 1..spec_window), committed afterwards by CommitVerified.
+  bool verify = false;
   // GDN layers of a prefill chunk take the recurrent decode kernels token by token instead of the chunked scan
   // (Qwen4MoeGdnCall::prefill_recurrent): slow, the reference path the chunked scan is tested against. Ignored for a decode step.
   bool gdn_prefill_recurrent = false;
@@ -177,7 +189,7 @@ class Qwen4MoeStage {
   // Allocates everything on options.device (stream, arena, residual / scratch buffers, per-layer state), zeroes the
   // state and synchronizes. Throws on a missing / mis-shaped weight.
   Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qwen4MoeLayerRefs> layers,
-                std::optional<Qwen4MoeHeadRefs> head);
+                std::optional<Qwen4MoeHeadRefs> head, std::optional<Qwen4MoeMtpRefs> mtp = std::nullopt);
   ~Qwen4MoeStage();
   Qwen4MoeStage(const Qwen4MoeStage&) = delete;
   Qwen4MoeStage& operator=(const Qwen4MoeStage&) = delete;
@@ -188,6 +200,8 @@ class Qwen4MoeStage {
   int64_t EndLayer() const;
   bool HasHead() const;
   bool HasPle() const;  // a PLE layer lives here
+  int64_t SpecWindow() const;
+  bool HasMtp() const;
 
   // ---- chunk input: exactly one of the two per chunk, before RunLayers ----------------------------------------------
   // The first stage: the gathered embedding rows [rows, hidden] (host, pinned preferred) -> device, repeated hc times
@@ -208,6 +222,20 @@ class Qwen4MoeStage {
   Qwen4MoeHeadResult Head(int64_t rows, const Qwen4MoeHeadRequest& request);
   // The fp32 logits row of the last kLogits / kSummary head call (the sampler's row-granular fallback), D2H.
   std::vector<float> LastLogitsRow();
+  // Speculative verify window (spec_window > 1, last stage):
+  void CommitVerified(int64_t n, int64_t verify_first_pos);
+  std::vector<int32_t> HeadRows(int64_t rows);
+  std::vector<kernels::RowSummary> HeadRowsSummary(int64_t rows, float inv_temperature);
+  std::vector<float> LastHeadRowsLogitsRow(int64_t row);
+
+  // ---- MTP self-speculation head (HasMtp(), last stage) -------------------------------------------------------------
+  void SaveMtpSeed(int64_t row);
+  void MtpTruncate(int64_t pos);
+  void MtpPrimeKv(int64_t base_pos, int64_t h_row_offset, int64_t n, const uint16_t* emb_host, bool from_seed,
+                  int64_t staging_offset = 0);
+  std::vector<int32_t> MtpDraft(int64_t base_pos, int64_t k, int32_t seed_token, const uint16_t* embed_table_host,
+                                int64_t vocab);
+  void SyncStream();
 
   // ---- sequence state -----------------------------------------------------------------------------------------------
   void Reset();  // GDN state, PLE conv state, QSA bookkeeping; synchronous

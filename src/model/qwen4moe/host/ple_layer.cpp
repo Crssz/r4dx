@@ -58,7 +58,8 @@ void PleLayer::LoadState(hipStream_t stream, const uint16_t* src) {
   R4DX_HIP_CHECK(hipMemcpyAsync(state_.data(), src, state_.bytes(), hipMemcpyDeviceToDevice, stream));
 }
 
-void PleLayer::Forward(hipStream_t stream, core::Arena& arena, uint16_t* h, const uint16_t* emb, int64_t rows) {
+void PleLayer::Forward(hipStream_t stream, core::Arena& arena, uint16_t* h, const uint16_t* emb, int64_t rows,
+                       uint16_t* gvn_capture) {
   if (rows <= 0) return;
   const int64_t channels = static_cast<int64_t>(cfg_.hc) * cfg_.hidden;
   uint16_t* kp = arena.Alloc<uint16_t>(static_cast<size_t>(rows * channels));
@@ -72,9 +73,20 @@ void PleLayer::Forward(hipStream_t stream, core::Arena& arena, uint16_t* h, cons
                                 stream),
         "gate / value");
   Check(q4x_grouped_rmsnorm_bf16(gv, w_.norm_conv, gvn, rows, cfg_.hc, cfg_.hidden, cfg_.eps, stream), "norm_conv");
+  if (gvn_capture != nullptr) {
+    R4DX_HIP_CHECK(hipMemcpyAsync(gvn_capture, gvn, static_cast<size_t>(rows * channels) * sizeof(uint16_t),
+                                  hipMemcpyDeviceToDevice, stream));
+  }
   Check(q4x_ple_conv_bf16(gvn, gv, w_.conv1d, state_.data(), h, rows, static_cast<int>(channels), cfg_.conv_kernel,
                           cfg_.conv_dilation, stream),
         "conv");
+}
+
+void PleLayer::CommitSpec(hipStream_t stream, const uint16_t* pre_state, const uint16_t* gvn, int n_commit) {
+  const int channels = cfg_.hc * cfg_.hidden;
+  const int state_len = (cfg_.conv_kernel - 1) * cfg_.conv_dilation;
+  Check(q4x_ple_commit_state_bf16(pre_state, gvn, state_.data(), channels, state_len, n_commit, stream),
+        "commit spec");
 }
 
 }  // namespace r4dx::model::qwen4moe

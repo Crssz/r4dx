@@ -65,8 +65,14 @@ class PleLayer {
   void LoadState(hipStream_t stream, const uint16_t* src);
 
   // h [rows, hc * hidden] bf16 (in / out): h += PLE output for `rows` consecutive tokens; emb [rows, embed_dim] their
-  // gathered n-gram rows. Advances the conv state by `rows` steps.
-  void Forward(hipStream_t stream, core::Arena& arena, uint16_t* h, const uint16_t* emb, int64_t rows);
+  // gathered n-gram rows. Advances the conv state by `rows` steps. When `gvn_capture` is non-null, copies the
+  // [rows, hc * hidden] norm_conv output there before mutating `state_` (for speculative CommitSpec).
+  void Forward(hipStream_t stream, core::Arena& arena, uint16_t* h, const uint16_t* emb, int64_t rows,
+               uint16_t* gvn_capture = nullptr);
+
+  // Commits `n_commit` leading rows of a verify call whose pre-verify conv state was saved in `pre_state`
+  // and whose `norm_conv` output was captured into `gvn` ([>= n_commit, hc * hidden]).
+  void CommitSpec(hipStream_t stream, const uint16_t* pre_state, const uint16_t* gvn, int n_commit);
 
   const PleConfig& config() const { return cfg_; }
 

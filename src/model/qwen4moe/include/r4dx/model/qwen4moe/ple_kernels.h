@@ -43,4 +43,11 @@ int q4x_ple_gate_value_bf16(const void* key_proj_out, const void* h, const void*
 int q4x_ple_conv_bf16(const void* gvn, const void* gated_value, const void* conv_w, void* state, void* h,
                       int64_t rows, int channels, int kernel, int dilation, void* stream);
 
+// Reconstructs the PLE conv state after committing `n_commit` rows of a speculative verify chunk:
+//   for each channel c < channels and i in [0, state_len):
+//     out_state[c, i] = (i + n_commit < state_len) ? pre_state[c, i + n_commit] : gvn[i + n_commit - state_len, c].
+// pre_state, out_state: bf16 [channels, state_len] (state_len == 9); gvn: bf16 [>= n_commit, channels].
+int q4x_ple_commit_state_bf16(const void* pre_state, const void* gvn, void* out_state, int channels, int state_len,
+                              int n_commit, void* stream);
+
 }  // extern "C"

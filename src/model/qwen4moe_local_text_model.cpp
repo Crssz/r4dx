@@ -32,13 +32,14 @@ std::vector<float> Qwen4MoeLocalTextModel::PrefillMultimodal(const std::vector<i
   return m_->Prefill(token_ids);  // no images: a plain Prefill
 }
 
-std::vector<int32_t> Qwen4MoeLocalTextModel::DecodeStepMtpGreedy(int32_t, int64_t) {
-  Unsupported("MTP", "no MTP head is wired up for this model");
+std::vector<int32_t> Qwen4MoeLocalTextModel::DecodeStepMtpGreedy(int32_t token_id, int64_t k) {
+  return m_->DecodeStepMtpGreedy(token_id, k);
 }
 
-std::vector<int32_t> Qwen4MoeLocalTextModel::DecodeStepMtpSampled(int32_t, int64_t, const kernels::SampleParams&,
-                                                                  std::mt19937_64&) {
-  Unsupported("MTP", "no MTP head is wired up for this model");
+std::vector<int32_t> Qwen4MoeLocalTextModel::DecodeStepMtpSampled(int32_t token_id, int64_t k,
+                                                                  const kernels::SampleParams& params,
+                                                                  std::mt19937_64& rng) {
+  return m_->DecodeStepMtpSampled(token_id, k, params, rng);
 }
 
 std::vector<int32_t> Qwen4MoeLocalTextModel::DecodeStepDflashGreedy(int32_t, int64_t, float, int64_t, int64_t*) {
@@ -60,8 +61,9 @@ StepProfile Qwen4MoeLocalTextModel::PrefillProfiled(const std::vector<int32_t>&)
 }
 
 Qwen4MoeModelOptions MakeQwen4MoeModelOptions(const ModelOptions& opts) {
-  if (opts.mtp_draft_k > 0) {
-    throw std::invalid_argument("LoadTextModel: MTP is not available for qwen4_moe (no MTP head is wired up for this model)");
+  if (opts.mtp_draft_k < 0 || opts.mtp_draft_k > 15) {
+    throw std::invalid_argument("LoadTextModel: --mtp must be in [0, 15] for qwen4_moe, got " +
+                                std::to_string(opts.mtp_draft_k));
   }
   if (!opts.dflash_container.empty() || opts.dflash_draft_k > 0) {
     throw std::invalid_argument("LoadTextModel: DFlash is not available for qwen4_moe (no drafter exists for this model)");
@@ -84,6 +86,8 @@ Qwen4MoeModelOptions MakeQwen4MoeModelOptions(const ModelOptions& opts) {
   o.layout = opts.layout;
   o.max_ctx = opts.max_ctx;
   o.prompt_checkpoint = opts.prompt_checkpoint;
+  o.mtp_draft_k = opts.mtp_draft_k;
+  o.spec_window = opts.mtp_draft_k > 0 ? opts.mtp_draft_k + 1 : 1;
   // devices / split: Qwen4MoeModel::Load reads R4DX_Q4_DEVICES / R4DX_Q4_SPLIT (ModelOptions has no field for them)
   return o;
 }

@@ -88,6 +88,19 @@ __global__ __launch_bounds__(128) void ConvKernel(const uint16_t* __restrict__ g
   for (int i = 0; i < kState; ++i) state[static_cast<int64_t>(c) * kState + i] = FloatToBf16(s[i]);
 }
 
+__global__ __launch_bounds__(128) void CommitStateKernel(const uint16_t* __restrict__ pre_state,
+                                                          const uint16_t* __restrict__ gvn, uint16_t* out_state,
+                                                          int channels, int n_commit) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= channels) return;
+  for (int i = 0; i < kState; ++i) {
+    const int idx = i + n_commit;
+    const uint16_t v = idx < kState ? pre_state[static_cast<int64_t>(c) * kState + idx]
+                                    : gvn[static_cast<int64_t>(idx - kState) * channels + c];
+    out_state[static_cast<int64_t>(c) * kState + i] = v;
+  }
+}
+
 }  // namespace
 
 extern "C" int q4x_ple_gate_value_bf16(const void* key_proj_out, const void* h, const void* value,
@@ -111,5 +124,14 @@ extern "C" int q4x_ple_conv_bf16(const void* gvn, const void* gated_value, const
                      static_cast<hipStream_t>(stream), static_cast<const uint16_t*>(gvn),
                      static_cast<const uint16_t*>(gated_value), static_cast<const uint16_t*>(conv_w),
                      static_cast<uint16_t*>(state), static_cast<uint16_t*>(h), rows, channels);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int q4x_ple_commit_state_bf16(const void* pre_state, const void* gvn, void* out_state, int channels,
+                                          int state_len, int n_commit, void* stream) {
+  if (channels < 1 || state_len != kState || n_commit < 0) return hipErrorInvalidValue;
+  hipLaunchKernelGGL(CommitStateKernel, dim3(static_cast<unsigned>((channels + 127) / 128)), dim3(128), 0,
+                     static_cast<hipStream_t>(stream), static_cast<const uint16_t*>(pre_state),
+                     static_cast<const uint16_t*>(gvn), static_cast<uint16_t*>(out_state), channels, n_commit);
   return static_cast<int>(hipGetLastError());
 }

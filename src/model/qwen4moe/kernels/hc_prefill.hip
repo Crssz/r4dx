@@ -260,8 +260,9 @@ __global__ __launch_bounds__(128) void UpMixKernel(const unsigned short* __restr
   constexpr int kSplitSteps = kSteps / 4;  // SK 4
   __shared__ __attribute__((aligned(16))) unsigned short Ws[64 * kWpitch];
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
-  const int d0 = blockIdx.y * 16;
-  const int64_t rb = static_cast<int64_t>(blockIdx.x) * 128 + wave * 32;
+  // x = channel tile (fastest): the neighbouring blocks read the same 128-byte lines of h, so each line is fetched once
+  const int d0 = blockIdx.x * 16;
+  const int64_t rb = static_cast<int64_t>(blockIdx.y) * 128 + wave * 32;
 
   for (int c = tid; c < 64 * (kLowrank / 8); c += 128) {
     const int r = c / (kLowrank / 8), kc = (c % (kLowrank / 8)) * 8;
@@ -401,7 +402,7 @@ extern "C" int q4x_hc_pf_up_mix(const void* mid, const void* w_up, const void* h
                                 int64_t rows, int hidden, void* stream) {
   if (rows <= 0) return 0;
 #define PF_UM(H, L)                                                                                                       \
-  hipLaunchKernelGGL((UpMixKernel<H, L>), dim3(static_cast<unsigned>((rows + 127) / 128), H / 16), dim3(128), 0,         \
+  hipLaunchKernelGGL((UpMixKernel<H, L>), dim3(H / 16, static_cast<unsigned>((rows + 127) / 128)), dim3(128), 0,         \
                      static_cast<hipStream_t>(stream), static_cast<const unsigned short*>(mid),                           \
                      static_cast<const unsigned short*>(w_up), static_cast<const unsigned short*>(h),                     \
                      static_cast<const float*>(inv), static_cast<const unsigned short*>(w_norm),                          \

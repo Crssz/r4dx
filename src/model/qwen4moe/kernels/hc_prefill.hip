@@ -31,6 +31,10 @@ __device__ __forceinline__ float RoundOut(float v) {
   return Bf16ToFloat(__builtin_bit_cast(unsigned short, b));
 }
 
+__device__ __forceinline__ unsigned short RoundBits(float v) {
+  return __builtin_bit_cast(unsigned short, (__hip_bfloat16)v);
+}
+
 __device__ __forceinline__ float Lo(unsigned d) { return __uint_as_float(d << 16); }
 __device__ __forceinline__ float Hi(unsigned d) { return __uint_as_float(d & 0xffff0000u); }
 
@@ -69,12 +73,17 @@ __global__ __launch_bounds__(dev::kBlock) void StatsKernel(const unsigned short*
 //   down   [N = lowrank, K = hc*hidden]  SK 4  -> split s is stream group s (K slice = hidden)
 //   inject [N = hc,      K = hc*hidden]  SK 16 -> K slice = hc*hidden/16
 //   up     [N = hc*hidden, K = lowrank]  SK 4  -> K slice = lowrank/4
-// so the results are bit-identical to R4DX_Q4_HC_LEGACY=1 (test_gpu_hc_prefill). A split's partial is accumulated in `acc`,
-// folded into `tot` at the split boundary.
+// so the results are bit-identical to R4DX_Q4_HC_LEGACY=1 (test_gpu_hc_prefill). The WMMA operands are swapped w.r.t. the legacy
+// kernel (weights are the A operand, activations the B operand): the products and their k order are the same, and the D tile then
+// has the ROW in the lane index and 8 consecutive COLUMNS in the register index, which makes every epilogue access a 16-byte vector.
 
-// GEMM1: [64 rows] x [(lowrank + 16) cols = down tiles + one inject tile] over K = hc*hidden. Wave w owns n tiles 2w, 2w+1 for all
-// four 16-row tiles. The A operand (n) is staged through LDS in 64-wide K slices, formed from h on the way; W fragments come
-// straight from global (L2 resident), one frag ahead.
+#ifndef HC_G1_MT
+#define HC_G1_MT 4  // 16-row tiles per GEMM1 block
+#endif
+#ifndef HC_UM_RI
+#define HC_UM_RI 2  // 128-row iterations per up/mix block (the LDS-staged W tile is reused)
+#endif
+
 constexpr int kApitch = 72;  // 64 + 8 pad (u16)
 constexpr int kKt = 64;
 constexpr int kTpw = 2;      // n tiles per wave
@@ -82,46 +91,52 @@ constexpr int kTpw = 2;      // n tiles per wave
 template <int kHidden, int kLowrank>
 struct G1 {
   static constexpr int kWide = kHc * kHidden;
-  static constexpr int kNumKt = kWide / kKt;
   static constexpr int kDown = kLowrank / 16;
   static constexpr int kNTiles = kDown + 1;
   static constexpr int kWaves = (kNTiles + kTpw - 1) / kTpw;
   static constexpr int kThreads = kWaves * 32;
-  static constexpr int kIters = (512 + kThreads - 1) / kThreads;  // staging chunks per thread
-  static constexpr int kDownKt = kHidden / kKt;                   // k tiles per down split
-  static constexpr int kInjKt = kWide / 16 / kKt;                 // k tiles per inject split
+  static constexpr int kDownKt = kHidden / kKt;    // k tiles per down split == per block (one stream group)
+  static constexpr int kInjKt = kWide / 16 / kKt;  // k tiles per inject split
+  static constexpr int kInjSplits = kHc * (kDownKt / kInjKt);
 };
 
-template <int kHidden, int kLowrank>
+// GEMM1 split-K by stream group: grid (row blocks, hc); block (b, g) computes the K slice of stream g for kMt * 16 rows and all
+// (lowrank + 16) columns and writes fp32 partials (down: one per group; inject: one per 1/16 slice). g1_finish sums them in
+// order. Wave w owns n tiles 2w, 2w+1. The n tile is staged through LDS in 64-wide K slices, formed from h on the way; W
+// fragments come straight from global (L2 resident), one step ahead.
+template <int kHidden, int kLowrank, int kMt>
 __global__ __launch_bounds__((G1<kHidden, kLowrank>::kThreads)) void Gemm1Kernel(
     const unsigned short* __restrict__ h, const float* __restrict__ inv, const unsigned short* __restrict__ wn,
-    const unsigned short* __restrict__ wd, const unsigned short* __restrict__ wi, unsigned short* __restrict__ mid,
-    unsigned short* __restrict__ inj, int64_t rows) {
+    const unsigned short* __restrict__ wd, const unsigned short* __restrict__ wi, float* __restrict__ part_dn,
+    float* __restrict__ part_inj, int64_t rows) {
   using C = G1<kHidden, kLowrank>;
   constexpr int kWide = C::kWide;
-  __shared__ __attribute__((aligned(16))) unsigned short As[2][64 * kApitch];
+  constexpr int kRowsB = kMt * 16;
+  constexpr int kChunks = kRowsB * 8;  // 8 chunks of 8 channels per row per k tile
+  constexpr int kIters = (kChunks + C::kThreads - 1) / C::kThreads;
+  __shared__ __attribute__((aligned(16))) unsigned short As[2][kRowsB * kApitch];
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
-  const int64_t row0 = static_cast<int64_t>(blockIdx.x) * 64;
+  const int64_t row0 = static_cast<int64_t>(blockIdx.x) * kRowsB;
+  const int g = blockIdx.y;
+  const int kt0 = g * C::kDownKt;
 
-  // staging assignment: chunk c = tid + kThreads i (< 512): row c >> 3, 8 channels at (c & 7) * 8
-  int64_t srow[C::kIters];
-  int skc[C::kIters];
-  bool sval[C::kIters];
+  int64_t srow[kIters];
+  int skc[kIters];
+  bool sval[kIters];
 #pragma unroll
-  for (int i = 0; i < C::kIters; ++i) {
+  for (int i = 0; i < kIters; ++i) {
     const int c = tid + i * C::kThreads;
-    sval[i] = c < 512;
+    sval[i] = c < kChunks;
     const int64_t r = row0 + (c >> 3);
     srow[i] = r < rows ? r : rows - 1;
     skc[i] = (c & 7) * 8;
   }
-  uint4 hv[C::kIters], wv[C::kIters];
-  float ivs[C::kIters];
+  uint4 hv[kIters], wv[kIters];
+  float ivs[kIters];
   auto load = [&](int kt) {
-    const int k0 = kt * kKt;
-    const int g = k0 / kHidden;
+    const int k0 = (kt0 + kt) * kKt;
 #pragma unroll
-    for (int i = 0; i < C::kIters; ++i) {
+    for (int i = 0; i < kIters; ++i) {
       if (sval[i]) {
         hv[i] = *reinterpret_cast<const uint4*>(h + srow[i] * kWide + k0 + skc[i]);
         wv[i] = *reinterpret_cast<const uint4*>(wn + k0 + skc[i]);
@@ -131,7 +146,7 @@ __global__ __launch_bounds__((G1<kHidden, kLowrank>::kThreads)) void Gemm1Kernel
   };
   auto store = [&](int buf) {
 #pragma unroll
-    for (int i = 0; i < C::kIters; ++i) {
+    for (int i = 0; i < kIters; ++i) {
       if (sval[i]) {
         uint4 o;
         o.x = NormPair(hv[i].x, wv[i].x, ivs[i]);
@@ -144,9 +159,8 @@ __global__ __launch_bounds__((G1<kHidden, kLowrank>::kThreads)) void Gemm1Kernel
     }
   };
 
-  // W fragment sources of this wave's n tiles
   gu2 pw[kTpw];
-  bool tile_on[kTpw], tile_inj[kTpw];
+  bool tile_inj[kTpw], tile_on[kTpw];
 #pragma unroll
   for (int t = 0; t < kTpw; ++t) {
     const int nt = wave * kTpw + t;
@@ -159,17 +173,14 @@ __global__ __launch_bounds__((G1<kHidden, kLowrank>::kThreads)) void Gemm1Kernel
       const int r = (lane & 15) < kHc ? (lane & 15) : kHc - 1;
       base = (wi != nullptr ? wi : wd) + static_cast<int64_t>(r) * kWide;
     }
-    pw[t] = (gu2)(const unsigned long long*)(base + 4 * (lane >> 4));
+    pw[t] = (gu2)(const unsigned long long*)(base + static_cast<int64_t>(kt0) * kKt + 4 * (lane >> 4));
   }
 
-  v8f acc[4][kTpw], tot[4][kTpw];
+  v8f acc[kMt][kTpw];
 #pragma unroll
-  for (int m = 0; m < 4; ++m)
+  for (int m = 0; m < kMt; ++m)
 #pragma unroll
-    for (int t = 0; t < kTpw; ++t) {
-      acc[m][t] = (v8f)(0.f);
-      tot[m][t] = (v8f)(0.f);
-    }
+    for (int t = 0; t < kTpw; ++t) acc[m][t] = (v8f)(0.f);
 
   load(0);
   store(0);
@@ -177,28 +188,27 @@ __global__ __launch_bounds__((G1<kHidden, kLowrank>::kThreads)) void Gemm1Kernel
   v8bf bcur[kTpw];
 #pragma unroll
   for (int t = 0; t < kTpw; ++t) bcur[t] = FragU(pw[t], 0);
-  for (int kt = 0; kt < C::kNumKt; ++kt) {
+  for (int kt = 0; kt < C::kDownKt; ++kt) {
     const int buf = kt & 1;
-    if (kt + 1 < C::kNumKt) load(kt + 1);
+    if (kt + 1 < C::kDownKt) load(kt + 1);
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
-      // prefetch the next step's W fragments (the next k tile's first step for u == 3)
       v8bf bnext[kTpw];
 #pragma unroll
       for (int t = 0; t < kTpw; ++t) {
         if (u < 3) {
           bnext[t] = FragU(pw[t], u + 1);
-        } else if (kt + 1 < C::kNumKt) {
+        } else if (kt + 1 < C::kDownKt) {
           bnext[t] = FragU(pw[t] + kKt / 4, 0);
         } else {
           bnext[t] = bcur[t];
         }
       }
 #pragma unroll
-      for (int m = 0; m < 4; ++m) {
+      for (int m = 0; m < kMt; ++m) {
         const v8bf a = fragP(&As[buf][(m * 16 + (lane & 15)) * kApitch + 4 * (lane >> 4) + 16 * u]);
 #pragma unroll
-        for (int t = 0; t < kTpw; ++t) acc[m][t] = mma(a, bcur[t], acc[m][t]);
+        for (int t = 0; t < kTpw; ++t) acc[m][t] = mma(bcur[t], a, acc[m][t]);
       }
 #pragma unroll
       for (int t = 0; t < kTpw; ++t) bcur[t] = bnext[t];
@@ -206,48 +216,93 @@ __global__ __launch_bounds__((G1<kHidden, kLowrank>::kThreads)) void Gemm1Kernel
 #pragma unroll
     for (int t = 0; t < kTpw; ++t) {
       pw[t] += kKt / 4;
-      const int period = tile_inj[t] ? C::kInjKt : C::kDownKt;
-      if ((kt + 1) % period == 0) {  // split boundary (wave-uniform)
+      // inject tile: a split boundary -> store the partial, restart the chain
+      if (tile_inj[t] && tile_on[t] && (kt + 1) % C::kInjKt == 0) {
+        const int j = g * (C::kDownKt / C::kInjKt) + (kt + 1) / C::kInjKt - 1;
 #pragma unroll
-        for (int m = 0; m < 4; ++m) {
-          tot[m][t] += acc[m][t];
+        for (int m = 0; m < kMt; ++m) {
+          const int64_t row = row0 + m * 16 + (lane & 15);
+          if ((lane >> 4) == 0 && row < rows) {
+            *reinterpret_cast<float4*>(part_inj + (static_cast<int64_t>(j) * rows + row) * kHc) =
+                make_float4(acc[m][t][0], acc[m][t][1], acc[m][t][2], acc[m][t][3]);
+          }
           acc[m][t] = (v8f)(0.f);
         }
       }
     }
-    if (kt + 1 < C::kNumKt) store(buf ^ 1);
+    if (kt + 1 < C::kDownKt) store(buf ^ 1);
     __syncthreads();
   }
 
-  // epilogue: D layout col = lane & 15, row = 8 * (lane >> 4) + e
-  const float scale = 1.0f / static_cast<float>(kHc);
+  // down tiles: one partial per group; D layout: row = lane & 15, 8 consecutive columns 8 * (lane >> 4) + e
 #pragma unroll
   for (int t = 0; t < kTpw; ++t) {
     const int nt = wave * kTpw + t;
-    if (!tile_on[t]) continue;
-    const int col = nt * 16 + (lane & 15);
+    if (nt >= C::kDown) continue;
 #pragma unroll
-    for (int m = 0; m < 4; ++m) {
-#pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        const int64_t row = row0 + m * 16 + 8 * (lane >> 4) + e;
-        if (row >= rows) continue;
-        const float v = tot[m][t][e];
-        if (nt < C::kDown) {
-          mid[row * kLowrank + col] = FloatToBf16(dev::Silu(Rb(RoundOut(v) * scale)));
-        } else if ((lane & 15) < kHc) {
-          const float s = Rb(dev::Sigmoid(Rb(RoundOut(v) / static_cast<float>(kHc))));
-          inj[row * kHc + (lane & 15)] = FloatToBf16(2.0f * s);
-        }
-      }
+    for (int m = 0; m < kMt; ++m) {
+      const int64_t row = row0 + m * 16 + (lane & 15);
+      if (row >= rows) continue;
+      float* p = part_dn + (static_cast<int64_t>(g) * rows + row) * kLowrank + nt * 16 + 8 * (lane >> 4);
+      *reinterpret_cast<float4*>(p) = make_float4(acc[m][t][0], acc[m][t][1], acc[m][t][2], acc[m][t][3]);
+      *reinterpret_cast<float4*>(p + 4) = make_float4(acc[m][t][4], acc[m][t][5], acc[m][t][6], acc[m][t][7]);
     }
   }
 }
 
+// sums the partials in the legacy order and applies the silu / inject-gate epilogues
+template <int kLowrank, int kInjSplits>
+__global__ void Gemm1Finish(const float* __restrict__ part_dn, const float* __restrict__ part_inj,
+                            unsigned short* __restrict__ mid, unsigned short* __restrict__ inj, int64_t rows, bool has_inj) {
+  constexpr int kPer = kLowrank / 8 + 1;
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= rows * kPer) return;
+  const int64_t row = i / kPer;
+  const int c8 = static_cast<int>(i - row * kPer);
+  const float scale = 1.0f / static_cast<float>(kHc);
+  if (c8 < kLowrank / 8) {
+    float v[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) v[e] = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kHc; ++s) {
+      const float* p = part_dn + (static_cast<int64_t>(s) * rows + row) * kLowrank + c8 * 8;
+      const float4 a = *reinterpret_cast<const float4*>(p), b = *reinterpret_cast<const float4*>(p + 4);
+      v[0] += a.x; v[1] += a.y; v[2] += a.z; v[3] += a.w;
+      v[4] += b.x; v[5] += b.y; v[6] += b.z; v[7] += b.w;
+    }
+    unsigned o[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const unsigned lo = FloatToBf16(dev::Silu(Rb(RoundOut(v[2 * e]) * scale)));
+      const unsigned hi = FloatToBf16(dev::Silu(Rb(RoundOut(v[2 * e + 1]) * scale)));
+      o[e] = lo | (hi << 16);
+    }
+    *reinterpret_cast<uint4*>(mid + row * kLowrank + c8 * 8) = make_uint4(o[0], o[1], o[2], o[3]);
+  } else if (has_inj) {
+    float v[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int s = 0; s < kInjSplits; ++s) {
+      const float4 a = *reinterpret_cast<const float4*>(part_inj + (static_cast<int64_t>(s) * rows + row) * kHc);
+      v[0] += a.x; v[1] += a.y; v[2] += a.z; v[3] += a.w;
+    }
+    unsigned short r4[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const float s = Rb(dev::Sigmoid(Rb(RoundOut(v[e]) / static_cast<float>(kHc))));
+      r4[e] = FloatToBf16(2.0f * s);
+    }
+    *reinterpret_cast<uint2*>(inj + row * kHc) = make_uint2(r4[0] | (static_cast<unsigned>(r4[1]) << 16),
+                                                             r4[2] | (static_cast<unsigned>(r4[3]) << 16));
+  }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
-// up GEMM + mix. Block = 4 waves x 32 rows (two 16-row tiles) x 16 channels d0 .. d0 + 15 of all four streams (a 64 x lowrank W
-// tile staged once in LDS). The epilogue turns the four stream accumulators of a (row, d) into x without ever storing up.
-template <int kHidden, int kLowrank>
+// up GEMM + mix. Block = 4 waves, each 32 rows (two 16-row tiles) x kRi iterations, x 16 channels d0 .. d0 + 15 of all four
+// streams (a 64 x lowrank W tile staged once in LDS, reused by the iterations). Weights are the A operand, mid the B operand, so a
+// lane owns one row and 8 consecutive channels of the D tile: h / norm weight loads and the x store are 16-byte vectors, and the
+// four stream accumulators of a (row, d) become x without ever storing up.
+template <int kHidden, int kLowrank, int kRi>
 __global__ __launch_bounds__(128) void UpMixKernel(const unsigned short* __restrict__ mid,
                                                    const unsigned short* __restrict__ wup,
                                                    const unsigned short* __restrict__ h,
@@ -259,10 +314,10 @@ __global__ __launch_bounds__(128) void UpMixKernel(const unsigned short* __restr
   constexpr int kSteps = kLowrank / 16;
   constexpr int kSplitSteps = kSteps / 4;  // SK 4
   __shared__ __attribute__((aligned(16))) unsigned short Ws[64 * kWpitch];
+  __shared__ uint4 Us[4][4][32];
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
-  // x = channel tile (fastest): the neighbouring blocks read the same 128-byte lines of h, so each line is fetched once
+  // x = channel tile (fastest): the neighbouring blocks read the same 128-byte lines of h
   const int d0 = blockIdx.x * 16;
-  const int64_t rb = static_cast<int64_t>(blockIdx.y) * 128 + wave * 32;
 
   for (int c = tid; c < 64 * (kLowrank / 8); c += 128) {
     const int r = c / (kLowrank / 8), kc = (c % (kLowrank / 8)) * 8;
@@ -271,63 +326,76 @@ __global__ __launch_bounds__(128) void UpMixKernel(const unsigned short* __restr
   }
   __syncthreads();
 
-  gu2 pa[2];
-#pragma unroll
-  for (int m = 0; m < 2; ++m) {
-    int64_t r = rb + m * 16 + (lane & 15);
-    r = r < rows ? r : rows - 1;
-    pa[m] = (gu2)(const unsigned long long*)(mid + r * kLowrank + 4 * (lane >> 4));
-  }
-  v8f tot[2][4];
-#pragma unroll
-  for (int m = 0; m < 2; ++m)
-#pragma unroll
-    for (int g = 0; g < 4; ++g) tot[m][g] = (v8f)(0.f);
+  const int dl = d0 + 8 * (lane >> 4);  // this lane's first channel
 
+  for (int it = 0; it < kRi; ++it) {
+    const int64_t rb = (static_cast<int64_t>(blockIdx.y) * kRi + it) * 128 + wave * 32;
+    if (rb >= rows) break;
+#pragma unroll 1
+    for (int m = 0; m < 2; ++m) {
+      const int64_t row = rb + m * 16 + (lane & 15);
+      int64_t rc = row < rows ? row : rows - 1;
+      gu2 pa = (gu2)(const unsigned long long*)(mid + rc * kLowrank + 4 * (lane >> 4));
+      v8f tot[4];
 #pragma unroll
-  for (int sp = 0; sp < 4; ++sp) {
-    v8f acc[2][4];
+      for (int g = 0; g < 4; ++g) tot[g] = (v8f)(0.f);
 #pragma unroll
-    for (int m = 0; m < 2; ++m)
+      for (int sp = 0; sp < 4; ++sp) {
+        v8f acc[4];
 #pragma unroll
-      for (int g = 0; g < 4; ++g) acc[m][g] = (v8f)(0.f);
+        for (int g = 0; g < 4; ++g) acc[g] = (v8f)(0.f);
 #pragma unroll
-    for (int st = 0; st < kSplitSteps; ++st) {
-      const int s = sp * kSplitSteps + st;
-      const v8bf a0 = FragU(pa[0], s);
-      const v8bf a1 = FragU(pa[1], s);
+        for (int st = 0; st < kSplitSteps; ++st) {
+          const int s = sp * kSplitSteps + st;
+          const v8bf a0 = FragU(pa, s);
+#pragma unroll
+          for (int g = 0; g < 4; ++g) {
+            const v8bf b = fragP(&Ws[(g * 16 + (lane & 15)) * kWpitch + 4 * (lane >> 4) + 16 * s]);
+            acc[g] = mma(b, a0, acc[g]);
+          }
+        }
+#pragma unroll
+        for (int g = 0; g < 4; ++g) tot[g] += acc[g];
+      }
+      // The accumulators are packed to bf16 (the GEMM output rounding) into LDS so the epilogue is a rolled loop: unrolled over
+      // (g, e) it thrashes the instruction cache.
 #pragma unroll
       for (int g = 0; g < 4; ++g) {
-        const v8bf b = fragP(&Ws[(g * 16 + (lane & 15)) * kWpitch + 4 * (lane >> 4) + 16 * s]);
-        acc[0][g] = mma(a0, b, acc[0][g]);
-        acc[1][g] = mma(a1, b, acc[1][g]);
+        unsigned o[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          o[j] = static_cast<unsigned>(RoundBits(tot[g][2 * j])) | (static_cast<unsigned>(RoundBits(tot[g][2 * j + 1])) << 16);
+        }
+        Us[wave][g][lane] = make_uint4(o[0], o[1], o[2], o[3]);
       }
-    }
-#pragma unroll
-    for (int m = 0; m < 2; ++m)
-#pragma unroll
-      for (int g = 0; g < 4; ++g) tot[m][g] += acc[m][g];
-  }
-
-  const int d = d0 + (lane & 15);
-  float wg[4];
-#pragma unroll
-  for (int g = 0; g < 4; ++g) wg[g] = 1.0f + Bf16ToFloat(wn[g * kHidden + d]);
-#pragma unroll
-  for (int m = 0; m < 2; ++m) {
-#pragma unroll
-    for (int e = 0; e < 8; ++e) {
-      const int64_t row = rb + m * 16 + 8 * (lane >> 4) + e;
       if (row >= rows) continue;
-      float sum = 0.0f;
+      float sum[8];
 #pragma unroll
+      for (int e = 0; e < 8; ++e) sum[e] = 0.0f;
+#pragma unroll 1
       for (int g = 0; g < 4; ++g) {
-        const float mg = Rb(dev::Sigmoid(RoundOut(tot[m][g][e])));
-        const float hv = Bf16ToFloat(h[row * kWide + g * kHidden + d]);
-        const float n = Bf16ToFloat(FloatToBf16(hv * inv[row * kHc + g] * wg[g]));
-        sum += Rb(mg * n);
+        const uint4 uv = Us[wave][g][lane];
+        const uint4 hv = *reinterpret_cast<const uint4*>(h + row * kWide + g * kHidden + dl);
+        const uint4 wv = *reinterpret_cast<const uint4*>(wn + g * kHidden + dl);
+        const float iv = inv[row * kHc + g];
+        const unsigned uw[4] = {uv.x, uv.y, uv.z, uv.w}, hw[4] = {hv.x, hv.y, hv.z, hv.w}, ww[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float n0 = Bf16ToFloat(FloatToBf16(Lo(hw[j]) * iv * (1.0f + Lo(ww[j]))));
+          const float n1 = Bf16ToFloat(FloatToBf16(Hi(hw[j]) * iv * (1.0f + Hi(ww[j]))));
+          const float m0 = Rb(dev::Sigmoid(Lo(uw[j])));
+          const float m1 = Rb(dev::Sigmoid(Hi(uw[j])));
+          sum[2 * j] += Rb(m0 * n0);
+          sum[2 * j + 1] += Rb(m1 * n1);
+        }
       }
-      x[row * kHidden + d] = FloatToBf16(sum / static_cast<float>(kHc));
+      unsigned o[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        o[j] = static_cast<unsigned>(FloatToBf16(sum[2 * j] / static_cast<float>(kHc))) |
+               (static_cast<unsigned>(FloatToBf16(sum[2 * j + 1] / static_cast<float>(kHc))) << 16);
+      }
+      *reinterpret_cast<uint4*>(x + row * kHidden + dl) = make_uint4(o[0], o[1], o[2], o[3]);
     }
   }
 }
@@ -362,6 +430,13 @@ extern "C" int q4x_hc_pf_supported(int hc, int hidden, int lowrank) {
   return (hc == kHc && ((hidden == 2560 && lowrank == 320) || (hidden == 2048 && lowrank == 256))) ? 1 : 0;
 }
 
+// fp32 scratch of q4x_hc_pf_gemm1: down partials [hc, rows, lowrank] + inject partials [hc * splits, rows, hc]
+extern "C" int64_t q4x_hc_pf_scratch_floats(int64_t rows, int hidden) {
+  const int lowrank = hidden == 2560 ? 320 : 256;
+  const int inj_splits = 16;
+  return rows * (static_cast<int64_t>(kHc) * lowrank + static_cast<int64_t>(inj_splits) * kHc);
+}
+
 extern "C" int q4x_hc_pf_stats(const void* h, void* inv, int64_t rows, float eps, int hidden, void* stream) {
   if (rows <= 0) return 0;
   const dim3 grid(static_cast<unsigned>(rows), kHc);
@@ -378,19 +453,25 @@ extern "C" int q4x_hc_pf_stats(const void* h, void* inv, int64_t rows, float eps
 }
 
 extern "C" int q4x_hc_pf_gemm1(const void* h, const void* inv, const void* w_norm, const void* w_down, const void* w_inject,
-                               void* mid, void* inj, int64_t rows, int hidden, void* stream) {
+                               void* mid, void* inj, void* scratch, int64_t rows, int hidden, void* stream) {
   if (rows <= 0) return 0;
-  const dim3 grid(static_cast<unsigned>((rows + 63) / 64));
-#define PF_G1(H, L, T)                                                                                                    \
-  hipLaunchKernelGGL((Gemm1Kernel<H, L>), grid, dim3(T), 0, static_cast<hipStream_t>(stream),                            \
+  const dim3 grid(static_cast<unsigned>((rows + HC_G1_MT * 16 - 1) / (HC_G1_MT * 16)), kHc);
+  float* part_dn = static_cast<float*>(scratch);
+  float* part_inj = part_dn + static_cast<int64_t>(kHc) * rows * (hidden == 2560 ? 320 : 256);
+  const bool has_inj = w_inject != nullptr;
+#define PF_G1(H, L)                                                                                                       \
+  hipLaunchKernelGGL((Gemm1Kernel<H, L, HC_G1_MT>), grid, dim3(G1<H, L>::kThreads), 0, static_cast<hipStream_t>(stream), \
                      static_cast<const unsigned short*>(h), static_cast<const float*>(inv),                               \
                      static_cast<const unsigned short*>(w_norm), static_cast<const unsigned short*>(w_down),              \
-                     static_cast<const unsigned short*>(w_inject), static_cast<unsigned short*>(mid),                     \
-                     static_cast<unsigned short*>(inj), rows)
+                     static_cast<const unsigned short*>(w_inject), part_dn, part_inj, rows);                              \
+  hipLaunchKernelGGL((Gemm1Finish<L, G1<H, L>::kInjSplits>),                                                              \
+                     dim3(static_cast<unsigned>((rows * (L / 8 + 1) + 255) / 256)), dim3(256), 0,                         \
+                     static_cast<hipStream_t>(stream), part_dn, part_inj, static_cast<unsigned short*>(mid),              \
+                     static_cast<unsigned short*>(inj), rows, has_inj)
   if (hidden == 2560) {
-    PF_G1(2560, 320, 352);
+    PF_G1(2560, 320);
   } else if (hidden == 2048) {
-    PF_G1(2048, 256, 288);
+    PF_G1(2048, 256);
   } else {
     return hipErrorInvalidValue;
   }
@@ -402,7 +483,8 @@ extern "C" int q4x_hc_pf_up_mix(const void* mid, const void* w_up, const void* h
                                 int64_t rows, int hidden, void* stream) {
   if (rows <= 0) return 0;
 #define PF_UM(H, L)                                                                                                       \
-  hipLaunchKernelGGL((UpMixKernel<H, L>), dim3(H / 16, static_cast<unsigned>((rows + 127) / 128)), dim3(128), 0,         \
+  hipLaunchKernelGGL((UpMixKernel<H, L, HC_UM_RI>),                                                                       \
+                     dim3(H / 16, static_cast<unsigned>((rows + 128 * HC_UM_RI - 1) / (128 * HC_UM_RI))), dim3(128), 0,  \
                      static_cast<hipStream_t>(stream), static_cast<const unsigned short*>(mid),                           \
                      static_cast<const unsigned short*>(w_up), static_cast<const unsigned short*>(h),                     \
                      static_cast<const float*>(inv), static_cast<const unsigned short*>(w_norm),                          \
@@ -417,7 +499,6 @@ extern "C" int q4x_hc_pf_up_mix(const void* mid, const void* w_up, const void* h
 #undef PF_UM
   return static_cast<int>(hipGetLastError());
 }
-
 extern "C" int q4x_hc_pf_inject(const void* h, const void* block_out, const void* inj, void* h_out, int64_t rows, int hidden,
                                 void* stream) {
   if (rows <= 0) return 0;

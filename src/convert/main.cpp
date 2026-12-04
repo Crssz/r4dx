@@ -1923,11 +1923,10 @@ int RunConvert(const AppArgs& args) {
     if (args.ngram_sidecar.empty())
       throw std::runtime_error("qwen4_moe needs --ngram-sidecar <file> (tools/reference/qwen4moe/ngram_sidecar.py "
                                "repack's output): the n-gram table is not stored in the container");
-    if (args.vision == 1 || args.mtp == 1)
-      throw std::runtime_error("--vision on / --mtp on: the qwen4_moe branch converts the text model only "
-                               "(vision.* and mtp.* are skipped)");
+    if (args.vision == 1)
+      throw std::runtime_error("--vision on: the qwen4_moe branch converts the text/MTP model only (vision.* is skipped)");
     if (!args.draft_vocab_ids.empty())
-      throw std::runtime_error("--draft-vocab-ids needs the MTP head, which the qwen4_moe branch does not convert");
+      throw std::runtime_error("--draft-vocab-ids is not supported for qwen4_moe yet");
     if (r4dx_convert::ParseRotationKind(args.rotate) != r4dx_convert::RotationKind::kNone)
       throw std::runtime_error("--rotate " + args.rotate + ": not supported for qwen4_moe (the gated residual's "
                                "4-stream layout has no rotation fold)");
@@ -2018,7 +2017,9 @@ int RunConvert(const AppArgs& args) {
                          : (is_gemma || is_qwen4 || is_q35moe) ? (args.vision == 1)
                                                   : (args.vision >= 0 ? (args.vision == 1) : full_run);
   const bool do_mtp =
-      (is_gemma || is_lfm2 || is_llama || is_inkling2 || is_qwen4 || is_q35moe) ? false : (args.mtp >= 0 ? (args.mtp == 1) : full_run);
+      is_qwen4 ? (args.mtp == 1)
+      : (is_gemma || is_lfm2 || is_llama || is_inkling2 || is_q35moe) ? false
+                                                                     : (args.mtp >= 0 ? (args.mtp == 1) : full_run);
 
   LayoutSet layouts = ParseLayoutList(args.layouts_spec, /*bf16_default_on=*/true);
   if (layouts.mxfp8 && !is_inkling2)
@@ -2546,7 +2547,7 @@ int RunConvert(const AppArgs& args) {
     };
     kit.add_fp32_widen = add_fp32_widen;
     kit.add_descale = [&](const std::string& container_name, int n_kv, int layer_idx, const char* kind) {
-      add_descale(container_name, n_kv, layer_idx, kind, /*calib_applicable=*/true);
+      add_descale(container_name, n_kv, layer_idx, kind, /*calib_applicable=*/(layer_idx >= 0));
     };
     kit.add_linear = [&](const std::vector<std::string>& hf_names, const std::string& base,
                          const gm::Fold& f) {
@@ -2815,7 +2816,7 @@ int RunConvert(const AppArgs& args) {
     kit.add_bf16 = add_bf16;
     kit.add_fp32_widen = add_fp32_widen;
     kit.add_descale = [&](const std::string& container_name, int n_kv, int layer_idx, const char* kind) {
-      add_descale(container_name, n_kv, layer_idx, kind, /*calib_applicable=*/true);
+      add_descale(container_name, n_kv, layer_idx, kind, /*calib_applicable=*/(layer_idx >= 0));
     };
     kit.add_linear = [&](const std::vector<std::string>& hf_names, const std::string& base, qw::LinearRole role) {
       switch (role) {
@@ -2830,9 +2831,9 @@ int RunConvert(const AppArgs& args) {
           break;
       }
     };
-    const std::unordered_set<std::string> consumed = qw::AddTextStack(kit, qshape, layers);
+    const std::unordered_set<std::string> consumed = qw::AddTextStack(kit, qshape, layers, do_mtp);
     // The coverage audit: nothing in the checkpoint may be silently left out of the container.
-    const std::vector<std::string> unconsumed = qw::UnconsumedTensors(model.AllNames(), consumed, layers);
+    const std::vector<std::string> unconsumed = qw::UnconsumedTensors(model.AllNames(), consumed, layers, do_mtp);
     if (!unconsumed.empty()) {
       std::string msg = "r4dx-convert (qwen4_moe): " + std::to_string(unconsumed.size()) +
                         " checkpoint tensor(s) are not converted and not skipped on purpose (a mis-guessed "
@@ -2854,7 +2855,7 @@ int RunConvert(const AppArgs& args) {
     kit.add_bf16 = add_bf16;
     kit.add_fp32_widen = add_fp32_widen;
     kit.add_descale = [&](const std::string& container_name, int n_kv, int layer_idx, const char* kind) {
-      add_descale(container_name, n_kv, layer_idx, kind, /*calib_applicable=*/true);
+      add_descale(container_name, n_kv, layer_idx, kind, /*calib_applicable=*/(layer_idx >= 0));
     };
     kit.add_linear = [&](const std::vector<std::string>& hf_names, const std::string& base, qm::LinearRole role) {
       switch (role) {
@@ -3297,7 +3298,9 @@ int RunConvert(const AppArgs& args) {
         {"text.layers.*.gdn.A_log|dt_bias", "fp32 (bf16 checkpoint tensors widened)"},
         {"text.layers.*.attn.k_descale|v_descale", "fp32 [kv_heads] (--kv-calib or 1.0)"},
         {"lm_head", "w4a16|bf16 (as requested by --layouts / --lm-head), untied"},
-        {"vision.*, mtp.*", "not converted (milestone 1 is text only)"},
+        {"mtp.*", do_mtp ? "converted (--mtp on): pre_fc norms, fc_embedding/fc_hidden, hc_final, mtp.layers.0.*"
+                         : "not converted (--mtp off)"},
+        {"vision.*", "not converted (milestone 4)"},
         {"n-gram table", "not in this container: __metadata__.ngram_sidecar names the sidecar file"},
     };
   }
@@ -3448,10 +3451,11 @@ int RunConvert(const AppArgs& args) {
           {"types", gguf_source->SourceTypes()},
           {"note", "dequantized from llama.cpp qwen4exp GGUF types to bf16, llama.cpp's convert transforms inverted"}};
     }
-    metadata["r4dx_convert_run"]["skipped"] = {
-        "vision.* (model.visual.*): milestone 1 is text only",
-        "mtp.*: not converted yet",
-        "n-gram table tensors (layers.*.ple.ple_embedding.*): live in the --ngram-sidecar file"};
+    metadata["r4dx_convert_run"]["skipped"] = do_mtp
+        ? nlohmann::json{"vision.* (model.visual.*): milestone 4",
+                         "n-gram table tensors (layers.*.ple.ple_embedding.*): live in the --ngram-sidecar file"}
+        : nlohmann::json{"vision.* (model.visual.*): milestone 4", "mtp.*: not converted (--mtp off)",
+                         "n-gram table tensors (layers.*.ple.ple_embedding.*): live in the --ngram-sidecar file"};
   }
   if (rot.Enabled()) {
     metadata["r4dx_convert_run"]["rotate"] = rot.KindName();

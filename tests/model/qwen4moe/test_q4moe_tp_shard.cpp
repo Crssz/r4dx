@@ -119,9 +119,25 @@ void TestRules(const Qwen4MoeConfig& g) {
   const tp::Range o1 = tp::RankCols(tp::RuleFor(A + "attn.o", m), 2, 1);
   Check(o1.begin == g.num_attention_heads * g.head_dim / 2, "attn.o rank 1 starts at the second half of the heads");
 
+  // MTP (M3-A): replicated fusion/norm/hc_final tensors plus QSA + MoE layer 0; old/invalid MTP names refused.
+  for (const char* s : {"mtp.pre_fc_norm_embedding", "mtp.pre_fc_norm_hidden", "mtp.fc_embedding", "mtp.fc_hidden",
+                        "mtp.hc_final.norm", "mtp.hc_final.down", "mtp.hc_final.up"})
+    Check(split(s) == tp::Split::kReplicate, std::string(s) + " replicates");
+  const std::string M = "mtp.layers.0.";
+  for (const char* s : {"hc.attn.norm", "hc.attn.down", "hc.attn.up", "hc.attn.inject", "hc.mlp.norm", "hc.mlp.inject",
+                        "attn.q_norm", "attn.k_norm", "attn.indexer.qk", "attn.indexer.q_norm", "attn.indexer.k_norm",
+                        "moe.router", "moe.shared_gate"})
+    Check(split(M + s) == tp::Split::kReplicate, M + s + " replicates");
+  for (const char* s : {"attn.qg", "attn.k", "attn.v", "attn.k_descale", "attn.v_descale", "moe.shared.gate",
+                        "moe.shared.up", "moe.experts.0.gate_up"})
+    Check(split(M + s) == tp::Split::kRows, M + s + " is column-parallel");
+  for (const char* s : {"attn.o", "moe.shared.down", "moe.experts.0.down"})
+    Check(split(M + s) == tp::Split::kCols, M + s + " is row-parallel");
+
   // Refusals: names this arch does not have, names on the wrong kind of layer, experts out of range.
   for (const std::string& b : {G + "input_layernorm", G + "mlp.gate_up", G + "attn.qg", A + "gdn.out_proj",
                                G + "moe.experts.256.down", G + "hc.attn.mix", std::string("mtp.fc"),
+                               M + "gdn.out_proj", M + "ple.key_proj", std::string("mtp.layers.1.attn.o"),
                                std::string("text.final_norm"), std::string("rotation.signs"), G + "gdn.out_proj.w4a16.wq"})
     Check(Throws([&] { tp::RuleFor(b, m); }), b + " refused");
   std::printf("rules: GDN layer %lld, QSA layer %lld, PLE layer %lld checked\n", (long long)gdn, (long long)qsa,

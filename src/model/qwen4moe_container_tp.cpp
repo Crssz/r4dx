@@ -52,8 +52,8 @@ struct DeviceScope {
   DeviceScope& operator=(const DeviceScope&) = delete;
 };
 
-std::string ExpertBase(int64_t layer, int64_t e, const char* cls) {
-  return "text.layers." + std::to_string(layer) + ".moe.experts." + std::to_string(e) + "." + cls;
+std::string ExpertBase(const std::string& prefix, int64_t e, const char* cls) {
+  return prefix + "moe.experts." + std::to_string(e) + "." + cls;
 }
 
 uint64_t SpanOf(const SafetensorsReader& r, const std::string& name) {
@@ -95,11 +95,11 @@ size_t RunsBytes(const std::vector<tp::ByteRun>& runs) {
 }
 
 void LoadExpertClassSharded(const SafetensorsReader& r, const LinearLoadMeta& meta, const ModelConfig& gm,
-                            Layout requested, const Qwen4MoeConfig& c, int world, int rank, int64_t layer,
+                            Layout requested, const Qwen4MoeConfig& c, int world, int rank, const std::string& prefix,
                             const char* cls, int64_t N, int64_t K, ExpertClassStorage& st,
                             std::vector<ExpertLinears>& experts, QuantLinear ExpertLinears::*member, int* fallbacks) {
   const int64_t E = c.num_experts;
-  const std::string base0 = ExpertBase(layer, 0, cls);
+  const std::string base0 = ExpertBase(prefix, 0, cls);
   const tp::ShardRule rule = tp::RuleFor(base0, gm);
 
   Layout layout = requested;
@@ -111,7 +111,7 @@ void LoadExpertClassSharded(const SafetensorsReader& r, const LinearLoadMeta& me
       bare = true;
     }
   }
-  const auto name_of = [&](int64_t e, const char* tail) { return ExpertBase(layer, e, cls) + tail; };
+  const auto name_of = [&](int64_t e, const char* tail) { return ExpertBase(prefix, e, cls) + tail; };
   st.layout = layout;
   st.experts = E;
   st.bits = 0;
@@ -147,7 +147,7 @@ void LoadExpertClassSharded(const SafetensorsReader& r, const LinearLoadMeta& me
       const size_t per = RunsBytes(plan);
       std::vector<uint8_t> host(static_cast<size_t>(E) * per);
       for (int64_t e = 0; e < E; ++e) {
-        const std::string name = bare ? ExpertBase(layer, e, cls) : name_of(e, ".bf16.w");
+        const std::string name = bare ? ExpertBase(prefix, e, cls) : name_of(e, ".bf16.w");
         if (SpanOf(r, name) != static_cast<uint64_t>(N) * static_cast<uint64_t>(K) * 2) {
           throw std::runtime_error(kWho + "tensor '" + name + "' has the wrong size for a bf16 [" +
                                    std::to_string(N) + ", " + std::to_string(K) + "]");
@@ -178,7 +178,7 @@ void LoadExpertClassSharded(const SafetensorsReader& r, const LinearLoadMeta& me
       const size_t perq = RunsBytes(pq), perz = RunsBytes(pz);
       std::vector<uint8_t> hq(static_cast<size_t>(E) * perq), hz(static_cast<size_t>(E) * perz);
       for (int64_t e = 0; e < E; ++e) {
-        const std::string base = ExpertBase(layer, e, cls);
+        const std::string base = ExpertBase(prefix, e, cls);
         GatherInto(r, base + ".w4a16.wq", pq, hq.data() + static_cast<size_t>(e) * perq);
         GatherInto(r, meta.w4a16.groups.WszName(base), pz, hz.data() + static_cast<size_t>(e) * perz);
       }
@@ -199,10 +199,10 @@ void LoadExpertClassSharded(const SafetensorsReader& r, const LinearLoadMeta& me
       break;
     }
     case Layout::kW8a16:
-      throw std::runtime_error(kWho + "layer " + std::to_string(layer) + " class " + cls +
+      throw std::runtime_error(kWho + prefix + "class " + cls +
                                ": w8a16 is not supported for qwen4_moe experts");
     case Layout::kMxfp8:
-      throw std::runtime_error(kWho + "layer " + std::to_string(layer) + " class " + cls +
+      throw std::runtime_error(kWho + prefix + "class " + cls +
                                ": mxfp8 is not supported for qwen4_moe experts");
     case Layout::kTrellis: {
       const TrellisLinearSpec& ts0 = TrellisFor(meta, base0);
@@ -214,12 +214,12 @@ void LoadExpertClassSharded(const SafetensorsReader& r, const LinearLoadMeta& me
       std::vector<float> hsuh(static_cast<size_t>(E) * suh_per), hsvh(static_cast<size_t>(E) * svh_per);
       std::vector<uint8_t> tmp;
       for (int64_t e = 0; e < E; ++e) {
-        const std::string base = ExpertBase(layer, e, cls);
+        const std::string base = ExpertBase(prefix, e, cls);
         const TrellisLinearSpec& ts = TrellisFor(meta, base);
         CheckTrellisShape(r, base, ts, N, K, meta.path);
         if (ts.bits != bits || ts.parts != ts0.parts) {
-          throw std::runtime_error(kWho + "expert " + std::to_string(e) + " of layer " + std::to_string(layer) +
-                                   " class " + cls + " has another KB / parts than expert 0 of its class");
+          throw std::runtime_error(kWho + "expert " + std::to_string(e) + " under " + prefix + "class " + cls +
+                                   " has another KB / parts than expert 0 of its class");
         }
         const q35tp::TrellisSlicePlan p = q35tp::PlanTrellisLinear(rule, N, K, bits, ts.parts, world, rank);
         GatherInto(r, base + ".trellis.w", p.w, hw.data() + static_cast<size_t>(e) * p0.w_bytes);
@@ -310,12 +310,9 @@ Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qw
   const int64_t conv_dim = cfg.ConvDim();
   const int64_t qdim = cfg.num_attention_heads * cfg.head_dim, kvdim = cfg.num_key_value_heads * cfg.head_dim;
 
-  c.first_layer_ = o.layer_first;
-  c.layers_.reserve(static_cast<size_t>(last - o.layer_first));
-  for (int64_t i = o.layer_first; i < last; ++i) {
-    const std::string b = "text.layers." + std::to_string(i) + ".";
+  const auto load_layer = [&](const std::string& b, bool is_qsa, bool has_ple) {
     qwen4moe::LayerWeights lw;
-    lw.qsa = cfg.IsQsaLayer(i);
+    lw.qsa = is_qsa;
     lw.hc_attn = load_hc(b + "hc.attn.", true);
     lw.hc_mlp = load_hc(b + "hc.mlp.", true);
     if (lw.qsa) {
@@ -352,11 +349,11 @@ Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qw
     m.shared.up = L.Linear(b + "moe.shared.up", Layout::kBf16, Si, H, &fallbacks);
     m.shared.down = L.Linear(b + "moe.shared.down", Layout::kBf16, H, Si, &fallbacks);
     m.experts.resize(static_cast<size_t>(cfg.num_experts));
-    LoadExpertClassSharded(reader, meta, gm, body, cfg, o.tp_world, o.tp_rank, i, "gate_up", 2 * I, H, m.gate_up_store,
+    LoadExpertClassSharded(reader, meta, gm, body, cfg, o.tp_world, o.tp_rank, b, "gate_up", 2 * I, H, m.gate_up_store,
                            m.experts, &ExpertLinears::gate_up, &fallbacks);
-    LoadExpertClassSharded(reader, meta, gm, body, cfg, o.tp_world, o.tp_rank, i, "down", H, I, m.down_store, m.experts,
+    LoadExpertClassSharded(reader, meta, gm, body, cfg, o.tp_world, o.tp_rank, b, "down", H, I, m.down_store, m.experts,
                            &ExpertLinears::down, &fallbacks);
-    if (cfg.IsPleLayer(i)) {
+    if (has_ple) {
       PleWeights p;
       p.key_proj = L.Raw<uint16_t>(b + "ple.key_proj");
       p.value_proj = L.Raw<uint16_t>(b + "ple.value_proj");
@@ -366,13 +363,29 @@ Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qw
       p.conv1d = L.Raw<uint16_t>(b + "ple.conv1d");
       lw.ple = std::move(p);
     }
-    c.layers_.push_back(std::move(lw));
+    return lw;
+  };
+
+  c.first_layer_ = o.layer_first;
+  c.layers_.reserve(static_cast<size_t>(last - o.layer_first));
+  for (int64_t i = o.layer_first; i < last; ++i) {
+    c.layers_.push_back(load_layer("text.layers." + std::to_string(i) + ".", cfg.IsQsaLayer(i), cfg.IsPleLayer(i)));
   }
 
   if (o.load_head) {
     c.hc_final_ = load_hc("text.hc_final.", false);
     c.lm_head_ = L.Linear("lm_head", c.info_.head_layout, cfg.vocab_size, H, &fallbacks);
     c.has_head_ = true;
+  }
+  if (o.load_mtp && c.info_.has_mtp) {
+    qwen4moe::MtpWeights mw;
+    mw.pre_fc_norm_embedding = L.Raw<uint16_t>("mtp.pre_fc_norm_embedding");
+    mw.pre_fc_norm_hidden = L.Raw<uint16_t>("mtp.pre_fc_norm_hidden");
+    mw.fc_embedding = L.Raw<uint16_t>("mtp.fc_embedding");
+    mw.fc_hidden = L.Raw<uint16_t>("mtp.fc_hidden");
+    mw.layer = load_layer("mtp.layers.0.", /*is_qsa=*/true, /*has_ple=*/false);
+    mw.hc_final = load_hc("mtp.hc_final.", false);
+    c.mtp_ = std::move(mw);
   }
   if (o.load_embed) {
     const int64_t n = ElemCountBySize(reader, "text.embed_tokens", 2);

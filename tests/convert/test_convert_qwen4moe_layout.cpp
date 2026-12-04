@@ -603,6 +603,143 @@ void TestTrellisScale() {
   Check(s(t0, t4) < 60.0, "manifest, Resolve, coverage and metadata for 49,152 bases take seconds (linear, not quadratic)");
 }
 
+void TestMtpLayout() {
+  std::printf("---- --mtp on layout and coverage audit ----\n");
+  json cfg = {{"model_type", "qwen4_moe"},
+              {"tie_word_embeddings", false},
+              {"text_config",
+               {{"hidden_size", 2048},
+                {"num_hidden_layers", 4},
+                {"vocab_size", 248320},
+                {"layer_types", {"linear_attention", "linear_attention", "linear_attention", "full_attention"}},
+                {"num_attention_heads", 16},
+                {"num_key_value_heads", 2},
+                {"head_dim", 256},
+                {"num_experts", 2},
+                {"moe_intermediate_size", 512},
+                {"shared_expert_intermediate_size", 512},
+                {"hc_count", 4},
+                {"hc_lowrank", 256},
+                {"linear_num_key_heads", 16},
+                {"linear_num_value_heads", 32},
+                {"linear_key_head_dim", 128},
+                {"linear_value_head_dim", 128},
+                {"linear_conv_kernel_dim", 4},
+                {"indexer_n_heads", 4},
+                {"indexer_kv_heads", 1},
+                {"indexer_head_dim", 128},
+                {"ple_embed_dim", 2048},
+                {"ple_conv_kernel_size", 4},
+                {"ple_layer_ids", {2}},
+                {"mtp_num_hidden_layers", 1}}}};
+  const qw::TextShape s = qw::ParseTextConfig(cfg);
+  Check(s.mtp_layers == 1, "ParseTextConfig reads mtp_num_hidden_layers == 1");
+
+  const int64_t H = 2048, W = 8192, V = 248320;
+  Shapes shapes;
+  shapes["model.language_model.embed_tokens.weight"] = {V, H};
+  shapes["lm_head.weight"] = {V, H};
+  shapes["model.language_model.hyper_connection_mixer.hc_norm.weight"] = {W};
+  shapes["model.language_model.hyper_connection_mixer.input_mix_weight_down.weight"] = {256, W};
+  shapes["model.language_model.hyper_connection_mixer.input_mix_weight_up.weight"] = {W, 256};
+
+  auto fill_block = [&](const std::string& p, bool full, bool ple) {
+    for (const char* blk : {"attn_hyper_connection.", "mlp_hyper_connection."}) {
+      shapes[p + blk + "hc_norm.weight"] = {W};
+      shapes[p + blk + "input_mix_weight_down.weight"] = {256, W};
+      shapes[p + blk + "input_mix_weight_up.weight"] = {W, 256};
+      shapes[p + blk + "block_inject_weight.weight"] = {4, W};
+    }
+    if (full) {
+      shapes[p + "self_attn.q_proj.weight"] = {8192, H};
+      shapes[p + "self_attn.k_proj.weight"] = {512, H};
+      shapes[p + "self_attn.v_proj.weight"] = {512, H};
+      shapes[p + "self_attn.o_proj.weight"] = {H, 4096};
+      shapes[p + "self_attn.q_norm.weight"] = {256};
+      shapes[p + "self_attn.k_norm.weight"] = {256};
+      shapes[p + "self_attn.indexer.index_qk_proj.weight"] = {640, H};
+      shapes[p + "self_attn.indexer.q_layernorm.weight"] = {128};
+      shapes[p + "self_attn.indexer.k_layernorm.weight"] = {128};
+    } else {
+      shapes[p + "linear_attn.in_proj_qkv.weight"] = {8192, H};
+      shapes[p + "linear_attn.in_proj_z.weight"] = {4096, H};
+      shapes[p + "linear_attn.out_proj.weight"] = {H, 4096};
+      shapes[p + "linear_attn.in_proj_a.weight"] = {32, H};
+      shapes[p + "linear_attn.in_proj_b.weight"] = {32, H};
+      shapes[p + "linear_attn.conv1d.weight"] = {8192, 1, 4};
+      shapes[p + "linear_attn.A_log"] = {32};
+      shapes[p + "linear_attn.dt_bias"] = {32};
+      shapes[p + "linear_attn.norm.weight"] = {128};
+    }
+    if (ple) {
+      shapes[p + "ple.key_proj.weight"] = {W, H};
+      shapes[p + "ple.value_proj.weight"] = {H, H};
+      shapes[p + "ple.norm_key.weight"] = {W};
+      shapes[p + "ple.norm_query.weight"] = {W};
+      shapes[p + "ple.norm_conv.weight"] = {W};
+      shapes[p + "ple.conv1d.weight"] = {W, 1, 4};
+    }
+    shapes[p + "mlp.gate.weight"] = {2, H};
+    shapes[p + "mlp.shared_expert.gate_proj.weight"] = {512, H};
+    shapes[p + "mlp.shared_expert.up_proj.weight"] = {512, H};
+    shapes[p + "mlp.shared_expert.down_proj.weight"] = {H, 512};
+    shapes[p + "mlp.shared_expert_gate.weight"] = {1, H};
+    for (int e = 0; e < 2; ++e) {
+      const std::string q = p + "mlp.experts." + std::to_string(e) + ".";
+      shapes[q + "gate_proj.weight"] = {512, H};
+      shapes[q + "up_proj.weight"] = {512, H};
+      shapes[q + "down_proj.weight"] = {H, 512};
+    }
+  };
+  for (int i = 0; i < 4; ++i) {
+    fill_block("model.language_model.layers." + std::to_string(i) + ".", i == 3, i == 1);
+  }
+  shapes["mtp.pre_fc_norm_embedding.weight"] = {H};
+  shapes["mtp.pre_fc_norm_hidden.weight"] = {W};
+  shapes["mtp.fc_embedding.weight"] = {H, H};
+  shapes["mtp.fc_hidden.weight"] = {H, H};
+  shapes["mtp.hyper_connection_mixer.hc_norm.weight"] = {W};
+  shapes["mtp.hyper_connection_mixer.input_mix_weight_down.weight"] = {256, W};
+  shapes["mtp.hyper_connection_mixer.input_mix_weight_up.weight"] = {W, 256};
+  fill_block("mtp.layers.0.", /*full=*/true, /*ple=*/false);
+
+  Recorder rec;
+  rec.shapes = shapes;
+  qw::Kit kit = rec.MakeKit();
+  const auto consumed = qw::AddTextStack(kit, s, 4, /*do_mtp=*/true);
+  const auto unconsumed = qw::UnconsumedTensors(kit.all_names(), consumed, 4, /*do_mtp=*/true);
+  Check(unconsumed.empty(), "--mtp on: all MTP and text tensors consumed, nothing left over");
+  for (const char* name : {"mtp.pre_fc_norm_embedding", "mtp.pre_fc_norm_hidden", "mtp.fc_embedding", "mtp.fc_hidden",
+                           "mtp.hc_final.norm", "mtp.hc_final.down", "mtp.hc_final.up", "mtp.layers.0.hc.attn.norm",
+                           "mtp.layers.0.hc.mlp.inject", "mtp.layers.0.attn.q_norm", "mtp.layers.0.attn.indexer.qk",
+                           "mtp.layers.0.moe.router", "mtp.layers.0.moe.shared_gate"}) {
+    Check(rec.kind.count(name) && rec.kind.at(name) == "bf16", std::string("--mtp on registers bf16 ") + name);
+  }
+  for (const char* name : {"mtp.layers.0.attn.qg", "mtp.layers.0.attn.k", "mtp.layers.0.attn.v", "mtp.layers.0.attn.o",
+                           "mtp.layers.0.moe.experts.0.gate_up", "mtp.layers.0.moe.experts.1.down"}) {
+    Check(rec.kind.count(name) && rec.kind.at(name) == "linear", std::string("--mtp on registers linear ") + name);
+  }
+  Check(rec.descales.at("mtp.layers.0.attn.k_descale").layer == -1 &&
+            rec.descales.at("mtp.layers.0.attn.v_descale").layer == -1,
+        "--mtp on registers mtp.layers.0 descales with sentinel layer -1");
+
+  rec.shapes["mtp.surprise.weight"] = {4};
+  const auto left = qw::UnconsumedTensors(rec.MakeKit().all_names(), consumed, 4, /*do_mtp=*/true);
+  Check(left == std::vector<std::string>{"mtp.surprise.weight"}, "--mtp on: unknown mtp.* tensor is reported");
+
+  Recorder missing;
+  missing.shapes = shapes;
+  missing.shapes.erase("mtp.fc_embedding.weight");
+  qw::Kit mk = missing.MakeKit();
+  Check(Throws([&] { qw::AddTextStack(mk, s, 4, /*do_mtp=*/true); }, "mtp.fc_embedding.weight"),
+        "--mtp on: missing mtp.fc_embedding.weight refused");
+
+  qw::TextShape s0 = s;
+  s0.mtp_layers = 0;
+  Check(Throws([&] { qw::AddTextStack(kit, s0, 4, /*do_mtp=*/true); }, "mtp_num_hidden_layers"),
+        "--mtp on: mtp_num_hidden_layers == 0 refused");
+}
+
 }  // namespace
 
 int main() {
@@ -612,6 +749,7 @@ int main() {
     TestExpertKbRule();
     TestSidecar();
     TestTrellisScale();
+    TestMtpLayout();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL: exception: %s\n", e.what());
     return 1;

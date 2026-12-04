@@ -31,9 +31,17 @@
 //   PLE layers:   ple.key_proj, ple.value_proj, ple.norm_key / norm_query / norm_conv, ple.conv1d (bf16)
 // Norm weights are stored raw: the kernels apply (1 + w).
 //
-// Not converted, on purpose: model.visual.* and mtp.* (milestone 1 is text only; the container says so
-// in __metadata__.r4dx_convert_run.skipped) and the n-gram table's tensors (.ple.ple_embedding.*:
-// the shards live in the --ngram-sidecar file, the hash buffers in its header).
+// Optional MTP block (--mtp on, M3-A; HF names under `mtp.`):
+//   mtp.pre_fc_norm_embedding               mtp.pre_fc_norm_embedding.weight         bf16 [hidden]
+//   mtp.pre_fc_norm_hidden                  mtp.pre_fc_norm_hidden.weight            bf16 [4h]
+//   mtp.fc_embedding                        mtp.fc_embedding.weight                  bf16 [hidden, hidden]
+//   mtp.fc_hidden                           mtp.fc_hidden.weight                     bf16 [hidden, hidden]
+//   mtp.hc_final.{norm,down,up}             mtp.hyper_connection_mixer.{hc_norm, input_mix_weight_down,
+//                                           input_mix_weight_up}.weight              bf16 [4h] [lowrank,4h] [4h,lowrank]
+//   mtp.layers.0.*                          same per-layer QSA + MoE + HC + experts tensors as a full-attention layer.
+//
+// Not converted, on purpose: model.visual.*, mtp.* (when --mtp is off), and the n-gram table's tensors
+// (.ple.ple_embedding.*: the shards live in the --ngram-sidecar file, the hash buffers in its header).
 #pragma once
 
 #include <cstdint>
@@ -63,6 +71,7 @@ struct TextShape {
   int linear_key_heads = 0, linear_value_heads = 0, linear_key_dim = 0, linear_value_dim = 0, conv_kernel = 0;
   int indexer_heads = 0, indexer_kv_heads = 0, indexer_head_dim = 0;
   int ple_embed_dim = 0, ple_conv_kernel = 0;
+  int mtp_layers = 0;
   std::vector<int> ple_layers;           // 0-based layer indices (config's ple_layer_ids are 1-based)
   std::vector<std::string> layer_types;  // "linear_attention" | "full_attention"
 
@@ -98,18 +107,19 @@ struct Kit {
   std::function<void(const std::vector<std::string>& hf, const std::string& base, LinearRole role)> add_linear;
 };
 
-// Registers every tensor of the text stack and the globals; `layers` <= layers_total converts the first
-// `layers` layers only (--layers). Throws before anything is planned when a tensor is missing or its
-// shape disagrees with the config. Returns every HF tensor name it consumed, for UnconsumedTensors.
-std::unordered_set<std::string> AddTextStack(Kit& kit, const TextShape& s, int layers);
+// Registers every tensor of the text stack and the globals (and `mtp.*` when `do_mtp` is true); `layers` <=
+// layers_total converts the first `layers` layers only (--layers). Throws before anything is planned when a tensor is
+// missing or its shape disagrees with the config. Returns every HF tensor name it consumed, for UnconsumedTensors.
+std::unordered_set<std::string> AddTextStack(Kit& kit, const TextShape& s, int layers, bool do_mtp = false);
 
 // True for the checkpoint tensors this converter leaves out on purpose (see the header comment).
-bool IsSkipped(const std::string& hf_name);
+bool IsSkipped(const std::string& hf_name, bool do_mtp = false);
 
 // The coverage audit: checkpoint tensors neither consumed nor skipped on purpose. Layers >= `layers`
 // (--layers) are skipped by request. Sorted.
 std::vector<std::string> UnconsumedTensors(const std::vector<std::string>& all_names,
-                                           const std::unordered_set<std::string>& consumed, int layers);
+                                           const std::unordered_set<std::string>& consumed, int layers,
+                                           bool do_mtp = false);
 
 // Plan 4.11 item 3: ONE trellis KB per (layer, expert class gate_up|down). `kb_by_base` maps every expert
 // container base of a --trellis-from run (`text.layers.{i}.moe.experts.{e}.{gate_up|down}`) to the KB it

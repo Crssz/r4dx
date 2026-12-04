@@ -476,13 +476,28 @@ ShardRule RuleFor(const std::string& base, const ModelConfig& global) {
   if (global.arch == Arch::kLfm2Moe && (StartsWith(base, "mtp.") || StartsWith(base, "rotation."))) unknown();
   // qwen3_5_moe has no MTP head (ToModelConfig: mtp_num_hidden_layers 0) and no quant2 rotation either.
   if (global.arch == Arch::kQwen35Moe && (StartsWith(base, "mtp.") || StartsWith(base, "rotation."))) unknown();
-  // qwen4_moe: the MTP head is not converted yet (the layout refuses mtp.*); no quant2 rotation, no final_norm (the
-  // final hyper-connection mixer replaces it), no dflash drafter.
+  // qwen4_moe: optional MTP head (`--mtp on`, M3-A: one full-attention QSA + MoE layer plus replicated norms,
+  // fc_embedding/fc_hidden, and hc_final); no quant2 rotation, no final_norm (the final hyper-connection mixer
+  // replaces it), no dflash drafter.
   if (global.arch == Arch::kQwen4Moe) {
-    if (StartsWith(base, "mtp.") || StartsWith(base, "rotation.") || StartsWith(base, "dflash.") ||
-        base == "text.final_norm")
-      unknown();
+    if (StartsWith(base, "rotation.") || StartsWith(base, "dflash.") || base == "text.final_norm") unknown();
     if (base == "text.hc_final.norm" || base == "text.hc_final.down" || base == "text.hc_final.up") return Replicate();
+    if (StartsWith(base, "mtp.")) {
+      const std::string s = base.substr(4);
+      if (s == "pre_fc_norm_embedding" || s == "pre_fc_norm_hidden" || s == "fc_embedding" || s == "fc_hidden" ||
+          s == "hc_final.norm" || s == "hc_final.down" || s == "hc_final.up") {
+        return Replicate();
+      }
+      if (StartsWith(s, "layers.0.")) {
+        const std::string sub = s.substr(sizeof("layers.0.") - 1);
+        if (StartsWith(sub, "ple.")) unknown();
+        ShardRule rule;
+        LayerKind kind;
+        if (!LookupQwen4MoeLayerRule(sub, global, &rule, &kind) || kind == LayerKind::kGdn) unknown();
+        return rule;
+      }
+      unknown();
+    }
   }
   // Neither has the dense Llama; nor vision / dflash prefixes (no tower, no drafter yet).
   if (global.arch == Arch::kLlama && (StartsWith(base, "mtp.") || StartsWith(base, "rotation.") ||

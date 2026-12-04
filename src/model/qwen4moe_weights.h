@@ -97,4 +97,15 @@ struct LayerWeights {
   std::optional<PleWeights> ple;
 };
 
+// Optional MTP head (M3-A, `--mtp on` at convert time): one full-attention QSA + MoE layer (`mtp.layers.0.*`),
+// input fusion projections & norms (`mtp.pre_fc_*`, `mtp.fc_*`), and final hyper-connection mixer (`mtp.hc_final.*`).
+struct MtpWeights {
+  core::DeviceBuffer<uint16_t> pre_fc_norm_embedding;  // [hidden]
+  core::DeviceBuffer<uint16_t> pre_fc_norm_hidden;     // [hc_count * hidden]
+  core::DeviceBuffer<uint16_t> fc_embedding;           // [hidden, hidden]
+  core::DeviceBuffer<uint16_t> fc_hidden;              // [hidden, hidden]
+  LayerWeights layer;                                  // mtp.layers.0.* (QSA + MoE, no PLE)
+  HcWeights hc_final;                                  // mtp.hc_final.{norm,down,up}
+};
+
 }  // namespace r4dx::model::qwen4moe

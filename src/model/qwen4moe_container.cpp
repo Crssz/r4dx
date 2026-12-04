@@ -121,8 +121,8 @@ LinearLoadMeta MakeMeta(const SafetensorsReader& reader, const nlohmann::json& m
   return meta;
 }
 
-std::string ExpertBase(int64_t layer, int64_t e, const char* cls) {
-  return LayerPrefix(layer) + "moe.experts." + std::to_string(e) + "." + cls;
+std::string ExpertBase(const std::string& prefix, int64_t e, const char* cls) {
+  return prefix + "moe.experts." + std::to_string(e) + "." + cls;
 }
 
 // ---- metadata ---------------------------------------------------------------------------------------------------
@@ -195,21 +195,21 @@ struct ExpertClassInfo {
 };
 
 ExpertClassInfo InspectExpertClass(const SafetensorsReader& r, const LinearLoadMeta& meta, Layout requested,
-                                   const Qwen4MoeConfig& c, int64_t layer, const char* cls, int64_t N, int64_t K,
-                                   Problems& bad) {
+                                   const Qwen4MoeConfig& c, const std::string& prefix, const char* cls, int64_t N,
+                                   int64_t K, Problems& bad) {
   ExpertClassInfo out;
   const bool gate_up = std::strcmp(cls, "gate_up") == 0;
   Tier first;
   for (int64_t e = 0; e < c.num_experts; ++e) {
-    const std::string base = ExpertBase(layer, e, cls);
+    const std::string base = ExpertBase(prefix, e, cls);
     const size_t problems_before = bad.list.size();
     bad.Guard([&] {
       const Tier t = ResolveTier(r, meta, base, requested);
       if (e == 0) {
         first = t;
       } else if (!t.SameAs(first)) {
-        throw std::runtime_error(kWho + "expert " + std::to_string(e) + " of layer " + std::to_string(layer) + " class " +
-                                 cls + " resolves to a different layout / KB / group than expert 0 (a class must be " +
+        throw std::runtime_error(kWho + "expert " + std::to_string(e) + " under " + prefix + "class " + cls +
+                                 " resolves to a different layout / KB / group than expert 0 (a class must be " +
                                  "uniform per layer: one launch config serves every expert)");
       }
       if (t.kind == Tier::kLayout && t.layout == Layout::kTrellis) {
@@ -396,8 +396,8 @@ Qwen4MoeContainerInfo Qwen4MoeContainer::Inspect(const std::string& path, std::o
     linear(b + "moe.shared.gate", Layout::kBf16, Si, H, &lb.dense, &unused_tk);
     linear(b + "moe.shared.up", Layout::kBf16, Si, H, &lb.dense, &unused_tk);
     linear(b + "moe.shared.down", Layout::kBf16, H, Si, &lb.dense, &unused_tk);
-    const ExpertClassInfo gu = InspectExpertClass(reader, meta, info.body_layout, c, i, "gate_up", 2 * I, H, bad);
-    const ExpertClassInfo dn = InspectExpertClass(reader, meta, info.body_layout, c, i, "down", H, I, bad);
+    const ExpertClassInfo gu = InspectExpertClass(reader, meta, info.body_layout, c, b, "gate_up", 2 * I, H, bad);
+    const ExpertClassInfo dn = InspectExpertClass(reader, meta, info.body_layout, c, b, "down", H, I, bad);
     lb.experts = gu.device + dn.device;
     lb.tickets += gu.tickets + dn.tickets;
     info.gate_up_kb[static_cast<size_t>(i)] = gu.bits;
@@ -412,6 +412,39 @@ Qwen4MoeContainerInfo Qwen4MoeContainer::Inspect(const std::string& path, std::o
     } else if (reader.Has(b + "ple.key_proj")) {
       bad.list.push_back("layer " + std::to_string(i) + " carries ple.* but is not a PLE layer of the config");
     }
+  }
+  if (reader.Has("mtp.fc_embedding")) {
+    info.has_mtp = true;
+    int64_t mtp_b = 0;
+    mtp_b += Raw(reader, bad, "mtp.pre_fc_norm_embedding", H, 2);
+    mtp_b += Raw(reader, bad, "mtp.pre_fc_norm_hidden", S, 2);
+    mtp_b += Raw(reader, bad, "mtp.fc_embedding", H * H, 2);
+    mtp_b += Raw(reader, bad, "mtp.fc_hidden", H * H, 2);
+    mtp_b += hc("mtp.hc_final.", false);
+    const std::string mb = "mtp.layers.0.";
+    mtp_b += hc(mb + "hc.attn.", true) + hc(mb + "hc.mlp.", true);
+    int64_t mtp_tk = 0;
+    linear(mb + "attn.qg", info.body_layout, 2 * qdim, H, &mtp_b, &mtp_tk);
+    linear(mb + "attn.k", info.body_layout, kvdim, H, &mtp_b, &mtp_tk);
+    linear(mb + "attn.v", info.body_layout, kvdim, H, &mtp_b, &mtp_tk);
+    linear(mb + "attn.o", info.body_layout, H, qdim, &mtp_b, &mtp_tk);
+    mtp_b += Raw(reader, bad, mb + "attn.q_norm", c.head_dim, 2);
+    mtp_b += Raw(reader, bad, mb + "attn.k_norm", c.head_dim, 2);
+    mtp_b += Raw(reader, bad, mb + "attn.k_descale", c.num_key_value_heads, 4);
+    mtp_b += Raw(reader, bad, mb + "attn.v_descale", c.num_key_value_heads, 4);
+    mtp_b += Raw(reader, bad, mb + "attn.indexer.qk", idx_rows * H, 2);
+    mtp_b += Raw(reader, bad, mb + "attn.indexer.q_norm", c.indexer_head_dim, 2);
+    mtp_b += Raw(reader, bad, mb + "attn.indexer.k_norm", c.indexer_head_dim, 2);
+    mtp_b += Raw(reader, bad, mb + "moe.router", E * H, 2);
+    mtp_b += Raw(reader, bad, mb + "moe.shared_gate", H, 2);
+    int64_t unused_tk = 0;
+    linear(mb + "moe.shared.gate", Layout::kBf16, Si, H, &mtp_b, &unused_tk);
+    linear(mb + "moe.shared.up", Layout::kBf16, Si, H, &mtp_b, &unused_tk);
+    linear(mb + "moe.shared.down", Layout::kBf16, H, Si, &mtp_b, &unused_tk);
+    const ExpertClassInfo mgu = InspectExpertClass(reader, meta, info.body_layout, c, mb, "gate_up", 2 * I, H, bad);
+    const ExpertClassInfo mdn = InspectExpertClass(reader, meta, info.body_layout, c, mb, "down", H, I, bad);
+    mtp_b += mgu.device + mdn.device + mtp_tk + mgu.tickets + mdn.tickets;
+    info.mtp_device_bytes = mtp_b;
   }
   if (!bad.list.empty()) {
     std::string msg = who + std::to_string(bad.list.size()) + " problem(s) in the tensor table:";
@@ -460,10 +493,10 @@ void CopyWidenedF16(float* dst, const uint8_t* src, size_t elems, std::vector<fl
 // One (layer, class) of routed experts: ONE buffer per tensor kind holding all `E` experts back to back, and
 // per-expert QuantLinear views into it (plan 4.11 item 5). `member` selects gate_up / down of ExpertLinears.
 void LoadExpertClass(const SafetensorsReader& r, const LinearLoadMeta& meta, Layout requested, const Qwen4MoeConfig& c,
-                     int64_t layer, const char* cls, int64_t N, int64_t K, ExpertClassStorage& st,
+                     const std::string& prefix, const char* cls, int64_t N, int64_t K, ExpertClassStorage& st,
                      std::vector<ExpertLinears>& experts, QuantLinear ExpertLinears::*member, int* fallbacks) {
   const int64_t E = c.num_experts;
-  const Tier first = ResolveTier(r, meta, ExpertBase(layer, 0, cls), requested);
+  const Tier first = ResolveTier(r, meta, ExpertBase(prefix, 0, cls), requested);
   st.layout = first.layout;
   st.N = N;
   st.K = K;
@@ -472,12 +505,12 @@ void LoadExpertClass(const SafetensorsReader& r, const LinearLoadMeta& meta, Lay
   const size_t nk = static_cast<size_t>(N) * static_cast<size_t>(K);
   std::vector<float> staging;
 
-  const auto base_of = [&](int64_t e) { return ExpertBase(layer, e, cls); };
+  const auto base_of = [&](int64_t e) { return ExpertBase(prefix, e, cls); };
   const auto tier_of = [&](int64_t e) {
     const Tier t = ResolveTier(r, meta, base_of(e), requested);
     if (!t.SameAs(first)) {
-      throw std::runtime_error(kWho + "expert " + std::to_string(e) + " of layer " + std::to_string(layer) + " class " +
-                               cls + " resolves to a different layout / KB / group than expert 0");
+      throw std::runtime_error(kWho + "expert " + std::to_string(e) + " under " + prefix + "class " + cls +
+                               " resolves to a different layout / KB / group than expert 0");
     }
     if (t.kind != Tier::kLayout && fallbacks != nullptr) ++*fallbacks;
     return t;
@@ -529,11 +562,11 @@ void LoadExpertClass(const SafetensorsReader& r, const LinearLoadMeta& meta, Lay
     }
     case Layout::kW8a16:
       // W8A16 (docs/w8a16.md) is wired for LFM2 only; qwen4_moe's grouped expert storage has no int8 form.
-      throw std::runtime_error(kWho + "layer " + std::to_string(layer) + " class " + cls +
+      throw std::runtime_error(kWho + prefix + "class " + cls +
                                ": --layout w8a16 is not supported for qwen4_moe experts (use w4a16, bf16 or trellis)");
     case Layout::kMxfp8:
       // MXFP8 (docs/inkling2-plan.md 4.1) is wired for inkling2_loop only.
-      throw std::runtime_error(kWho + "layer " + std::to_string(layer) + " class " + cls +
+      throw std::runtime_error(kWho + prefix + "class " + cls +
                                ": --layout mxfp8 is not supported for qwen4_moe experts (use w4a16, bf16 or trellis)");
     case Layout::kTrellis: {
       const TrellisLinearSpec& ts0 = TrellisFor(meta, base_of(0));
@@ -620,12 +653,9 @@ Qwen4MoeContainer Qwen4MoeContainer::Load(const std::string& path, const Qwen4Mo
   const int64_t conv_dim = 2 * key_dim + value_dim;
   const int64_t qdim = cfg.num_attention_heads * cfg.head_dim, kvdim = cfg.num_key_value_heads * cfg.head_dim;
 
-  c.first_layer_ = o.layer_first;
-  c.layers_.reserve(static_cast<size_t>(last - o.layer_first));
-  for (int64_t i = o.layer_first; i < last; ++i) {
-    const std::string b = LayerPrefix(i);
+  const auto load_layer = [&](const std::string& b, bool is_qsa, bool has_ple) {
     qwen4moe::LayerWeights lw;
-    lw.qsa = cfg.IsQsaLayer(i);
+    lw.qsa = is_qsa;
     lw.hc_attn = load_hc(b + "hc.attn.", true);
     lw.hc_mlp = load_hc(b + "hc.mlp.", true);
     if (lw.qsa) {
@@ -662,10 +692,10 @@ Qwen4MoeContainer Qwen4MoeContainer::Load(const std::string& path, const Qwen4Mo
     m.shared.up = LoadQuantLinearWithFallback(reader, meta, b + "moe.shared.up", Layout::kBf16, Si, H, &fallbacks);
     m.shared.down = LoadQuantLinearWithFallback(reader, meta, b + "moe.shared.down", Layout::kBf16, H, Si, &fallbacks);
     m.experts.resize(static_cast<size_t>(cfg.num_experts));
-    LoadExpertClass(reader, meta, body, cfg, i, "gate_up", 2 * I, H, m.gate_up_store, m.experts,
+    LoadExpertClass(reader, meta, body, cfg, b, "gate_up", 2 * I, H, m.gate_up_store, m.experts,
                     &ExpertLinears::gate_up, &fallbacks);
-    LoadExpertClass(reader, meta, body, cfg, i, "down", H, I, m.down_store, m.experts, &ExpertLinears::down, &fallbacks);
-    if (cfg.IsPleLayer(i)) {
+    LoadExpertClass(reader, meta, body, cfg, b, "down", H, I, m.down_store, m.experts, &ExpertLinears::down, &fallbacks);
+    if (has_ple) {
       PleWeights p;
       p.key_proj = raw_u16(b + "ple.key_proj");
       p.value_proj = raw_u16(b + "ple.value_proj");
@@ -675,13 +705,29 @@ Qwen4MoeContainer Qwen4MoeContainer::Load(const std::string& path, const Qwen4Mo
       p.conv1d = raw_u16(b + "ple.conv1d");
       lw.ple = std::move(p);
     }
-    c.layers_.push_back(std::move(lw));
+    return lw;
+  };
+
+  c.first_layer_ = o.layer_first;
+  c.layers_.reserve(static_cast<size_t>(last - o.layer_first));
+  for (int64_t i = o.layer_first; i < last; ++i) {
+    c.layers_.push_back(load_layer(LayerPrefix(i), cfg.IsQsaLayer(i), cfg.IsPleLayer(i)));
   }
 
   if (o.load_head) {
     c.hc_final_ = load_hc("text.hc_final.", false);
     c.lm_head_ = LoadQuantLinearWithFallback(reader, meta, "lm_head", c.info_.head_layout, cfg.vocab_size, H, &fallbacks);
     c.has_head_ = true;
+  }
+  if (o.load_mtp && c.info_.has_mtp) {
+    qwen4moe::MtpWeights mw;
+    mw.pre_fc_norm_embedding = raw_u16("mtp.pre_fc_norm_embedding");
+    mw.pre_fc_norm_hidden = raw_u16("mtp.pre_fc_norm_hidden");
+    mw.fc_embedding = raw_u16("mtp.fc_embedding");
+    mw.fc_hidden = raw_u16("mtp.fc_hidden");
+    mw.layer = load_layer("mtp.layers.0.", /*is_qsa=*/true, /*has_ple=*/false);
+    mw.hc_final = load_hc("mtp.hc_final.", false);
+    c.mtp_ = std::move(mw);
   }
   if (o.load_embed) {
     const int64_t n = ElemCountBySize(reader, "text.embed_tokens", 2);
@@ -709,7 +755,7 @@ Qwen4MoeContainer Qwen4MoeContainer::Load(const std::string& path, const Qwen4Mo
 
 template <class Fn>
 void Qwen4MoeContainer::ForEachLinear(Fn&& fn) {
-  for (qwen4moe::LayerWeights& lw : layers_) {
+  const auto each_layer = [&](qwen4moe::LayerWeights& lw) {
     if (lw.attn) {
       fn(lw.attn->qg);
       fn(lw.attn->k);
@@ -725,7 +771,9 @@ void Qwen4MoeContainer::ForEachLinear(Fn&& fn) {
       fn(e.gate_up);
       fn(e.down);
     }
-  }
+  };
+  for (qwen4moe::LayerWeights& lw : layers_) each_layer(lw);
+  if (mtp_) each_layer(mtp_->layer);
 }
 
 void Qwen4MoeContainer::AssignTrellisTickets() {
@@ -779,7 +827,7 @@ void Qwen4MoeContainer::ForEachBuffer(Fn&& fn) const {
     fn(s.trellis_suh);
     fn(s.trellis_svh);
   };
-  for (const qwen4moe::LayerWeights& lw : layers_) {
+  const auto each_layer = [&](const qwen4moe::LayerWeights& lw) {
     hc(lw.hc_attn);
     hc(lw.hc_mlp);
     if (lw.attn) {
@@ -829,10 +877,19 @@ void Qwen4MoeContainer::ForEachBuffer(Fn&& fn) const {
       fn(p.norm_conv);
       fn(p.conv1d);
     }
-  }
+  };
+  for (const qwen4moe::LayerWeights& lw : layers_) each_layer(lw);
   if (has_head_) {
     hc(hc_final_);
     linear(lm_head_);
+  }
+  if (mtp_) {
+    fn(mtp_->pre_fc_norm_embedding);
+    fn(mtp_->pre_fc_norm_hidden);
+    fn(mtp_->fc_embedding);
+    fn(mtp_->fc_hidden);
+    each_layer(mtp_->layer);
+    hc(mtp_->hc_final);
   }
   fn(trellis_tickets_);
 }
@@ -866,6 +923,11 @@ const qwen4moe::HcWeights& Qwen4MoeContainer::HcFinal() const {
 const QuantLinear& Qwen4MoeContainer::LmHead() const {
   if (!has_head_) throw std::logic_error(kWho + "the head was not loaded (load_head = false)");
   return lm_head_;
+}
+
+const qwen4moe::MtpWeights& Qwen4MoeContainer::Mtp() const {
+  if (!mtp_) throw std::logic_error(kWho + "MTP weights were not loaded");
+  return *mtp_;
 }
 
 }  // namespace r4dx::model

@@ -91,6 +91,8 @@ struct Qwen4MoeContainerInfo {
   int64_t embed_host_bytes = 0;  // text.embed_tokens (pinned host memory, not VRAM)
   int64_t hc_final_bytes = 0;    // device 1
   int64_t lm_head_bytes = 0;     // device 1
+  bool has_mtp = false;          // container carries mtp.* (--mtp on at convert time)
+  int64_t mtp_device_bytes = 0;  // device bytes of mtp.* (weights + tickets)
 
   std::vector<int64_t> PerLayerDeviceBytes() const;
   // Device bytes of everything Load(load_head = true) uploads besides layers.
@@ -125,6 +127,7 @@ struct Qwen4MoeLoadOptions {
   int64_t layer_last = -1;
   bool load_embed = false;  // text.embed_tokens into pinned host memory
   bool load_head = false;   // text.hc_final + lm_head onto the device
+  bool load_mtp = false;    // mtp.* onto the device when info_.has_mtp is true
   // Tensor parallelism (--tp 2, qwen4moe_container_tp.cpp): tp_world > 1 loads rank `tp_rank`'s shard of every tensor.
   int tp_world = 1;
   int tp_rank = 0;
@@ -169,6 +172,9 @@ class Qwen4MoeContainer {
   const qwen4moe::HcWeights& HcFinal() const;  // throws when load_head was false
   const QuantLinear& LmHead() const;
 
+  bool HasMtp() const { return mtp_.has_value(); }
+  const qwen4moe::MtpWeights& Mtp() const;  // throws when MTP was not loaded
+
   bool HasTrellis() const { return info_.has_trellis; }
   void ZeroTrellisTickets(hipStream_t stream);
   int64_t NumTrellisLinears() const { return trellis_linears_; }
@@ -195,6 +201,7 @@ class Qwen4MoeContainer {
   bool has_head_ = false;
   qwen4moe::HcWeights hc_final_;
   QuantLinear lm_head_;
+  std::optional<qwen4moe::MtpWeights> mtp_;
   core::DeviceBuffer<uint32_t> trellis_tickets_;
   int64_t trellis_linears_ = 0;
 };

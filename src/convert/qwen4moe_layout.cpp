@@ -97,6 +97,13 @@ TextShape ParseTextConfig(const nlohmann::json& config) {
                                std::to_string(s.layers_total) + "]");
     s.ple_layers.push_back(id.get<int>() - 1);
   }
+  if (t.contains("mtp_num_hidden_layers") && !t.at("mtp_num_hidden_layers").is_null()) {
+    const nlohmann::json& v = t.at("mtp_num_hidden_layers");
+    if (!v.is_number_integer() || v.get<int64_t>() < 0 || v.get<int64_t>() > 0x7fffffff)
+      throw std::runtime_error(kWho + "text_config.mtp_num_hidden_layers is " + v.dump() +
+                               ", expected a non-negative integer");
+    s.mtp_layers = v.get<int>();
+  }
   // The layout writes an untied head from lm_head.weight; a tied checkpoint has none.
   const nlohmann::json* tie = t.contains("tie_word_embeddings") ? &t.at("tie_word_embeddings")
                               : config.contains("tie_word_embeddings") ? &config.at("tie_word_embeddings")
@@ -107,10 +114,14 @@ TextShape ParseTextConfig(const nlohmann::json& config) {
   return s;
 }
 
-std::unordered_set<std::string> AddTextStack(Kit& kit, const TextShape& s, int layers) {
+std::unordered_set<std::string> AddTextStack(Kit& kit, const TextShape& s, int layers, bool do_mtp) {
   if (layers < 0 || layers > s.layers_total)
     throw std::runtime_error(kWho + "--layers " + std::to_string(layers) + " is outside [0, " +
                              std::to_string(s.layers_total) + "]");
+  if (do_mtp && s.mtp_layers != 1) {
+    throw std::runtime_error(kWho + "--mtp on requires text_config.mtp_num_hidden_layers == 1, got " +
+                             std::to_string(s.mtp_layers));
+  }
   std::unordered_set<std::string> consumed;
   // Existence and shape against the config before any job is registered: a mis-guessed name or a
   // checkpoint that is not the config's is a one-second error, not a mid-conversion one.
@@ -141,11 +152,8 @@ std::unordered_set<std::string> AddTextStack(Kit& kit, const TextShape& s, int l
 
   const int64_t H = s.hidden, W = s.StreamWidth();
   const LinearRole body = LinearRole::kBody, bf16_only = LinearRole::kBf16Only;
-  for (int i = 0; i < layers; ++i) {
-    const std::string hf = kLayerPrefix + std::to_string(i) + ".";
-    const std::string base = "text.layers." + std::to_string(i) + ".";
-    const bool full = s.IsFull(i);
-
+  auto add_block = [&](const std::string& hf, const std::string& base, bool full, bool ple, int descale_layer_idx) {
+    const std::string layer_tag = descale_layer_idx >= 0 ? ("layer " + std::to_string(descale_layer_idx)) : std::string("mtp layer 0");
     // Gated residual: one block around the mixer, one around the MoE.
     for (const char* blk : {"attn", "mlp"}) {
       const std::string h = hf + blk + "_hyper_connection.";
@@ -158,8 +166,7 @@ std::unordered_set<std::string> AddTextStack(Kit& kit, const TextShape& s, int l
 
     if (full) {
       if (kit.has(hf + "linear_attn.in_proj_qkv.weight"))
-        throw std::runtime_error(kWho + "layer " + std::to_string(i) +
-                                 " is full_attention in the config but the checkpoint has linear_attn tensors");
+        throw std::runtime_error(kWho + layer_tag + " is full_attention in the config but the checkpoint has linear_attn tensors");
       const int64_t q_rows = static_cast<int64_t>(s.heads) * s.head_dim, kv_rows = static_cast<int64_t>(s.kv_heads) * s.head_dim;
       // q_proj is HF's fused query + output gate: view(..., heads, 2 * head_dim).chunk(2, -1), i.e. per-head
       // [q | gate] rows -- the layout attn.qg has in Qwen3.5 -- so it is converted as is.
@@ -169,16 +176,15 @@ std::unordered_set<std::string> AddTextStack(Kit& kit, const TextShape& s, int l
       linear({hf + "self_attn.o_proj.weight"}, base + "attn.o", body, {H, q_rows});
       bf16(hf + "self_attn.q_norm.weight", base + "attn.q_norm", {s.head_dim});
       bf16(hf + "self_attn.k_norm.weight", base + "attn.k_norm", {s.head_dim});
-      kit.add_descale(base + "attn.k_descale", s.kv_heads, i, "k");
-      kit.add_descale(base + "attn.v_descale", s.kv_heads, i, "v");
+      kit.add_descale(base + "attn.k_descale", s.kv_heads, descale_layer_idx, "k");
+      kit.add_descale(base + "attn.v_descale", s.kv_heads, descale_layer_idx, "v");
       bf16(hf + "self_attn.indexer.index_qk_proj.weight", base + "attn.indexer.qk",
            {static_cast<int64_t>(s.indexer_heads + s.indexer_kv_heads) * s.indexer_head_dim, H});
       bf16(hf + "self_attn.indexer.q_layernorm.weight", base + "attn.indexer.q_norm", {s.indexer_head_dim});
       bf16(hf + "self_attn.indexer.k_layernorm.weight", base + "attn.indexer.k_norm", {s.indexer_head_dim});
     } else {
       if (kit.has(hf + "self_attn.q_proj.weight"))
-        throw std::runtime_error(kWho + "layer " + std::to_string(i) +
-                                 " is linear_attention in the config but the checkpoint has self_attn tensors");
+        throw std::runtime_error(kWho + layer_tag + " is linear_attention in the config but the checkpoint has self_attn tensors");
       const int64_t qkv = s.QkvRows(), z = static_cast<int64_t>(s.linear_value_heads) * s.linear_value_dim;
       linear({hf + "linear_attn.in_proj_qkv.weight"}, base + "gdn.in_proj_qkv", body, {qkv, H});
       linear({hf + "linear_attn.in_proj_z.weight"}, base + "gdn.in_proj_z", body, {z, H});
@@ -191,7 +197,7 @@ std::unordered_set<std::string> AddTextStack(Kit& kit, const TextShape& s, int l
       linear({hf + "linear_attn.out_proj.weight"}, base + "gdn.out_proj", body, {H, z});
     }
 
-    if (s.HasPle(i)) {
+    if (ple) {
       const std::string h = hf + "ple.";
       const std::string b = base + "ple.";
       bf16(h + "key_proj.weight", b + "key_proj", {W, s.ple_embed_dim});
@@ -216,6 +222,22 @@ std::unordered_set<std::string> AddTextStack(Kit& kit, const TextShape& s, int l
       linear({h + "gate_proj.weight", h + "up_proj.weight"}, b + "gate_up", body, {s.moe_inter, H});
       linear({h + "down_proj.weight"}, b + "down", body, {H, s.moe_inter});
     }
+  };
+
+  for (int i = 0; i < layers; ++i) {
+    add_block(kLayerPrefix + std::to_string(i) + ".", "text.layers." + std::to_string(i) + ".", s.IsFull(i),
+              s.HasPle(i), i);
+  }
+
+  if (do_mtp) {
+    bf16("mtp.pre_fc_norm_embedding.weight", "mtp.pre_fc_norm_embedding", {H});
+    bf16("mtp.pre_fc_norm_hidden.weight", "mtp.pre_fc_norm_hidden", {W});
+    bf16("mtp.fc_embedding.weight", "mtp.fc_embedding", {H, H});
+    bf16("mtp.fc_hidden.weight", "mtp.fc_hidden", {H, H});
+    bf16("mtp.hyper_connection_mixer.hc_norm.weight", "mtp.hc_final.norm", {W});
+    bf16("mtp.hyper_connection_mixer.input_mix_weight_down.weight", "mtp.hc_final.down", {s.hc_lowrank, W});
+    bf16("mtp.hyper_connection_mixer.input_mix_weight_up.weight", "mtp.hc_final.up", {W, s.hc_lowrank});
+    add_block("mtp.layers.0.", "mtp.layers.0.", /*full=*/true, /*ple=*/false, /*descale_layer_idx=*/-1);
   }
 
   // Outside the layer stack.
@@ -228,16 +250,16 @@ std::unordered_set<std::string> AddTextStack(Kit& kit, const TextShape& s, int l
   return consumed;
 }
 
-bool IsSkipped(const std::string& hf_name) {
-  return StartsWith(hf_name, "model.visual.") || StartsWith(hf_name, "mtp.") ||
+bool IsSkipped(const std::string& hf_name, bool do_mtp) {
+  return StartsWith(hf_name, "model.visual.") || (!do_mtp && StartsWith(hf_name, "mtp.")) ||
          hf_name.find(".ple.ple_embedding.") != std::string::npos;
 }
 
 std::vector<std::string> UnconsumedTensors(const std::vector<std::string>& all_names,
-                                           const std::unordered_set<std::string>& consumed, int layers) {
+                                           const std::unordered_set<std::string>& consumed, int layers, bool do_mtp) {
   std::vector<std::string> out;
   for (const std::string& name : all_names) {
-    if (consumed.count(name) != 0 || IsSkipped(name)) continue;
+    if (consumed.count(name) != 0 || IsSkipped(name, do_mtp)) continue;
     const int layer = LayerOf(name);
     if (layer >= layers) continue;  // --layers: not converted by request
     out.push_back(name);
@@ -247,17 +269,23 @@ std::vector<std::string> UnconsumedTensors(const std::vector<std::string>& all_n
 }
 
 void CheckExpertKbUniform(const std::unordered_map<std::string, int>& kb_by_base) {
-  // key "<layer> <class>" -> every (base, kb) of the group
+  // key "<layer_label> <class>" -> every (base, kb) of the group (layer -1 = mtp.layers.0)
   std::map<std::pair<int, std::string>, std::vector<std::pair<std::string, int>>> groups;
   static const std::string marker = ".moe.experts.";
   for (const auto& [base, kb] : kb_by_base) {
-    if (!StartsWith(base, "text.layers.")) continue;
+    int layer = -999;
+    if (StartsWith(base, "text.layers.")) {
+      layer = std::atoi(base.c_str() + std::string("text.layers.").size());
+    } else if (StartsWith(base, "mtp.layers.0.")) {
+      layer = -1;
+    } else {
+      continue;
+    }
     const size_t m = base.find(marker);
     if (m == std::string::npos) continue;
     const size_t dot = base.rfind('.');
     const std::string cls = base.substr(dot + 1);
     if (cls != "gate_up" && cls != "down") continue;
-    const int layer = std::atoi(base.c_str() + std::string("text.layers.").size());
     groups[{layer, cls}].emplace_back(base, kb);
   }
   std::string msg;
@@ -273,7 +301,8 @@ void CheckExpertKbUniform(const std::unordered_map<std::string, int>& kb_by_base
     // One representative base per KB present.
     std::map<int, std::string> rep;
     for (const auto& m : members) rep.emplace(m.second, m.first);
-    msg += "\n  layer " + std::to_string(key.first) + " " + key.second + ":";
+    msg += (key.first < 0 ? std::string("\n  mtp.layers.0 ") : ("\n  layer " + std::to_string(key.first) + " ")) +
+           key.second + ":";
     for (const auto& [kb, base] : rep)
       msg += std::string(" ") + (kb == 0 ? "not imported" : "KB " + std::to_string(kb)) + " (" + base + ")";
   }

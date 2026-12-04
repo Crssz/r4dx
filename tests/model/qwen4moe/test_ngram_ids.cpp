@@ -242,7 +242,7 @@ int main() {
     Check(Throws([&] { parse(mutated(8, 2)); }, "unsupported version"), "version 2 refused");
     Check(Throws([&] { parse(mutated(20, 0xC0)); }, "row_bytes"), "row_bytes != 320 refused");
     Check(Throws([&] { parse(mutated(24, 8)); }, "heads"), "heads != 16 refused");
-    Check(Throws([&] { parse(mutated(28, 128)); }, "head_dim"), "head_dim != 160 refused");
+    Check(Throws([&] { parse(mutated(28, header.head_dim == 128 ? 160 : 128)); }, "head_dim"), "a head_dim other than the file's refused");
     Check(Throws([&] { parse(mutated(32, 4)); }, "ngram_size"), "ngram_size != 3 refused");
     Check(Throws([&] { parse(mutated(4000, 1)); }, "padding"), "non-zero padding refused");
     std::vector<uint8_t> shortbuf(raw_header.begin(), raw_header.begin() + 4095);

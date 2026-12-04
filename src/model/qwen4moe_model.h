@@ -46,7 +46,7 @@
 #include "r4dx/core/tp_comm.hpp"
 #include "r4dx/kernels/sampler.hpp"
 #include "r4dx/model/qwen4moe/ngram_ids.h"
-#include "r4dx/model/qwen4moe/ngram_reader.h"
+#include "r4dx/model/qwen4moe/ngram_cache.h"
 #include "r4dx/model/qwen4moe/ngram_sidecar.h"
 #include "tp/tp_submit.h"
 namespace r4dx::model {
@@ -278,7 +278,7 @@ class Qwen4MoeModel {
   bool gdn_recurrent_ = false;
   std::optional<qwen4moe::NgramSidecarHeader> ngram_header_;
   std::unique_ptr<qwen4moe::NgramIds> ngram_ids_;
-  std::unique_ptr<qwen4moe::NgramReader> ngram_reader_;
+  std::unique_ptr<qwen4moe::NgramCachedReader> ngram_reader_;
   // Two buffer pairs: chunk k reads into ngram_cur_, the prefetch of chunk k + 1 into the other one.
   core::PinnedBuffer<int64_t> ngram_ids_host_[2];    // [chunk_rows_, 16]
   core::PinnedBuffer<uint16_t> ngram_rows_host_[2];  // [chunk_rows_, ple_embed_dim]
@@ -289,13 +289,13 @@ class Qwen4MoeModel {
   core::TpComm* ngram_comm_ = nullptr;
   uint64_t ngram_serial_ = 0;         // PrepChunkHost calls that took the n-gram path since Reset (same on both ranks)
   uint64_t ngram_buf_serial_[2] = {0, 0};  // leader: serial of the chunk whose rows were last submitted into each buffer
-  std::optional<qwen4moe::NgramReader::Handle> ngram_pending_;
+  std::optional<qwen4moe::NgramCachedReader::Handle> ngram_pending_;
   double ngram_wait_ms_ = 0;
   // Prefill's look-ahead: the next chunk's n-gram reads, submitted once the current chunk's rows have arrived (WaitNgramRows
   // runs ngram_next_), consumed by the RunChunk at `pos` with `rows` rows. `pre` is the id generator's state before the
   // prefetch generated, restored when the prefetch is dropped unused. R4DX_Q4_NGRAM_PREFETCH=0 turns it off.
   struct NgramPrefetch {
-    qwen4moe::NgramReader::Handle handle;
+    qwen4moe::NgramCachedReader::Handle handle;
     int buf;
     int64_t pos;
     int64_t rows;

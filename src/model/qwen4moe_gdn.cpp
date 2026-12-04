@@ -136,8 +136,10 @@ void Qwen4MoeGdn::Forward(hipStream_t s, core::Arena& arena, GdnStateManager& st
   // non-merged path, gdn_layer.cpp: a feeds conv_prep's `a`, b its `b`).
   uint16_t* a_buf = arena.Alloc<uint16_t>(static_cast<size_t>(T * H_));
   uint16_t* b_buf = arena.Alloc<uint16_t>(static_cast<size_t>(T * H_));
-  for (int64_t m0 = 0; m0 < T; m0 += 64) {
-    const int m = static_cast<int>(std::min<int64_t>(64, T - m0));
+  // Prefill (wide): ONE launch per GEMM over all T rows (the kernel is row-independent: the same bytes as the 64-row loop).
+  const int64_t ab_step = (call.is_prefill && T > 64 && !Legacy()) ? std::min<int64_t>(T, 1024) : 64;
+  for (int64_t m0 = 0; m0 < T; m0 += ab_step) {
+    const int m = static_cast<int>(std::min<int64_t>(ab_step, T - m0));
     core::r4d::GemmBf16NtM64(x + m0 * hidden_, w_.in_proj_a, a_buf + m0 * H_, m, static_cast<int>(hidden_),
                              Hi, 4, 4, 1, s);
     core::r4d::GemmBf16NtM64(x + m0 * hidden_, w_.in_proj_b, b_buf + m0 * H_, m, static_cast<int>(hidden_),

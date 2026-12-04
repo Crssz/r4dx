@@ -993,9 +993,16 @@ void Qwen4MoeStage::Impl::RunGdn(LayerRt& L, const Qwen4MoeChunk& c) {
   L.gdn->Forward(stream.get(), arena, *L.gdn_states, control, x.data(), blk.data(), c.rows, call);
 }
 
+// qwen4_moe prefill: w4a16 linears launch up to 1024 rows per GEMM (ScopedW4a16WideRows); R4DX_Q4_GDN_LEGACY=1 keeps 64.
+static int64_t WideRowsFor(int64_t T) {
+  static const bool legacy = [] { const char* e = std::getenv("R4DX_Q4_GDN_LEGACY"); return e != nullptr && e[0] == '1'; }();
+  return (T > 64 && !legacy) ? 1024 : 0;
+}
+
 void Qwen4MoeStage::Impl::RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, const int32_t* pos_dev, bool run_o_proj,
                                    int64_t row0) {
   const hipStream_t s = stream.get();
+  ScopedW4a16WideRows wide_rows(WideRowsFor(T));
   const uint16_t* x_in = x.data() + row0 * hidden;
   uint16_t* blk_out = blk.data() + row0 * hidden;
   const int64_t q_width = cfg.num_attention_heads * cfg.head_dim;
@@ -1194,6 +1201,7 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t r
   const int inter = static_cast<int>(cfg.moe_intermediate_size);
   const int shared_inter = static_cast<int>(cfg.shared_expert_intermediate_size);
   const int num_experts = static_cast<int>(cfg.num_experts);
+  ScopedW4a16WideRows wide_rows(WideRowsFor(rows));
   const int r = static_cast<int>(rows);
   const int pairs = r * top_k;
 

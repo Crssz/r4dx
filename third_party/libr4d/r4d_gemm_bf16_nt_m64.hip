@@ -30,6 +30,7 @@
 #include <stdexcept>
 
 #define R4D_GEMM64_MAX_M 64
+#define R4D_GEMM64_LAUNCH_MAX_M 1024  // what one launch accepts (grid.y covers M; rows are independent); max_m() still reports 64
 #define WAVE32 32
 
 // A fragment from a base pointer plus a COMPILE-TIME k step. The header's fragGo takes a 32-bit
@@ -150,7 +151,7 @@ __global__ __launch_bounds__(1024) void r4d_gemm_bf16_nt_m64_kernel(
 // and the fragment loop are exactly the size M needs.
 void r4d_gemm_bf16_nt_m64(int64_t a, int64_t w, int64_t c, int M, int K, int N, int WV, int SK, int MB,
                           int64_t stream) {
-  if (M < 1 || M > R4D_GEMM64_MAX_M) throw std::runtime_error("r4d gemm_bf16_nt_m64: M must be 1..64");
+  if (M < 1 || M > R4D_GEMM64_LAUNCH_MAX_M) throw std::runtime_error("r4d gemm_bf16_nt_m64: M must be 1..1024");
   if (K % (SK * 16)) throw std::runtime_error("r4d gemm_bf16_nt_m64: K must be divisible by SK*16");
   if (WV * SK * WAVE32 > 1024) throw std::runtime_error("r4d gemm_bf16_nt_m64: threads/block > 1024");
   const int ntiles = (N + 15) / 16, mtiles = (M + 15) / 16;

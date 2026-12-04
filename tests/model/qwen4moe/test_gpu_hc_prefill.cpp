@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <exception>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "r4dx/core/arena.hpp"
@@ -16,6 +17,7 @@
 #include "r4dx/core/stream.hpp"
 #include "r4dx/model/qwen4moe/hc_bf16_gemm.h"
 #include "r4dx/model/qwen4moe/hc_conn.h"
+#include "r4dx/model/qwen4moe/hc_prefill.h"
 
 using namespace r4dx;
 using namespace r4dx::model::qwen4moe;
@@ -120,14 +122,52 @@ void Case(int hidden, int lowrank, int64_t rows, int with_inject, float amp, uin
   if (!ok) g_ok = false;
 }
 
+// `test_gpu_hc_prefill --bench`: per-kernel time of the prefill kernels at 1024 rows (one prefill chunk) (hidden 2048 / lowrank 256).
+void Bench() {
+  const int hidden = 2048, lowrank = 256;
+  const int64_t rows = 1024, wide = 4 * hidden;
+  auto h = Up(RandBf16(static_cast<size_t>(rows * wide), 1, 1.0f));
+  auto bo = Up(RandBf16(static_cast<size_t>(rows * hidden), 2, 1.0f));
+  auto wn = Up(RandBf16(static_cast<size_t>(wide), 3, 0.2f));
+  auto wd = Up(RandBf16(static_cast<size_t>(lowrank * wide), 4, 0.03f));
+  auto wi = Up(RandBf16(static_cast<size_t>(4 * wide), 5, 0.03f));
+  auto wu = Up(RandBf16(static_cast<size_t>(wide * lowrank), 6, 0.08f));
+  core::DeviceBuffer<float> inv(static_cast<size_t>(rows * 4));
+  core::DeviceBuffer<uint16_t> mid(static_cast<size_t>(rows * lowrank)), inj(static_cast<size_t>(rows * 4)), x(static_cast<size_t>(rows * hidden));
+  core::DeviceBuffer<float> scr(static_cast<size_t>(q4x_hc_pf_scratch_floats(rows, hidden)));
+  core::Stream st;
+  hipEvent_t a, b;
+  R4DX_HIP_CHECK(hipEventCreate(&a));
+  R4DX_HIP_CHECK(hipEventCreate(&b));
+  auto time = [&](const char* name, auto fn) {
+    for (int i = 0; i < 3; ++i) fn();
+    R4DX_HIP_CHECK(hipEventRecord(a, st.get()));
+    for (int i = 0; i < 100; ++i) fn();
+    R4DX_HIP_CHECK(hipEventRecord(b, st.get()));
+    R4DX_HIP_CHECK(hipEventSynchronize(b));
+    float ms = 0;
+    R4DX_HIP_CHECK(hipEventElapsedTime(&ms, a, b));
+    std::printf("  %-8s %.3f ms per 32k rows\n", name, ms / 100 * 32);
+  };
+  void* s = st.get();
+  time("stats", [&] { q4x_hc_pf_stats(h.data(), inv.data(), rows, 1e-6f, hidden, s); });
+  time("gemm1", [&] { q4x_hc_pf_gemm1(h.data(), inv.data(), wn.data(), wd.data(), wi.data(), mid.data(), inj.data(), scr.data(), rows, hidden, s); });
+  time("upmix", [&] { q4x_hc_pf_up_mix(mid.data(), wu.data(), h.data(), inv.data(), wn.data(), x.data(), rows, hidden, s); });
+  time("inject", [&] { q4x_hc_pf_inject(h.data(), bo.data(), inj.data(), h.data(), rows, hidden, s); });
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   try {
     int dev = 0;
     if (hipGetDeviceCount(&dev) != hipSuccess || dev < 1) {
       std::printf("SKIP: no HIP device\n");
       return 77;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--bench") {
+      Bench();
+      return 0;
     }
     for (int s = 0; s < 2; ++s) {
       for (const float amp : {1.0f, 8.0f}) {

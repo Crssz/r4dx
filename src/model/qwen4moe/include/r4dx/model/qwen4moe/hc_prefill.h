@@ -17,13 +17,16 @@ extern "C" {
 
 int q4x_hc_pf_supported(int hc, int hidden, int lowrank);
 
+// fp32 elements of the scratch buffer q4x_hc_pf_gemm1 needs (split-K partials).
+int64_t q4x_hc_pf_scratch_floats(int64_t rows, int hidden);
+
 // h: bf16 [rows, hc*hidden]; inv: fp32 [rows, hc].
 int q4x_hc_pf_stats(const void* h, void* inv, int64_t rows, float eps, int hidden, void* stream);
 
 // w_norm: bf16 [hc*hidden] (raw, kernel applies 1 + w). w_down bf16 [lowrank, hc*hidden]; w_inject bf16 [hc, hc*hidden] or null.
 // mid: bf16 [rows, lowrank]; inj: bf16 [rows, hc] (written only when w_inject != null).
 int q4x_hc_pf_gemm1(const void* h, const void* inv, const void* w_norm, const void* w_down, const void* w_inject, void* mid,
-                    void* inj, int64_t rows, int hidden, void* stream);
+                    void* inj, void* scratch, int64_t rows, int hidden, void* stream);
 
 // w_up: bf16 [hc*hidden, lowrank]; x: bf16 [rows, hidden].
 int q4x_hc_pf_up_mix(const void* mid, const void* w_up, const void* h, const void* inv, const void* w_norm, void* x,

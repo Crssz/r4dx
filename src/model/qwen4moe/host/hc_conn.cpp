@@ -72,10 +72,11 @@ void HyperConn::Prep(hipStream_t stream, core::Arena& arena, const uint16_t* h, 
       (w_.inject == nullptr || w_.inject->layout == Layout::kBf16)) {
     float* inv = arena.Alloc<float>(static_cast<size_t>(rows * cfg_.hc));
     uint16_t* mid_pf = arena.Alloc<uint16_t>(static_cast<size_t>(rows * cfg_.lowrank));
+    float* scratch = arena.Alloc<float>(static_cast<size_t>(q4x_hc_pf_scratch_floats(rows, cfg_.hidden)));
     Check(q4x_hc_pf_stats(h, inv, rows, cfg_.eps, cfg_.hidden, stream), "hc pf stats");
     Mark("hc.norm");
     Check(q4x_hc_pf_gemm1(h, inv, w_.norm, w_.down->bf16_w.data(), w_.inject != nullptr ? w_.inject->bf16_w.data() : nullptr,
-                          mid_pf, inj_out, rows, cfg_.hidden, stream),
+                          mid_pf, inj_out, scratch, rows, cfg_.hidden, stream),
           "hc pf gemm1");
     Mark("hc.down");
     Check(q4x_hc_pf_up_mix(mid_pf, w_.up->bf16_w.data(), h, inv, w_.norm, x_out, rows, cfg_.hidden, stream), "hc pf up/mix");

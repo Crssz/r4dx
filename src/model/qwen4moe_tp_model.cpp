@@ -331,9 +331,13 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
   std::fprintf(stderr, "[r4dx-tp] text.embed_tokens: %.2f GiB pinned, shared by both ranks\n",
                static_cast<double>(shared_embed->bytes()) / kGiB);
 
+  // One n-gram reader for both ranks (they read the same rows); R4DX_Q4_NGRAM_SHARE=0 gives each rank its own again.
+  std::shared_ptr<Qwen4MoeNgramShare> ngram_share;
+  if (const std::string e = GetEnvVar("R4DX_Q4_NGRAM_SHARE"); e != "0") ngram_share = std::make_shared<Qwen4MoeNgramShare>();
   m->Run(m->AllSlots(),
          [&](RankSlot& s) {
            Qwen4MoeModelOptions ro = g;
+           ro.ngram_share = ngram_share;
            ro.tp_world = tp.world;
            ro.tp_rank = s.rank;
            ro.tp_device = s.device;

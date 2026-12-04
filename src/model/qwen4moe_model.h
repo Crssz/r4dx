@@ -25,8 +25,12 @@
 #pragma once
 
 #include <cstdint>
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <string>
@@ -46,6 +50,68 @@
 #include "r4dx/model/qwen4moe/ngram_sidecar.h"
 #include "tp/tp_submit.h"
 namespace r4dx::model {
+
+// TP: both ranks need the same n-gram rows for the same tokens. Rank 0 (the leader) owns the only NgramReader and
+// publishes each chunk's rows (pinned host pointer) once its reads landed; rank 1 (the follower) copies them into its own
+// pinned buffer. Chunks are numbered by a serial that both ranks count identically. The leader reuses a row buffer only
+// after the follower copied the chunk that last used it (WaitConsumed).
+class Qwen4MoeNgramShare {
+ public:
+  void Reset() {
+    std::lock_guard<std::mutex> lk(mu_);
+    published_ = consumed_ = 0;
+    failed_ = false;
+  }
+  void Fail() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      failed_ = true;
+    }
+    cv_.notify_all();
+  }
+  void Publish(uint64_t serial, const uint16_t* rows) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      ptr_[serial & 3] = rows;
+      published_ = std::max(published_, serial);
+    }
+    cv_.notify_all();
+  }
+  const uint16_t* WaitPublished(uint64_t serial, core::TpComm* comm) {
+    std::unique_lock<std::mutex> lk(mu_);
+    WaitLocked(lk, [&] { return published_ >= serial; }, comm);
+    return ptr_[serial & 3];
+  }
+  void Consumed(uint64_t serial) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      consumed_ = std::max(consumed_, serial);
+    }
+    cv_.notify_all();
+  }
+  void WaitConsumed(uint64_t serial, core::TpComm* comm) {
+    if (serial == 0) return;
+    std::unique_lock<std::mutex> lk(mu_);
+    WaitLocked(lk, [&] { return consumed_ >= serial; }, comm);
+  }
+
+ private:
+  template <class Pred>
+  void WaitLocked(std::unique_lock<std::mutex>& lk, Pred pred, core::TpComm* comm) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (!pred()) {
+      if (failed_) throw core::TpAbortedError("n-gram share: the other rank failed");
+      if (comm != nullptr && comm->Aborted()) throw core::TpAbortedError("n-gram share: the TP group aborted");
+      if (std::chrono::steady_clock::now() > deadline) throw core::TpTimeoutError("n-gram share: wait timed out");
+      cv_.wait_for(lk, std::chrono::milliseconds(20));
+    }
+  }
+  std::mutex mu_;
+  std::condition_variable cv_;
+  uint64_t published_ = 0, consumed_ = 0;
+  const uint16_t* ptr_[4] = {nullptr, nullptr, nullptr, nullptr};
+  bool failed_ = false;
+};
 
 struct Qwen4MoeModelOptions {
   std::string container_path;
@@ -77,6 +143,8 @@ struct Qwen4MoeModelOptions {
   std::shared_ptr<const core::PinnedBuffer<uint16_t>> shared_embed_host;
   int tp_submit_layers = 0;
   int tp_max_inflight_units = 0;
+  // Both ranks of a TP group get the same share: rank 0 reads the n-gram rows, rank 1 copies them (null = own reader).
+  std::shared_ptr<Qwen4MoeNgramShare> ngram_share;
 };
 
 class Qwen4MoeModel {
@@ -215,6 +283,12 @@ class Qwen4MoeModel {
   core::PinnedBuffer<int64_t> ngram_ids_host_[2];    // [chunk_rows_, 16]
   core::PinnedBuffer<uint16_t> ngram_rows_host_[2];  // [chunk_rows_, ple_embed_dim]
   int ngram_cur_ = 0;
+  // TP share (null when single-rank). Leader (rank 0) owns the reader; the follower has none and copies the leader's rows.
+  std::shared_ptr<Qwen4MoeNgramShare> ngram_share_;
+  bool ngram_follower_ = false;
+  core::TpComm* ngram_comm_ = nullptr;
+  uint64_t ngram_serial_ = 0;         // PrepChunkHost calls that took the n-gram path since Reset (same on both ranks)
+  uint64_t ngram_buf_serial_[2] = {0, 0};  // leader: serial of the chunk whose rows were last submitted into each buffer
   std::optional<qwen4moe::NgramReader::Handle> ngram_pending_;
   double ngram_wait_ms_ = 0;
   // Prefill's look-ahead: the next chunk's n-gram reads, submitted once the current chunk's rows have arrived (WaitNgramRows
@@ -226,7 +300,9 @@ class Qwen4MoeModel {
     int64_t pos;
     int64_t rows;
     qwen4moe::NgramIds::State pre;
+    uint64_t serial = 0;  // the serial the chunk gets when it is consumed
   };
+  int64_t ngram_chunk_rows_ = 0;
   std::optional<NgramPrefetch> ngram_prefetch_;
   std::function<void()> ngram_next_;
   bool ngram_prefetch_on_ = true;

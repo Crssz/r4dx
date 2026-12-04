@@ -420,7 +420,10 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     ro.completion_threads = 4;
     if (const char* e = std::getenv("R4DX_Q4_NGRAM_QD"); e != nullptr && *e != '\0') ro.queue_depth = std::stoul(e);
     if (const char* e = std::getenv("R4DX_Q4_NGRAM_THREADS"); e != nullptr && *e != '\0') ro.completion_threads = std::stoul(e);
-    m.ngram_reader_ = std::make_unique<qwen4moe::NgramReader>(sidecar, ro);
+    m.ngram_share_ = options.ngram_share;
+    m.ngram_comm_ = options.tp_comm;
+    m.ngram_follower_ = m.ngram_share_ && options.tp_rank != 0;
+    if (!m.ngram_follower_) m.ngram_reader_ = std::make_unique<qwen4moe::NgramReader>(sidecar, ro);
     for (int b = 0; b < 2; ++b) {
       m.ngram_ids_host_[b] = core::PinnedBuffer<int64_t>(R * qwen4moe::NgramIds::kHeads);
       m.ngram_rows_host_[b] = core::PinnedBuffer<uint16_t>(R * static_cast<size_t>(cfg.ple_embed_dim));
@@ -492,14 +495,28 @@ void Qwen4MoeModel::ReportDecodeProfile() noexcept {
 // ---- n-gram plumbing --------------------------------------------------------------------------------------------------
 
 const uint16_t* Qwen4MoeModel::WaitNgramRows() {
-  if (!ngram_reader_) Fail("a PLE layer asked for n-gram rows but the model has no n-gram reader");
-  if (ngram_pending_) {
+  if (!ngram_reader_ && !ngram_follower_) Fail("a PLE layer asked for n-gram rows but the model has no n-gram reader");
+  if (ngram_follower_) {
+    // TP follower: the leader read this chunk's rows; copy them into our own pinned buffer (the leader may reuse its buffer
+    // as soon as we say so, and the GPU copy from ours is asynchronous).
+    const auto t0 = Clock::now();
+    const uint16_t* src = ngram_share_->WaitPublished(ngram_serial_, ngram_comm_);
+    std::copy_n(src, static_cast<size_t>(ngram_chunk_rows_ * cfg_.ple_embed_dim), ngram_rows_host_[ngram_cur_].data());
+    ngram_share_->Consumed(ngram_serial_);
+    ngram_wait_ms_ += MsSince(t0);
+  } else if (ngram_pending_) {
     const auto t0 = Clock::now();
     const qwen4moe::NgramReader::Handle h = *ngram_pending_;
     ngram_pending_.reset();  // Wait consumes the handle, also when it throws
-    ngram_reader_->Wait(h);
+    try {
+      ngram_reader_->Wait(h);
+    } catch (...) {
+      if (ngram_share_) ngram_share_->Fail();
+      throw;
+    }
     ngram_wait_ms_ += MsSince(t0);
   }
+  if (ngram_share_ && !ngram_follower_) ngram_share_->Publish(ngram_serial_, ngram_rows_host_[ngram_cur_].data());
   // this chunk's rows are here: start reading the next chunk's while the GPU works on this one
   if (ngram_next_) {
     const std::function<void()> next = std::move(ngram_next_);
@@ -528,9 +545,15 @@ void Qwen4MoeModel::PrefetchNgram(const int32_t* tokens, int64_t rows, int64_t p
   const qwen4moe::NgramIds::State pre = ngram_ids_->Snapshot();
   try {
     ngram_ids_->Generate(tokens, static_cast<size_t>(rows), ngram_ids_host_[buf].data());
-    const auto h = ngram_reader_->Submit(ngram_ids_host_[buf].data(), static_cast<size_t>(rows) * qwen4moe::NgramIds::kHeads,
-                                         ngram_rows_host_[buf].data());
-    ngram_prefetch_ = NgramPrefetch{h, buf, pos, rows, pre};
+    const uint64_t serial = ngram_serial_ + 1;
+    qwen4moe::NgramReader::Handle h = 0;
+    if (ngram_reader_) {
+      if (ngram_share_) ngram_share_->WaitConsumed(ngram_buf_serial_[buf], ngram_comm_);
+      h = ngram_reader_->Submit(ngram_ids_host_[buf].data(), static_cast<size_t>(rows) * qwen4moe::NgramIds::kHeads,
+                                ngram_rows_host_[buf].data());
+      ngram_buf_serial_[buf] = serial;
+    }
+    ngram_prefetch_ = NgramPrefetch{h, buf, pos, rows, pre, serial};
   } catch (...) {
     ngram_ids_->Restore(pre);  // no prefetch: RunChunk generates and submits as usual
   }
@@ -539,7 +562,7 @@ void Qwen4MoeModel::PrefetchNgram(const int32_t* tokens, int64_t rows, int64_t p
 void Qwen4MoeModel::DropNgramPrefetch() noexcept {
   if (!ngram_prefetch_) return;
   try {
-    ngram_reader_->Wait(ngram_prefetch_->handle);
+    if (ngram_reader_) ngram_reader_->Wait(ngram_prefetch_->handle);
   } catch (...) {
   }
   ngram_ids_->Restore(ngram_prefetch_->pre);
@@ -658,7 +681,7 @@ void Qwen4MoeModel::PrepChunkHost(const int32_t* tokens, int64_t rows, uint16_t*
   if (ple_enabled_) {
     if (ngram_prefetch_ && ngram_prefetch_->pos == pos_ && ngram_prefetch_->rows == rows) {
       // Prefill's look-ahead already generated this chunk's ids and has its reads in flight
-      ngram_pending_ = ngram_prefetch_->handle;
+      if (ngram_reader_) ngram_pending_ = ngram_prefetch_->handle;
       ngram_cur_ = ngram_prefetch_->buf;
       ngram_prefetch_.reset();
     } else {
@@ -666,14 +689,20 @@ void Qwen4MoeModel::PrepChunkHost(const int32_t* tokens, int64_t rows, uint16_t*
       const qwen4moe::NgramIds::State snapshot = ngram_ids_->Snapshot();
       try {
         ngram_ids_->Generate(tokens, static_cast<size_t>(rows), ngram_ids_host_[ngram_cur_].data());
-        ngram_pending_ = ngram_reader_->Submit(ngram_ids_host_[ngram_cur_].data(),
-                                               static_cast<size_t>(rows) * qwen4moe::NgramIds::kHeads,
-                                               ngram_rows_host_[ngram_cur_].data());
+        if (ngram_reader_) {
+          if (ngram_share_) ngram_share_->WaitConsumed(ngram_buf_serial_[ngram_cur_], ngram_comm_);
+          ngram_pending_ = ngram_reader_->Submit(ngram_ids_host_[ngram_cur_].data(),
+                                                 static_cast<size_t>(rows) * qwen4moe::NgramIds::kHeads,
+                                                 ngram_rows_host_[ngram_cur_].data());
+          ngram_buf_serial_[ngram_cur_] = ngram_serial_ + 1;
+        }
       } catch (...) {
         ngram_ids_->Restore(snapshot);
         throw;
       }
     }
+    ++ngram_serial_;
+    ngram_chunk_rows_ = rows;
   }
 
 }
@@ -1033,6 +1062,9 @@ void Qwen4MoeModel::Reset() {
     stages_[s]->Reset();
   }
   if (ngram_ids_) ngram_ids_->Reset();
+  ngram_serial_ = 0;
+  ngram_buf_serial_[0] = ngram_buf_serial_[1] = 0;
+  if (ngram_share_) ngram_share_->Reset();  // idempotent: both ranks call it inside one command
   pos_ = 0;
   at_prefill_end_ = false;
   ckpt_pos_ = -1;

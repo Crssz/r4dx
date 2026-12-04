@@ -146,6 +146,9 @@ struct LayerRt {
   const Qwen4MoeMoeRefs* moe_refs = nullptr;  // points into Impl::layer_refs
   bool grouped = false;                       // decode MoE takes the grouped trellis path (GroupedDecodeSupported)
   bool grouped_w4a16 = false;                 // decode & verify MoE takes the grouped w4a16 path (GroupedW4a16Supported)
+  // The router, shared gate_proj, shared up_proj and shared_gate weights stacked along N ([E | si | si | 16] rows, the last
+  // block zero-padded): one GEMM over the same x for multi-row chunks (OPT-IN, R4DX_Q4_MOE_CAT=1: the wider GEMM picks other split-K / tiles, so it is NOT bit-exact; 32k KL 9e-3 vs the baseline, gate 1e-3). Empty (N == 0) = off.
+  QuantLinear moe_cat;
   // PLE
   std::unique_ptr<qwen4moe::PleLayer> ple;
   core::DeviceBuffer<uint16_t> ple_ckpt;
@@ -281,6 +284,8 @@ struct Qwen4MoeStage::Impl {
   core::DeviceBuffer<uint16_t> w4moe_shared_h;
   core::DeviceBuffer<uint16_t> w4moe_shared_y;
   core::DeviceBuffer<uint16_t> w4moe_shared_gate_logit;
+  int64_t cat_n = 0;                            // widest LayerRt::moe_cat (0 = none built)
+  core::DeviceBuffer<uint16_t> w4moe_cat_out;   // [rows, cat_n]: the concatenated GEMM's output
 
   void RunMoeGroupedDecode(LayerRt& L);
   void RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t row0 = 0);
@@ -499,6 +504,7 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
   }
   const int64_t R = options.max_rows;
   const int64_t ple_dim = cfg.ple_embed_dim;
+  const char* const cat_env = std::getenv("R4DX_Q4_MOE_CAT");
 
   m.layer_refs = std::move(layers);
   m.head_refs = std::move(head);
@@ -628,6 +634,32 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     L->moe_refs = &e;
     L->grouped = GroupedDecodeSupported(cfg, e.trellis_ptrs);
     L->grouped_w4a16 = !L->grouped && GroupedW4a16Supported(cfg, e.w4a16_ptrs);
+    if (L->grouped_w4a16 && cat_env != nullptr && std::string(cat_env) == "1") {
+      const QuantLinear *gp = e.shared_gate_proj, *up = e.shared_up_proj;
+      const QuantLinear &rt = *L->moe_w.router, &sg = *L->moe_w.shared_gate;
+      const int64_t E = rt.N, si = gp->N;
+      const bool ok = gp->layout == Layout::kBf16 && up->layout == Layout::kBf16 && gp->N == up->N && gp->K == m.hidden &&
+                      up->K == m.hidden && rt.K == m.hidden && sg.K == m.hidden && sg.N == 1 && E % 16 == 0 &&
+                      si % 16 == 0 && gp->bf16_w.data() != nullptr && up->bf16_w.data() != nullptr;
+      if (ok) {
+        const int64_t H = m.hidden, Nt = E + 2 * si + 16;
+        QuantLinear& c = L->moe_cat;
+        c.layout = Layout::kBf16;
+        c.N = Nt;
+        c.K = H;
+        c.bf16_w = core::DeviceBuffer<uint16_t>(static_cast<size_t>(Nt * H));
+        uint16_t* d = c.bf16_w.data();
+        const auto cp = [&](int64_t row0, const uint16_t* src, int64_t rows) {
+          R4DX_HIP_CHECK(hipMemcpy(d + row0 * H, src, static_cast<size_t>(rows * H) * 2, hipMemcpyDeviceToDevice));
+        };
+        cp(0, rt.bf16_w.data(), E);
+        cp(E, gp->bf16_w.data(), si);
+        cp(E + si, up->bf16_w.data(), si);
+        cp(E + 2 * si, sg.bf16_w.data(), 1);
+        R4DX_HIP_CHECK(hipMemset(d + (E + 2 * si + 1) * H, 0, static_cast<size_t>(15 * H) * 2));
+        m.cat_n = std::max<int64_t>(m.cat_n, Nt);
+      }
+    }
 
     // PLE
     if (is_mtp) {
@@ -831,6 +863,7 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     m.w4moe_shared_h = core::DeviceBuffer<uint16_t>(kRows * kSharedInter);
     m.w4moe_shared_y = core::DeviceBuffer<uint16_t>(kRows * static_cast<size_t>(m.hidden));
     m.w4moe_shared_gate_logit = core::DeviceBuffer<uint16_t>(kRows);
+    if (m.cat_n > 0) m.w4moe_cat_out = core::DeviceBuffer<uint16_t>(kRows * static_cast<size_t>(m.cat_n));
   }
   if (const char* e = std::getenv("R4DX_Q4_PREFILL_PROFILE"); e != nullptr && *e != '\0' && std::string(e) != "0") {
     m.pf_on = true;
@@ -1158,21 +1191,41 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t r
   const int r = static_cast<int>(rows);
   const int pairs = r * top_k;
 
-  qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.router, xr, w4moe_logits.data(), rows);
+  // rows > 1 with the stacked weights: ONE GEMM gives [router logits | shared gate | shared up | shared_gate logit] per row
+  const bool cat = rows > 1 && L.moe_cat.N > 0 && w4moe_cat_out.size() >= static_cast<size_t>(rows * L.moe_cat.N);
+  const uint16_t* logits = w4moe_logits.data();
+  int64_t logits_ld = num_experts;
+  const uint16_t *sg = w4moe_shared_g.data(), *su = w4moe_shared_u.data(), *sgl = w4moe_shared_gate_logit.data();
+  int64_t sg_ld = shared_inter, gate_ld = 1;
+  if (cat) {
+    const int64_t Nt = L.moe_cat.N;
+    qwen4moe::ApplyBf16Linear(s, arena, L.moe_cat, xr, w4moe_cat_out.data(), rows);
+    PfMark("moe.router");
+    logits = w4moe_cat_out.data();
+    logits_ld = Nt;
+    sg = logits + num_experts;
+    su = sg + shared_inter;
+    sgl = su + shared_inter;
+    sg_ld = Nt;
+    gate_ld = Nt;
+  } else {
+    qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.router, xr, w4moe_logits.data(), rows);
+  }
   qwen4moe::Check(kCtx,
-                  q4x_moe_route_bf16(w4moe_logits.data(), w4moe_ids.data(), w4moe_weights.data(), nullptr, rows,
-                                     num_experts, top_k, cfg.norm_topk_prob ? 1 : 0, s),
+                  q4x_moe_route_bf16_ld(logits, logits_ld, w4moe_ids.data(), w4moe_weights.data(), nullptr, rows,
+                                        num_experts, top_k, cfg.norm_topk_prob ? 1 : 0, s),
                   "grouped w4a16 route");
-  PfMark("moe.router");
+  if (!cat) PfMark("moe.router");
 
-  qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_gate_proj, xr, w4moe_shared_g.data(), rows);
-  qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_up_proj, xr, w4moe_shared_u.data(), rows);
+  if (!cat) {
+    qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_gate_proj, xr, w4moe_shared_g.data(), rows);
+    qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_up_proj, xr, w4moe_shared_u.data(), rows);
+  }
   qwen4moe::Check(kCtx,
-                  q4x_moe_silu_mul_bf16(w4moe_shared_g.data(), w4moe_shared_u.data(), w4moe_shared_h.data(), rows,
-                                        shared_inter, shared_inter, shared_inter, s),
+                  q4x_moe_silu_mul_bf16(sg, su, w4moe_shared_h.data(), rows, shared_inter, sg_ld, sg_ld, s),
                   "grouped w4a16 shared silu_mul");
   qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_down_proj, w4moe_shared_h.data(), w4moe_shared_y.data(), rows);
-  qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_gate, xr, w4moe_shared_gate_logit.data(), rows);
+  if (!cat) qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_gate, xr, w4moe_shared_gate_logit.data(), rows);
   PfMark("moe.shared");
 
   qwen4moe::Check(kCtx,
@@ -1229,9 +1282,8 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t r
     PfMark("moe.down");
     qwen4moe::Check(kCtx,
                     qwen4moe::GroupedW4a16CombineRows(w4moe_yp.data(), w4moe_plan.data() + qwen4moe::kMoePlanPosOfSrc,
-                                                     w4moe_weights.data(), w4moe_shared_y.data(),
-                                                     w4moe_shared_gate_logit.data(), blkr, r, top_k, hidden_dim,
-                                                     s),
+                                                     w4moe_weights.data(), w4moe_shared_y.data(), sgl, blkr, r, top_k,
+                                                     hidden_dim, s, gate_ld),
                     "grouped w4a16 combine rows");
     PfMark("moe.combine");
   }

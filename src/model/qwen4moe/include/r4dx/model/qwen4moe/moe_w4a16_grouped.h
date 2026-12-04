@@ -45,7 +45,8 @@ hipError_t GroupedW4a16SiluMulToF16(const uint16_t* gu_bf16, uint16_t* out_f16, 
 // otherwise (`rows == 1` unsorted slots), pair index is `r * top_k + j`.
 hipError_t GroupedW4a16CombineRows(const uint16_t* yp_bf16, const int32_t* pos_of_src, const float* weights,
                                    const uint16_t* shared_y, const uint16_t* shared_gate_logit,
-                                   uint16_t* out_bf16, int rows, int top_k, int hidden, void* stream);
+                                   uint16_t* out_bf16, int rows, int top_k, int hidden, void* stream,
+                                   int64_t gate_ld = 1);  // gate_ld: row stride of shared_gate_logit (elements)
 
 }  // namespace qwen4moe
 }  // namespace model

@@ -180,6 +180,18 @@ struct R4DAttnGeom {
 int r4d_attn_geom_count(void);
 const struct R4DAttnGeom* r4d_attn_geom_at(int i);
 
+// Runtime mode controls for FA4 FP8 WMMA (fp8kv paths) and single-launch atomic-ticket
+// Split-KV combine (all paged paths). Initialized lazily from R4DX_ATTN_FP8 (default ALL)
+// and R4DX_ATTN_FUSED_COMBINE (default PREFILL) on first query unless overridden here.
+#define R4D_ATTN_MODE_OFF     0
+#define R4D_ATTN_MODE_PREFILL 1
+#define R4D_ATTN_MODE_ALL     2
+
+void r4d_attn_set_fa4_fp8(int mode);
+int  r4d_attn_get_fa4_fp8(void);
+void r4d_attn_set_fused_combine(int mode);
+int  r4d_attn_get_fused_combine(void);
+
 // ---- attention: vision encoder -------------------------------------------------------------
 // Dense, non-causal, multi-head attention at the vision tower's head_dim of 72, bf16 throughout.
 // Nothing is paged and nothing is quantised: q, k, v and o are [total_tokens, heads, 72] and

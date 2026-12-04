@@ -36,19 +36,23 @@ static int h128g8_check(const R4DArgs* a) {
 #endif
 static_assert((H_P_NWARPS * 16) % H_GQA == 0, "a prefill workgroup must hold whole queries (rows = NWARPS*16)");
 
-template <int KVP, int SPLIT>
-static void prefill_launch_h128g8(const R4DArgs* a, int splits, hipStream_t s) {
+template <int KVP, int OPT, int SPLIT, int FUSED = 0>
+static void prefill_launch_h128g8(const R4DArgs* a, int splits, hipStream_t s, int tslot = 0) {
     constexpr int BQ = (H_P_NWARPS * 16) / H_GQA;
     dim3 grid(((a->q_len + BQ - 1) / BQ) * splits, a->kv_heads, a->num_seqs);
     hipLaunchKernelGGL((r4d_attn_prefill_kernel<H_P_NWARPS, H_P_TILE, H_HEAD_DIM, H_GQA, H_BLOCK_SIZE,
-                                                KVP, H_P_OPT, SPLIT>),
-                       grid, dim3(H_P_NWARPS * 32), 0, s, *a, splits);
+                                                KVP, OPT, SPLIT, 1, 0, 0, FUSED>),
+                       grid, dim3(H_P_NWARPS * 32), 0, s, *a, splits, tslot);
 }
 
 template <int KVP>
 static int prefill_h128g8(const R4DArgs* a, hipStream_t s) {
     if (const int rc = h128g8_check(a)) return rc;
-    prefill_launch_h128g8<KVP, 0>(a, 1, s);
+    if (!KVP && r4d_use_fa4_fp8_prefill()) {
+        prefill_launch_h128g8<KVP, H_P_OPT | O_FA4_FP8, 0>(a, 1, s);
+    } else {
+        prefill_launch_h128g8<KVP, H_P_OPT, 0>(a, 1, s);
+    }
     CHK();
     return 0;
 }
@@ -68,19 +72,38 @@ extern "C" int64_t r4d_attn_prefill_splitkv_h128_gqa8_scratch_bytes(const R4DArg
     return rows * splits * (int64_t)(a->head_dim + 2) * 4;
 }
 
-template <int KVP>
-static int prefill_splitkv_h128g8(const R4DArgs* a, hipStream_t s) {
-    if (const int rc = h128g8_check(a)) return rc;
-    const int splits = prefill_splits_h128g8(a);
-    if (splits <= 1) return prefill_h128g8<KVP>(a, s);
-    if (a->scratch == nullptr) return -5;
-    prefill_launch_h128g8<KVP, 1>(a, splits, s);
+template <int KVP, int OPT>
+static int prefill_splitkv_h128g8_impl(const R4DArgs* a, int splits, hipStream_t s) {
+    constexpr int BQ = (H_P_NWARPS * 16) / H_GQA;
+    const int q_blocks = (a->q_len + BQ - 1) / BQ;
+    const int num_tiles = a->num_seqs * a->kv_heads * q_blocks;
+    const int tslot = (r4d_use_fused_comb_prefill() &&
+                       num_tiles <= kR4dFusedMaxTickets && splits <= kR4dFusedPrefillMaxSplits)
+                    ? r4d_fused_ticket_slot(s) : -1;
+    if (tslot >= 0) {
+        prefill_launch_h128g8<KVP, OPT, 1, 1>(a, splits, s, tslot);
+        CHK();
+        return 0;
+    }
+    prefill_launch_h128g8<KVP, OPT, 1>(a, splits, s);
     CHK();
     const int jobs = a->num_seqs * a->q_len * a->q_heads;
     hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<H_HEAD_DIM, 4, 0>), dim3(jobs), dim3(H_HEAD_DIM),
                        splits * sizeof(float), s, *a, splits, H_P_TILE);
     CHK();
     return 0;
+}
+
+template <int KVP>
+static int prefill_splitkv_h128g8(const R4DArgs* a, hipStream_t s) {
+    if (const int rc = h128g8_check(a)) return rc;
+    const int splits = prefill_splits_h128g8(a);
+    if (splits <= 1) return prefill_h128g8<KVP>(a, s);
+    if (a->scratch == nullptr) return -5;
+    if (!KVP && r4d_use_fa4_fp8_prefill()) {
+        return prefill_splitkv_h128g8_impl<KVP, H_P_OPT | O_FA4_FP8>(a, splits, s);
+    }
+    return prefill_splitkv_h128g8_impl<KVP, H_P_OPT>(a, splits, s);
 }
 
 extern "C" int r4d_attn_prefill_splitkv_h128_gqa8_bf16kv(const R4DArgs* a, hipStream_t s) {
@@ -121,18 +144,30 @@ extern "C" int64_t r4d_attn_decode_h128_gqa8_scratch_bytes(const R4DArgs* a) {
                           : rows * splits * (int64_t)(a->head_dim + 2) * 4L;
 }
 
-template <int KVP>
-static int decode_h128g8(const R4DArgs* a, hipStream_t s) {
-    if (const int rc = h128g8_check(a)) return rc;
-    const int rows = a->q_len * H_GQA;
-    if (a->q_len < 1 || rows > H_MAX_DECODE_ROWS) return -4;
-    if (a->scratch == nullptr) return -5;
-    const int nw = (rows + 15) / 16;
-    const int splits = decode_splits_h128g8(a);
+template <int KVP, int OPT>
+static int decode_h128g8_impl(const R4DArgs* a, int nw, int splits, hipStream_t s) {
+    const int num_tiles = a->num_seqs * a->kv_heads;
+    const int tslot = (r4d_use_fused_comb_decode() &&
+                       num_tiles <= kR4dFusedMaxTickets && splits <= kR4dFusedDecodeMaxSplits)
+                    ? r4d_fused_ticket_slot(s) : -1;
+
+    if (tslot >= 0) {
+#define D_LAUNCH_FUSED(NW)                                                                    \
+    hipLaunchKernelGGL((r4d_attn_decode_kernel<NW, H_D_TILE, H_HEAD_DIM, H_GQA, H_BLOCK_SIZE,  \
+                                               KVP, OPT, 0, 1>),                              \
+                       dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * 32), 0, s, *a, splits, tslot)
+        if      (nw == 1) D_LAUNCH_FUSED(1);
+        else if (nw == 2) D_LAUNCH_FUSED(2);
+        else if (nw == 3) D_LAUNCH_FUSED(3);
+        else              D_LAUNCH_FUSED(4);
+#undef D_LAUNCH_FUSED
+        CHK();
+        return 0;
+    }
 
 #define D_LAUNCH(NW)                                                                          \
     hipLaunchKernelGGL((r4d_attn_decode_kernel<NW, H_D_TILE, H_HEAD_DIM, H_GQA, H_BLOCK_SIZE,  \
-                                               KVP, H_D_OPT>),                                \
+                                               KVP, OPT>),                                    \
                        dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * 32), 0, s, *a, splits)
     if      (nw == 1) D_LAUNCH(1);
     else if (nw == 2) D_LAUNCH(2);
@@ -142,7 +177,7 @@ static int decode_h128g8(const R4DArgs* a, hipStream_t s) {
     CHK();
 
     const int jobs = a->num_seqs * a->q_len * a->q_heads;
-    if (H_D_OPT & 32)
+    if (OPT & 32)
         hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<H_HEAD_DIM, 4, 1>), dim3(jobs),
                            dim3(H_HEAD_DIM), splits * sizeof(float), s, *a, splits, H_D_TILE);
     else
@@ -150,6 +185,18 @@ static int decode_h128g8(const R4DArgs* a, hipStream_t s) {
                            dim3(H_HEAD_DIM), splits * sizeof(float), s, *a, splits, H_D_TILE);
     CHK();
     return 0;
+}
+
+template <int KVP>
+static int decode_h128g8(const R4DArgs* a, hipStream_t s) {
+    if (const int rc = h128g8_check(a)) return rc;
+    const int rows = a->q_len * H_GQA;
+    if (a->q_len < 1 || rows > H_MAX_DECODE_ROWS) return -4;
+    if (a->scratch == nullptr) return -5;
+    const int nw = (rows + 15) / 16;
+    const int splits = decode_splits_h128g8(a);
+    if (!KVP && r4d_use_fa4_fp8_decode()) return decode_h128g8_impl<KVP, H_D_OPT | O_FA4_FP8>(a, nw, splits, s);
+    return decode_h128g8_impl<KVP, H_D_OPT>(a, nw, splits, s);
 }
 
 extern "C" int r4d_attn_decode_h128_gqa8_bf16kv(const R4DArgs* a, hipStream_t s) { return decode_h128g8<1>(a, s); }

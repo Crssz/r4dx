@@ -259,6 +259,10 @@ struct CliArgs {
   int pp_submit_layers = -1;    // --pp-submit-layers N: stage A's bounded GPU submission, [0, 64] (default 32)
   int pp_max_inflight = -1;     // --pp-max-inflight K, [0, 64] (default 1)
   bool pp_options_given = false;
+  // ---- attention kernel mode controls --------------------------------------------------------------
+  // Empty = unset (falls back to R4DX_ATTN_FP8 / R4DX_ATTN_FUSED_COMBINE, or libr4d defaults).
+  std::string attn_fp8;
+  std::string attn_fused_combine;
 };
 
 // Thrown for a malformed/incomplete argument list (missing required flag, unrecognized flag, a
@@ -283,7 +287,8 @@ inline std::string CliUsageText(const char* argv0) {
          "[--tp {1|2}] [--tp-mode {real|emulate|noop}] [--tp-devices a[,b]] [--tp-rank r] "
          "[--tp-ar-timeout-ms N] [--tp-ar-nb N] [--tp-ar-nb-large N] [--tp-submit-layers N] "
          "[--tp-max-inflight K] [--pp {1|2}] [--pp-devices B,A] [--pp-split N|auto] [--pp-min-rows N] [--pp-verify] "
-         "[--pp-submit-layers N] [--pp-max-inflight K] [--hybrid {on|off}] [--hybrid-ctx N|auto] [--hybrid-reserve-gib X]";
+         "[--pp-submit-layers N] [--pp-max-inflight K] [--hybrid {on|off}] [--hybrid-ctx N|auto] [--hybrid-reserve-gib X] "
+         "[--attn-fp8 {off|prefill|all}] [--attn-fused-combine {off|prefill|all}]";
 }
 
 // --pp-devices: "auto" (or "") -> empty (auto placement); "B,A" -> exactly two different ordinals (stage B = decode card,
@@ -455,6 +460,8 @@ inline CliArgs ParseArgs(int argc, char** argv) {
       if (!(a.hybrid_reserve_gib >= 0.0) || a.hybrid_reserve_gib > 24.0) throw CliUsageError("--hybrid-reserve-gib must be in [0, 24]");
       a.hybrid_options_given = true;
     }
+    else if (arg == "--attn-fp8") a.attn_fp8 = NextCliArg(argc, argv, i, "--attn-fp8");
+    else if (arg == "--attn-fused-combine") a.attn_fused_combine = NextCliArg(argc, argv, i, "--attn-fused-combine");
     else if (arg == "--help" || arg == "-h") throw CliUsageError("help requested");
     else throw CliUsageError("unrecognized argument: " + arg);
   }
@@ -487,6 +494,13 @@ inline CliArgs ParseArgs(int argc, char** argv) {
         "--layout must be 'auto', 'w4a16', 'bf16', 'trellis', 'w8a16', 'mxfp8' or 'nvfp4' (mxfp8/nvfp4: inkling2_loop only)");
   }
   if (a.layers == 0 || a.layers < -1) throw CliUsageError("--layers must be -1 (every layer) or > 0");
+  if (!a.attn_fp8.empty() && a.attn_fp8 != "off" && a.attn_fp8 != "prefill" && a.attn_fp8 != "all") {
+    throw CliUsageError("--attn-fp8 must be 'off', 'prefill', or 'all', got '" + a.attn_fp8 + "'");
+  }
+  if (!a.attn_fused_combine.empty() && a.attn_fused_combine != "off" &&
+      a.attn_fused_combine != "prefill" && a.attn_fused_combine != "all") {
+    throw CliUsageError("--attn-fused-combine must be 'off', 'prefill', or 'all', got '" + a.attn_fused_combine + "'");
+  }
   if (a.top_k < 0) throw CliUsageError("--top-k must be >= 0");
   if (a.mtp < 0 || a.mtp > kMaxMtpDraftK) {
     throw CliUsageError("--mtp must be in [0, " + std::to_string(kMaxMtpDraftK) +

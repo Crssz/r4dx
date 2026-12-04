@@ -706,6 +706,29 @@ void TestLayoutAutoAndNvfp4Flags() {
   CHECK(threw);
 }
 
+void TestAttnModeFlags() {
+  auto parse = [](std::vector<std::string> extra, r4dx::server::ServerArgs* out) {
+    std::vector<std::string> storage = {"r4dx-server", "--model", "m.r4dx"};
+    storage.insert(storage.end(), extra.begin(), extra.end());
+    auto argv = ToArgv(storage);
+    try {
+      *out = r4dx::server::ParseServerArgs(static_cast<int>(argv.size()), argv.data());
+    } catch (const r4dx::server::ServerUsageError&) {
+      return false;
+    }
+    return true;
+  };
+  r4dx::server::ServerArgs a;
+  CHECK(parse({}, &a) && a.attn_fp8.empty() && a.attn_fused_combine.empty());
+  for (const char* m : {"off", "prefill", "all"}) {
+    CHECK(parse({"--attn-fp8", m, "--attn-fused-combine", m}, &a));
+    CHECK(a.attn_fp8 == m && a.attn_fused_combine == m);
+  }
+  CHECK(!parse({"--attn-fp8", "invalid"}, &a));
+  CHECK(!parse({"--attn-fused-combine", "on"}, &a));
+  CHECK(!parse({"--attn-fp8"}, &a));
+}
+
 int main() {
   TestBatchFlags();
   TestLayoutAutoAndNvfp4Flags();
@@ -726,6 +749,7 @@ int main() {
   TestDflashFlags();
   TestVisionFlags();
   TestTpFlags();
+  TestAttnModeFlags();
 
   if (g_failures > 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);

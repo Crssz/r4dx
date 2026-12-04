@@ -46,16 +46,19 @@ struct Case {
 };
 
 struct Err {
-  double max_abs = 0, max_rel = 0, sum_sq = 0;
+  double max_abs = 0, max_rel = 0, sum_sq = 0, sum_ref_sq = 0;
   size_t n = 0;
   void Add(float got, float ref) {
-    const double d = std::abs(static_cast<double>(got) - ref);
+    const double r = static_cast<double>(ref);
+    const double d = std::abs(static_cast<double>(got) - r);
     max_abs = std::max(max_abs, d);
-    max_rel = std::max(max_rel, d / std::max(1e-2, std::abs(static_cast<double>(ref))));
+    max_rel = std::max(max_rel, d / std::max(1e-2, std::abs(r)));
     sum_sq += d * d;
+    sum_ref_sq += r * r;
     ++n;
   }
   double Rms() const { return n ? std::sqrt(sum_sq / n) : 0.0; }
+  double NormRel() const { return std::sqrt(sum_sq / std::max(sum_ref_sq, 1e-30)); }
 };
 
 }  // namespace
@@ -237,10 +240,11 @@ int main() {
     const std::vector<uint16_t> base = run(0, false);
     Err ebase;
     for (size_t i = 0; i < ref.size(); ++i) ebase.Add(Bf16ToFloat(base[i]), ref[i]);
-    std::printf("[depth %5d q_len %3d ctx %5d%s] unsplit   vs fp32 ref: max abs %.3e  max rel %.3e  rms %.3e\n",
-                cs.depth, q_len, ctx, cs.plant ? " planted" : "", ebase.max_abs, ebase.max_rel,
-                ebase.Rms());
-    bool case_ok = std::isfinite(ebase.max_abs) && ebase.max_rel < 5e-2;
+    std::printf("[depth %5d q_len %3d ctx %5d%s] unsplit   vs fp32 ref: norm_rel %.3e  max abs %.3e  max rel %.3e  rms %.3e\n",
+                cs.depth, q_len, ctx, cs.plant ? " planted" : "", ebase.NormRel(), ebase.max_abs,
+                ebase.max_rel, ebase.Rms());
+    // Native FA4 FP8 E4M3FN WMMA (Q and P in E4M3FN): relative L2 noise floor ~3e-2.
+    bool case_ok = std::isfinite(ebase.max_abs) && ebase.NormRel() < 6e-2;
 
     for (int s1 : {0, 1}) {
       const std::vector<uint16_t> same = run(s1, true);
@@ -284,12 +288,12 @@ int main() {
         diff += got[i] != base[i];
         nondet += got[i] != again[i];
       }
-      const bool pass = nonfinite == 0 && nondet == 0 && eref.max_rel < 5e-2 &&
+      const bool pass = nonfinite == 0 && nondet == 0 && eref.NormRel() < 6e-2 &&
                         eref.max_abs <= 1.5 * ebase.max_abs + 2e-3;
-      std::printf("    splits %3d vs fp32 ref: max abs %.3e  max rel %.3e  rms %.3e | vs unsplit: "
+      std::printf("    splits %3d vs fp32 ref: norm_rel %.3e  max abs %.3e  max rel %.3e  rms %.3e | vs unsplit: "
                   "max abs %.3e rms %.3e, %zu/%zu bf16 differ | rerun differs %zu | %s\n",
-                  sp, eref.max_abs, eref.max_rel, eref.Rms(), eunsplit.max_abs, eunsplit.Rms(),
-                  diff, got.size(), nondet, pass ? "ok" : "FAIL");
+                  sp, eref.NormRel(), eref.max_abs, eref.max_rel, eref.Rms(), eunsplit.max_abs,
+                  eunsplit.Rms(), diff, got.size(), nondet, pass ? "ok" : "FAIL");
       case_ok = case_ok && pass;
     }
     ok = ok && case_ok;

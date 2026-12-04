@@ -18,6 +18,10 @@
 // `op` is the key callers select on, and it is the one field several rows may share (the GEMM
 // families). Rows are in preference order within an op -- select() returns the first that matches.
 #include "r4d.h"
+#include <atomic>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
 
 #define C_EQ(k, v)  {k, R4D_C_EQ, (v), nullptr}
 #define C_LE(k, v)  {k, R4D_C_LE, (v), nullptr}
@@ -417,4 +421,64 @@ extern "C" int r4d_kernel_count(void) {
 extern "C" const R4DKernelInfo* r4d_kernel_at(int i) {
     if (i < 0 || i >= r4d_kernel_count()) return nullptr;
     return &kKernels[i];
+}
+
+// ---- runtime attention mode controls -----------------------------------------------------------
+namespace {
+
+std::atomic<int> g_attn_fa4_fp8{-1};
+std::atomic<int> g_attn_fused_combine{-1};
+
+int clamp_attn_mode(int mode) {
+    return (mode < R4D_ATTN_MODE_OFF) ? R4D_ATTN_MODE_OFF
+         : ((mode > R4D_ATTN_MODE_ALL) ? R4D_ATTN_MODE_ALL : mode);
+}
+
+bool eq_ci(const char* a, const char* b) {
+    while (*a && *b) {
+        if (std::tolower(static_cast<unsigned char>(*a)) != std::tolower(static_cast<unsigned char>(*b)))
+            return false;
+        ++a; ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+int parse_attn_mode_env(const char* name, int fallback) {
+    const char* v = std::getenv(name);
+    if (!v || !v[0]) return fallback;
+    if (eq_ci(v, "0") || eq_ci(v, "off") || eq_ci(v, "false") || eq_ci(v, "f16"))
+        return R4D_ATTN_MODE_OFF;
+    if (eq_ci(v, "1") || eq_ci(v, "prefill"))
+        return R4D_ATTN_MODE_PREFILL;
+    if (eq_ci(v, "2") || eq_ci(v, "all") || eq_ci(v, "on") || eq_ci(v, "true"))
+        return R4D_ATTN_MODE_ALL;
+    return fallback;
+}
+
+}  // namespace
+
+extern "C" void r4d_attn_set_fa4_fp8(int mode) {
+    g_attn_fa4_fp8.store(clamp_attn_mode(mode), std::memory_order_release);
+}
+
+extern "C" int r4d_attn_get_fa4_fp8(void) {
+    int cur = g_attn_fa4_fp8.load(std::memory_order_acquire);
+    if (cur >= 0) return cur;
+    const int init = parse_attn_mode_env("R4DX_ATTN_FP8", R4D_ATTN_MODE_ALL);
+    int expected = -1;
+    if (g_attn_fa4_fp8.compare_exchange_strong(expected, init, std::memory_order_acq_rel)) return init;
+    return expected >= 0 ? expected : init;
+}
+
+extern "C" void r4d_attn_set_fused_combine(int mode) {
+    g_attn_fused_combine.store(clamp_attn_mode(mode), std::memory_order_release);
+}
+
+extern "C" int r4d_attn_get_fused_combine(void) {
+    int cur = g_attn_fused_combine.load(std::memory_order_acquire);
+    if (cur >= 0) return cur;
+    const int init = parse_attn_mode_env("R4DX_ATTN_FUSED_COMBINE", R4D_ATTN_MODE_PREFILL);
+    int expected = -1;
+    if (g_attn_fused_combine.compare_exchange_strong(expected, init, std::memory_order_acq_rel)) return init;
+    return expected >= 0 ? expected : init;
 }

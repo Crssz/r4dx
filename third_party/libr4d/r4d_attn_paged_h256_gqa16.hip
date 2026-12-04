@@ -34,28 +34,35 @@ static int g16_check(const R4DArgs* a) {
 }
 
 // ---- prefill ---------------------------------------------------------------------------------
-// LDS at head_dim 256, fp8 KV, TILE 48: sK = 48*264*2 = 25344 B, sV = 256*56*2 = 28672 B (the gqa6 prefill's).
-#define G_P_NWARPS 24
-#define G_P_TILE   48
-#define G_P_OPT    3955211
+// FA4 native FP8 E4M3FN prefill: 8 warps x 16 rows / gqa 16 = 8 query positions per workgroup, TILE 32.
+// F16 fallback (R4DX_ATTN_FP8=off): 24 warps = 24 query positions per workgroup, TILE 48.
+#define G_P_NWARPS_FP8 8
+#define G_P_TILE_FP8   32
+#define G_P_OPT_FP8    (3955211 | O_FA4_FP8)
 
-template <int SPLIT>
-static void prefill_launch_g16(const R4DArgs* a, int splits, hipStream_t s) {
-    constexpr int BQ = (G_P_NWARPS * 16) / G_GQA;
+#define G_P_NWARPS_F16 24
+#define G_P_TILE_F16   48
+#define G_P_OPT_F16    3955211
+
+template <int NW, int TL, int OPT, int SPLIT, int FUSED = 0>
+static void prefill_launch_g16(const R4DArgs* a, int splits, hipStream_t s, int tslot = 0) {
+    constexpr int BQ = (NW * 16) / G_GQA;
     dim3 grid(((a->q_len + BQ - 1) / BQ) * splits, a->kv_heads, a->num_seqs);
-    hipLaunchKernelGGL((r4d_attn_prefill_kernel<G_P_NWARPS, G_P_TILE, G_HEAD_DIM, G_GQA, G_BLOCK_SIZE, 0, G_P_OPT, SPLIT>),
-                       grid, dim3(G_P_NWARPS * 32), 0, s, *a, splits);
+    hipLaunchKernelGGL((r4d_attn_prefill_kernel<NW, TL, G_HEAD_DIM, G_GQA, G_BLOCK_SIZE, 0, OPT, SPLIT, 1, 0, 0, FUSED>),
+                       grid, dim3(NW * 32), 0, s, *a, splits, tslot);
 }
 
 extern "C" int r4d_attn_prefill_h256_gqa16_fp8kv(const R4DArgs* a, hipStream_t s) {
     if (const int rc = g16_check(a)) return rc;
-    prefill_launch_g16<0>(a, 1, s);
+    if (r4d_use_fa4_fp8_prefill()) {
+        prefill_launch_g16<G_P_NWARPS_FP8, G_P_TILE_FP8, G_P_OPT_FP8, 0>(a, 1, s);
+    } else {
+        prefill_launch_g16<G_P_NWARPS_F16, G_P_TILE_F16, G_P_OPT_F16, 0>(a, 1, s);
+    }
     CHK();
     return 0;
 }
 
-// Split-KV prefill: the gqa6 contract (caller's segment count, clamped to 64; <= 1 IS the plain launch, same bits, no
-// scratch; fp32 partials, fixed-order merge).
 #define G_P_MAX_SPLITS 64
 static int prefill_splits_g16(const R4DArgs* a) {
     return a->splits < 1 ? 1 : (a->splits > G_P_MAX_SPLITS ? G_P_MAX_SPLITS : a->splits);
@@ -68,26 +75,43 @@ extern "C" int64_t r4d_attn_prefill_splitkv_h256_gqa16_scratch_bytes(const R4DAr
     return rows * splits * (int64_t)(a->head_dim + 2) * 4;    // f32 O partials + m + l
 }
 
+template <int NW, int TL, int OPT>
+static int prefill_splitkv_g16_impl(const R4DArgs* a, int splits, hipStream_t s) {
+    constexpr int BQ = (NW * 16) / G_GQA;
+    const int q_blocks = (a->q_len + BQ - 1) / BQ;
+    const int num_tiles = a->num_seqs * a->kv_heads * q_blocks;
+    const int tslot = (r4d_use_fused_comb_prefill() &&
+                       num_tiles <= kR4dFusedMaxTickets && splits <= kR4dFusedPrefillMaxSplits)
+                    ? r4d_fused_ticket_slot(s) : -1;
+    if (tslot >= 0) {
+        prefill_launch_g16<NW, TL, OPT, 1, 1>(a, splits, s, tslot);
+        CHK();
+        return 0;
+    }
+    prefill_launch_g16<NW, TL, OPT, 1>(a, splits, s);
+    CHK();
+    const int jobs = a->num_seqs * a->q_len * a->q_heads;
+    hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<G_HEAD_DIM, 4, 0>), dim3(jobs), dim3(256), splits * sizeof(float), s,
+                       *a, splits, TL);
+    CHK();
+    return 0;
+}
+
 extern "C" int r4d_attn_prefill_splitkv_h256_gqa16_fp8kv(const R4DArgs* a, hipStream_t s) {
     if (const int rc = g16_check(a)) return rc;
     const int splits = prefill_splits_g16(a);
     if (splits <= 1) return r4d_attn_prefill_h256_gqa16_fp8kv(a, s);
     if (a->scratch == nullptr) return -5;
-    prefill_launch_g16<1>(a, splits, s);
-    CHK();
-    const int jobs = a->num_seqs * a->q_len * a->q_heads;
-    hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<G_HEAD_DIM, 4, 0>), dim3(jobs), dim3(256), splits * sizeof(float), s,
-                       *a, splits, G_P_TILE);
-    CHK();
-    return 0;
+    return r4d_use_fa4_fp8_prefill()
+         ? prefill_splitkv_g16_impl<G_P_NWARPS_FP8, G_P_TILE_FP8, G_P_OPT_FP8>(a, splits, s)
+         : prefill_splitkv_g16_impl<G_P_NWARPS_F16, G_P_TILE_F16, G_P_OPT_F16>(a, splits, s);
 }
 
 // ---- decode ----------------------------------------------------------------------------------
-#define G_D_TILE 16
-#define G_D_OPT  3430971
+#define G_D_TILE    16
+#define G_D_OPT_F16 3430971
+#define G_D_OPT_FP8 (3430971 | O_FA4_FP8)
 
-// The gqa6 split law (r4d_attn_paged_h256_gqa6.hip's decode_splits): a machine-fill target divided by the grid units that
-// are not segments, snapped down to a power of two, then clamped so segments never get thinner than 2 tiles.
 static int decode_splits_g16(const R4DArgs* a) {
     if (a->splits > 0) return a->splits;
     const int tiles = (a->max_ctx + G_D_TILE - 1) / G_D_TILE;
@@ -105,21 +129,34 @@ static int decode_splits_g16(const R4DArgs* a) {
 extern "C" int64_t r4d_attn_decode_h256_gqa16_scratch_bytes(const R4DArgs* a) {
     const int splits = decode_splits_g16(a);
     const int64_t rows = (int64_t)a->num_seqs * a->q_len * a->q_heads;
-    return (G_D_OPT & 32) ? rows * splits * (int64_t)(a->head_dim * 2 + 8)       // f16 O/l + m + l
-                          : rows * splits * (int64_t)(a->head_dim + 2) * 4L;     // f32 O partials + m + l
+    return (G_D_OPT_F16 & 32) ? rows * splits * (int64_t)(a->head_dim * 2 + 8)       // f16 O/l + m + l
+                              : rows * splits * (int64_t)(a->head_dim + 2) * 4L;     // f32 O partials + m + l
 }
 
-extern "C" int r4d_attn_decode_h256_gqa16_fp8kv(const R4DArgs* a, hipStream_t s) {
-    if (const int rc = g16_check(a)) return rc;
-    const int rows = a->q_len * G_GQA;
-    if (a->q_len < 1 || rows > G_MAX_DECODE_ROWS) return -4;    // verify width <= 4 at gqa 16
-    if (a->scratch == nullptr) return -5;
-    const int nw = (rows + 15) / 16;            // gqa-aligned height; no dead m-tiles issued
-    const int splits = decode_splits_g16(a);
+template <int OPT>
+static int decode_g16_impl(const R4DArgs* a, int nw, int splits, hipStream_t s) {
+    const int num_tiles = a->num_seqs * a->kv_heads;
+    const int tslot = (r4d_use_fused_comb_decode() &&
+                       num_tiles <= kR4dFusedMaxTickets && splits <= kR4dFusedDecodeMaxSplits)
+                    ? r4d_fused_ticket_slot(s) : -1;
+
+    if (tslot >= 0) {
+#define D_LAUNCH_FUSED(NW)                                                                        \
+    hipLaunchKernelGGL((r4d_attn_decode_kernel<NW, G_D_TILE, G_HEAD_DIM, G_GQA, G_BLOCK_SIZE,      \
+                                               0, OPT, 0, 1>),                                    \
+                       dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * 32), 0, s, *a, splits, tslot)
+        if      (nw == 1) D_LAUNCH_FUSED(1);
+        else if (nw == 2) D_LAUNCH_FUSED(2);
+        else if (nw == 3) D_LAUNCH_FUSED(3);
+        else              D_LAUNCH_FUSED(4);
+#undef D_LAUNCH_FUSED
+        CHK();
+        return 0;
+    }
 
 #define D_LAUNCH(NW)                                                                              \
     hipLaunchKernelGGL((r4d_attn_decode_kernel<NW, G_D_TILE, G_HEAD_DIM, G_GQA, G_BLOCK_SIZE,      \
-                                               0, G_D_OPT>),                                      \
+                                               0, OPT>),                                          \
                        dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * 32), 0, s, *a, splits)
     if      (nw == 1) D_LAUNCH(1);
     else if (nw == 2) D_LAUNCH(2);
@@ -129,7 +166,7 @@ extern "C" int r4d_attn_decode_h256_gqa16_fp8kv(const R4DArgs* a, hipStream_t s)
     CHK();
 
     const int jobs = a->num_seqs * a->q_len * a->q_heads;
-    if (G_D_OPT & 32)
+    if (OPT & 32)
         hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<G_HEAD_DIM, 4, 1>), dim3(jobs), dim3(256),
                            splits * sizeof(float), s, *a, splits, G_D_TILE);
     else
@@ -137,4 +174,15 @@ extern "C" int r4d_attn_decode_h256_gqa16_fp8kv(const R4DArgs* a, hipStream_t s)
                            splits * sizeof(float), s, *a, splits, G_D_TILE);
     CHK();
     return 0;
+}
+
+extern "C" int r4d_attn_decode_h256_gqa16_fp8kv(const R4DArgs* a, hipStream_t s) {
+    if (const int rc = g16_check(a)) return rc;
+    const int rows = a->q_len * G_GQA;
+    if (a->q_len < 1 || rows > G_MAX_DECODE_ROWS) return -4;    // verify width <= 4 at gqa 16
+    if (a->scratch == nullptr) return -5;
+    const int nw = (rows + 15) / 16;            // gqa-aligned height; no dead m-tiles issued
+    const int splits = decode_splits_g16(a);
+    return r4d_use_fa4_fp8_decode() ? decode_g16_impl<G_D_OPT_FP8>(a, nw, splits, s)
+                                    : decode_g16_impl<G_D_OPT_F16>(a, nw, splits, s);
 }

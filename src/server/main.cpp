@@ -12,6 +12,7 @@
 #include "engine.h"
 #include "http_server.h"
 #include "model.h"
+#include "r4dx/core/r4d.hpp"
 #include "server_args.h"
 #include "text_model.h"  // r4dx::model::TpOptions (docs/tp.md 9.1)
 
@@ -36,6 +37,11 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "%s\n%s\n", e.what(), r4dx::server::ServerUsageText(argv[0]).c_str());
     return 2;
   }
+  auto attn_mode_val = [](const std::string& m) {
+    return (m == "off") ? R4D_ATTN_MODE_OFF : ((m == "prefill") ? R4D_ATTN_MODE_PREFILL : R4D_ATTN_MODE_ALL);
+  };
+  if (!args.attn_fp8.empty()) r4dx::core::r4d::SetAttnFa4Fp8(attn_mode_val(args.attn_fp8));
+  if (!args.attn_fused_combine.empty()) r4dx::core::r4d::SetAttnFusedCombine(attn_mode_val(args.attn_fused_combine));
 
   r4dx::server::EngineOptions opts;
   // --request-log: opened first, before the (slow) model load, so an unwritable path fails in

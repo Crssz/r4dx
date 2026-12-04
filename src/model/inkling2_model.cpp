@@ -16,6 +16,7 @@
 #include "linear.h"
 #include "profile_span.h"
 #include "r4dx/core/error.hpp"
+#include "r4dx/core/r4d.hpp"
 #include "r4dx/kernels/gemma_kernels.h"
 #include "r4dx/kernels/inkling2_kernels.h"
 #include "r4dx/kernels/kernels.h"
@@ -97,6 +98,7 @@ LinearTuning PickNvfp4MoeTuning(int64_t N, int64_t K, int64_t M, bool is_down) {
 }
 
 constexpr size_t kMaxFp8FlatScratchBytes = 64ull * 1024 * 1024;
+constexpr size_t kMaxFp8ScaledScratchBytes = 256ull * 1024 * 1024;
 
 LinearTuning PickMxfp8Fp8PrefillTuning(int64_t N, int64_t K, int64_t M) {
     if (M >= 64 && N >= 64 && (N % 64) == 0 && (K % 32) == 0) {
@@ -325,8 +327,11 @@ bool Fp8PrefillMasterEnabled() {
 }
 
 bool AttnFp8WmmaEnabled() {
-    static const bool kEnabled = InkEnvFlag("R4DX_INK_ATTN_FP8_WMMA", Fp8PrefillMasterEnabled());
-    return kEnabled;
+    if (const char* v = std::getenv("R4DX_INK_ATTN_FP8_WMMA"); v != nullptr && v[0] != '\0')
+        return InkEnvFlag("R4DX_INK_ATTN_FP8_WMMA", false);
+    if (const char* v = std::getenv("R4DX_INK_FP8_PREFILL"); v != nullptr && v[0] != '\0')
+        return Fp8PrefillMasterEnabled();
+    return r4dx::core::r4d::GetAttnFa4Fp8() != R4D_ATTN_MODE_OFF;
 }
 
 bool GemmFp8PrefillEnabled() {
@@ -727,13 +732,13 @@ Inkling2Model Inkling2Model::Load(const Inkling2ModelOptions& opts) {
     const size_t full_flat_bytes =
         std::min<size_t>(static_cast<size_t>(m.max_ctx_) * static_cast<size_t>(kvl * 2 * hd),
                          kMaxFp8FlatScratchBytes);
+    const size_t full_scaled_bytes =
+        std::min<size_t>(static_cast<size_t>(m.max_ctx_) * static_cast<size_t>(kvl) *
+                             static_cast<size_t>(2 * hd + 8),
+                         kMaxFp8ScaledScratchBytes);
     const size_t kv_fp8_scratch_bytes =
-        AttnFp8WmmaEnabled()
-            ? (want_kv_fp8
-                   ? std::max(sw_bytes, full_flat_bytes)
-                   : static_cast<size_t>(m.max_ctx_) * static_cast<size_t>(kvl) *
-                         static_cast<size_t>(2 * hd + 8))
-            : 0;
+        AttnFp8WmmaEnabled() ? (want_kv_fp8 ? std::max(sw_bytes, full_flat_bytes) : full_scaled_bytes)
+                             : 0;
     const size_t attn_peak =
         static_cast<size_t>(rows) *
             static_cast<size_t>(cfg.num_attention_heads * max_rel_ext * sizeof(float) +
@@ -766,7 +771,7 @@ Inkling2Model Inkling2Model::Load(const Inkling2ModelOptions& opts) {
               << static_cast<double>(m.conv_.bytes()) / (1024.0 * 1024.0) << " MiB, layout "
               << LayoutName(opts.layout) << ", residual fp32, attention "
               << (AttnFusedEnabled()
-                      ? (AttnFp8WmmaEnabled() ? "fused h128 (on-the-fly bias + sink, fp8 wmma prefill)"
+                      ? (AttnFp8WmmaEnabled() ? "fused h128 (on-the-fly bias + sink, fa4 fp8 wmma prefill)"
                                               : "fused h128 (on-the-fly bias + sink)")
                       : "reference (bias + sink)")
               << ", MoE "
@@ -1677,16 +1682,19 @@ void Inkling2Model::Attention(const Inkling2Visit& v, const uint16_t* xq, const 
                 const int64_t n_kv = k_end - k_begin;
                 if (n_kv > 0) {
                     if (!slot_fp8) {
-                        kv_fp8_s =
-                            arena_.Alloc<uint8_t>(static_cast<size_t>(n_kv * kvl * 2 * hd), 16);
-                        kv_sc_s = arena_.Alloc<float>(static_cast<size_t>(n_kv * kvl * 2), 16);
-                        kv_k0 = static_cast<int>(k_begin);
-                        r4dx_inkling2_kv_paged_to_fp8_scaled(kv_ptr, P(table), bs,
-                                                             kvl * bs * 2 * hd,
-                                                             static_cast<int64_t>(bs) * 2 * hd,
-                                                             kv_k0, static_cast<int>(k_end),
-                                                             static_cast<int>(kvl), P(kv_fp8_s),
-                                                             P(kv_sc_s), s);
+                        const size_t scaled_bytes =
+                            static_cast<size_t>(n_kv) * static_cast<size_t>(kvl) *
+                            static_cast<size_t>(2 * hd + 8);
+                        if (scaled_bytes <= kMaxFp8ScaledScratchBytes) {
+                            kv_fp8_s =
+                                arena_.Alloc<uint8_t>(static_cast<size_t>(n_kv * kvl * 2 * hd), 16);
+                            kv_sc_s = arena_.Alloc<float>(static_cast<size_t>(n_kv * kvl * 2), 16);
+                            kv_k0 = static_cast<int>(k_begin);
+                            r4dx_inkling2_kv_paged_to_fp8_scaled(
+                                kv_ptr, P(table), bs, kvl * bs * 2 * hd,
+                                static_cast<int64_t>(bs) * 2 * hd, kv_k0, static_cast<int>(k_end),
+                                static_cast<int>(kvl), P(kv_fp8_s), P(kv_sc_s), s);
+                        }
                     } else {
                         const size_t flat_bytes =
                             static_cast<size_t>(n_kv) * static_cast<size_t>(kvl * 2 * hd);

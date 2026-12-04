@@ -48,13 +48,13 @@ static int h64_check(const R4DArgs* a) {
 #define H_P_OPT    3430923          // the gqa6 prefill set (3955211) minus O_KWIDE (524288)
 #endif
 
-template <int SPLIT>
-static void prefill_launch_h64(const R4DArgs* a, int splits, hipStream_t s) {
+template <int SPLIT, int FUSED = 0>
+static void prefill_launch_h64(const R4DArgs* a, int splits, hipStream_t s, int tslot = 0) {
     constexpr int BQ = (H_P_NWARPS * 16) / H_GQA;
     dim3 grid(((a->q_len + BQ - 1) / BQ) * splits, a->kv_heads, a->num_seqs);
     hipLaunchKernelGGL((r4d_attn_prefill_kernel<H_P_NWARPS, H_P_TILE, H_HEAD_DIM, H_GQA, H_BLOCK_SIZE,
-                                                H_KVP, H_P_OPT, SPLIT>),
-                       grid, dim3(H_P_NWARPS * 32), 0, s, *a, splits);
+                                                H_KVP, H_P_OPT, SPLIT, 1, 0, 0, FUSED>),
+                       grid, dim3(H_P_NWARPS * 32), 0, s, *a, splits, tslot);
 }
 
 extern "C" int r4d_attn_prefill_h64_gqa4_bf16kv(const R4DArgs* a, hipStream_t s) {
@@ -83,6 +83,17 @@ extern "C" int r4d_attn_prefill_splitkv_h64_gqa4_bf16kv(const R4DArgs* a, hipStr
     const int splits = prefill_splits_h64(a);
     if (splits <= 1) return r4d_attn_prefill_h64_gqa4_bf16kv(a, s);
     if (a->scratch == nullptr) return -5;
+    constexpr int BQ = (H_P_NWARPS * 16) / H_GQA;
+    const int q_blocks = (a->q_len + BQ - 1) / BQ;
+    const int num_tiles = a->num_seqs * a->kv_heads * q_blocks;
+    const int tslot = (r4d_use_fused_comb_prefill() &&
+                       num_tiles <= kR4dFusedMaxTickets && splits <= kR4dFusedPrefillMaxSplits)
+                    ? r4d_fused_ticket_slot(s) : -1;
+    if (tslot >= 0) {
+        prefill_launch_h64<1, 1>(a, splits, s, tslot);
+        CHK();
+        return 0;
+    }
     prefill_launch_h64<1>(a, splits, s);
     CHK();
     const int jobs = a->num_seqs * a->q_len * a->q_heads;
@@ -137,6 +148,24 @@ extern "C" int r4d_attn_decode_h64_gqa4_bf16kv(const R4DArgs* a, hipStream_t s) 
     if (a->scratch == nullptr) return -5;
     const int nw = (rows + 15) / 16;
     const int splits = decode_splits_h64(a);
+    const int num_tiles = a->num_seqs * a->kv_heads;
+    const int tslot = (r4d_use_fused_comb_decode() &&
+                       num_tiles <= kR4dFusedMaxTickets && splits <= kR4dFusedDecodeMaxSplits)
+                    ? r4d_fused_ticket_slot(s) : -1;
+
+    if (tslot >= 0) {
+#define D_LAUNCH_FUSED(NW)                                                                    \
+    hipLaunchKernelGGL((r4d_attn_decode_kernel<NW, H_D_TILE, H_HEAD_DIM, H_GQA, H_BLOCK_SIZE,  \
+                                               H_KVP, H_D_OPT, 0, 1>),                        \
+                       dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * 32), 0, s, *a, splits, tslot)
+        if      (nw == 1) D_LAUNCH_FUSED(1);
+        else if (nw == 2) D_LAUNCH_FUSED(2);
+        else if (nw == 3) D_LAUNCH_FUSED(3);
+        else              D_LAUNCH_FUSED(4);
+#undef D_LAUNCH_FUSED
+        CHK();
+        return 0;
+    }
 
 #define D_LAUNCH(NW)                                                                          \
     hipLaunchKernelGGL((r4d_attn_decode_kernel<NW, H_D_TILE, H_HEAD_DIM, H_GQA, H_BLOCK_SIZE,  \

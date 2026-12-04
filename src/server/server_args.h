@@ -197,6 +197,10 @@ struct ServerArgs {
   int batch = 0;
   int64_t batch_ctx = 32768;
   bool batch_ctx_given = false;
+  // ---- attention kernel mode controls --------------------------------------------------------------
+  // Empty = unset (falls back to R4DX_ATTN_FP8 / R4DX_ATTN_FUSED_COMBINE, or libr4d defaults).
+  std::string attn_fp8;
+  std::string attn_fused_combine;
 };
 
 // Thrown for a malformed/incomplete argument list -- ParseArgs never calls std::exit() itself, so
@@ -223,7 +227,7 @@ inline std::string ServerUsageText(const char* argv0) {
          "[--tp-ar-timeout-ms N] [--tp-ar-nb N] [--tp-ar-nb-large N] [--tp-submit-layers N] "
          "[--tp-max-inflight K] [--pp {1|2}] [--pp-devices B,A] [--pp-split N|auto] [--pp-min-rows N] [--pp-verify] "
          "[--pp-submit-layers N] [--pp-max-inflight K] [--hybrid {on|off}] [--hybrid-ctx N|auto] [--hybrid-reserve-gib X] "
-         "[--batch N] [--batch-ctx N]";
+         "[--batch N] [--batch-ctx N] [--attn-fp8 {off|prefill|all}] [--attn-fused-combine {off|prefill|all}]";
 }
 
 inline std::string NextServerArg(int argc, char** argv, int& i, const char* flag) {
@@ -391,6 +395,8 @@ inline ServerArgs ParseServerArgs(int argc, char** argv) {
     }
     else if (arg == "--batch") a.batch = ServerParseInt("--batch", NextServerArg(argc, argv, i, "--batch"));
     else if (arg == "--batch-ctx") { a.batch_ctx = ServerParseI64("--batch-ctx", NextServerArg(argc, argv, i, "--batch-ctx")); a.batch_ctx_given = true; }
+    else if (arg == "--attn-fp8") a.attn_fp8 = NextServerArg(argc, argv, i, "--attn-fp8");
+    else if (arg == "--attn-fused-combine") a.attn_fused_combine = NextServerArg(argc, argv, i, "--attn-fused-combine");
     else if (arg == "--help" || arg == "-h") throw ServerUsageError("help requested");
     else throw ServerUsageError("unrecognized argument: " + arg);
   }
@@ -413,6 +419,13 @@ inline ServerArgs ParseServerArgs(int argc, char** argv) {
   if (a.max_tokens_default < 0) throw ServerUsageError("--max-tokens-default must be >= 0");
   if (a.max_queue <= 0) throw ServerUsageError("--max-queue must be > 0");
   if (a.layers < -1) throw ServerUsageError("--layers must be >= 0 (or omitted for the full model)");
+  if (!a.attn_fp8.empty() && a.attn_fp8 != "off" && a.attn_fp8 != "prefill" && a.attn_fp8 != "all") {
+    throw ServerUsageError("--attn-fp8 must be 'off', 'prefill', or 'all', got '" + a.attn_fp8 + "'");
+  }
+  if (!a.attn_fused_combine.empty() && a.attn_fused_combine != "off" &&
+      a.attn_fused_combine != "prefill" && a.attn_fused_combine != "all") {
+    throw ServerUsageError("--attn-fused-combine must be 'off', 'prefill', or 'all', got '" + a.attn_fused_combine + "'");
+  }
   if (a.default_top_p < 0.0f || a.default_top_p > 1.0f) throw ServerUsageError("--default-top-p must be in [0, 1]");
   if (a.default_min_p < 0.0f || a.default_min_p > 1.0f) throw ServerUsageError("--default-min-p must be in [0, 1]");
   if (a.default_top_k < 0) throw ServerUsageError("--default-top-k must be >= 0");

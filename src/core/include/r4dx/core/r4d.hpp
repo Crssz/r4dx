@@ -58,6 +58,11 @@ inline AttnVitDims GetAttnVitDims() {
 // the per-layer [kv_heads] descale row num_seqs times before building Args; passing a [kv_heads]
 // buffer as-is (as tests/kernels/test_attn_decode.cpp's num_seqs==1 case does, where the two
 // shapes coincide) reads out-of-bounds/garbage descales for sequences 1..num_seqs-1.
+inline void SetAttnFa4Fp8(int mode)        { r4d_attn_set_fa4_fp8(mode); }
+inline int  GetAttnFa4Fp8()                { return r4d_attn_get_fa4_fp8(); }
+inline void SetAttnFusedCombine(int mode)  { r4d_attn_set_fused_combine(mode); }
+inline int  GetAttnFusedCombine()          { return r4d_attn_get_fused_combine(); }
+
 using Args = R4DArgs;
 
 // The full-attention entry points below serve two geometries, told apart by the call's own head counts: 6 queries per KV

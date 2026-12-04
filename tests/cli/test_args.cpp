@@ -658,6 +658,29 @@ void TestLayoutAutoAndNvfp4Flags() {
   CHECK(threw);
 }
 
+void TestAttnModeFlags() {
+  auto parse = [](std::vector<std::string> extra, r4dx::cli::CliArgs* out) {
+    std::vector<std::string> storage = {"r4dx-cli", "--model", "m.r4dx", "--prompt", "hi"};
+    storage.insert(storage.end(), extra.begin(), extra.end());
+    auto argv = ToArgv(storage);
+    try {
+      *out = r4dx::cli::ParseArgs(static_cast<int>(argv.size()), argv.data());
+    } catch (const r4dx::cli::CliUsageError&) {
+      return false;
+    }
+    return true;
+  };
+  r4dx::cli::CliArgs a;
+  CHECK(parse({}, &a) && a.attn_fp8.empty() && a.attn_fused_combine.empty());
+  for (const char* m : {"off", "prefill", "all"}) {
+    CHECK(parse({"--attn-fp8", m, "--attn-fused-combine", m}, &a));
+    CHECK(a.attn_fp8 == m && a.attn_fused_combine == m);
+  }
+  CHECK(!parse({"--attn-fp8", "invalid"}, &a));
+  CHECK(!parse({"--attn-fused-combine", "on"}, &a));
+  CHECK(!parse({"--attn-fp8"}, &a));
+}
+
 }  // namespace
 
 int main() {
@@ -679,6 +702,7 @@ int main() {
   TestVisionFlags();
   TestImageFlag();
   TestTpFlags();
+  TestAttnModeFlags();
 
   if (g_failures > 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);

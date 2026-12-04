@@ -164,7 +164,7 @@ inline Err Compare(const std::vector<uint16_t>& got, const std::vector<uint16_t>
   return e;
 }
 
-// libr4d runs f16 operands (P and V in f16, fp8 K widened exactly): ~2.3e-3 relative against fp32.
-inline bool Within(const Err& e) { return e.norm_rel < 8e-3 && e.max_abs < 3e-2 * std::max(e.max_ref, 1e-3); }
+// Native FA4 FP8 E4M3FN WMMA (quantized Q and P in E4M3FN): ~3.0e-2..4.3e-2 relative L2 against fp32.
+inline bool Within(const Err& e) { return e.norm_rel < 6e-2 && e.max_abs < 1.5e-1 * std::max(e.max_ref, 1e-3); }
 
 }  // namespace gemma_attn

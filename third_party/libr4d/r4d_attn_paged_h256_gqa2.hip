@@ -37,11 +37,17 @@ using std::max;
 #ifndef W_P_NWARPS
 #define W_P_NWARPS 8
 #endif
-#ifndef W_P_TILE
-#define W_P_TILE   48
+#ifndef W_P_TILE_FP8
+#define W_P_TILE_FP8 32
 #endif
-#ifndef W_P_OPT
-#define W_P_OPT    3955211
+#ifndef W_P_TILE_F16
+#define W_P_TILE_F16 48
+#endif
+#ifndef W_P_OPT_FP8
+#define W_P_OPT_FP8 (3955211 | O_FA4_FP8)
+#endif
+#ifndef W_P_OPT_F16
+#define W_P_OPT_F16 3955211
 #endif
 
 extern "C" int r4d_attn_prefill_h256_gqa2_fp8kv(const R4DArgsW* a, hipStream_t s) {
@@ -50,17 +56,26 @@ extern "C" int r4d_attn_prefill_h256_gqa2_fp8kv(const R4DArgsW* a, hipStream_t s
     if (a->window < 1) return -6;
     constexpr int BQ = (W_P_NWARPS * 16) / W_GQA;
     dim3 grid((a->q_len + BQ - 1) / BQ, a->kv_heads, a->num_seqs);
-    hipLaunchKernelGGL((r4d_attn_prefill_kernel<W_P_NWARPS, W_P_TILE, W_HEAD_DIM, W_GQA, W_BLOCK_SIZE,
-                                                0, W_P_OPT, 0, 1, 1, 1>),
-                       grid, dim3(W_P_NWARPS * 32), 0, s, *a, 1);
+    if (r4d_use_fa4_fp8_prefill()) {
+        hipLaunchKernelGGL((r4d_attn_prefill_kernel<W_P_NWARPS, W_P_TILE_FP8, W_HEAD_DIM, W_GQA, W_BLOCK_SIZE,
+                                                    0, W_P_OPT_FP8, 0, 1, 1, 1>),
+                           grid, dim3(W_P_NWARPS * 32), 0, s, *a, 1);
+    } else {
+        hipLaunchKernelGGL((r4d_attn_prefill_kernel<W_P_NWARPS, W_P_TILE_F16, W_HEAD_DIM, W_GQA, W_BLOCK_SIZE,
+                                                    0, W_P_OPT_F16, 0, 1, 1, 1>),
+                           grid, dim3(W_P_NWARPS * 32), 0, s, *a, 1);
+    }
     CHK();
     return 0;
 }
 
 // ---- decode ----------------------------------------------------------------------------------
 #define W_D_TILE 16
-#ifndef W_D_OPT
-#define W_D_OPT  3430971
+#ifndef W_D_OPT_F16
+#define W_D_OPT_F16 3430971
+#endif
+#ifndef W_D_OPT_FP8
+#define W_D_OPT_FP8 (3430971 | O_FA4_FP8)
 #endif
 
 // The gqa6 split law (r4d_attn_paged_h256_gqa6.hip's decode_splits) fed the WINDOW's context bound:
@@ -84,8 +99,51 @@ static int decode_splits_win(const R4DArgsW* a) {
 extern "C" int64_t r4d_attn_decode_h256_gqa2_scratch_bytes(const R4DArgsW* a) {
     const int splits = decode_splits_win(a);
     const int64_t rows = (int64_t)a->num_seqs * a->q_len * a->q_heads;
-    return (W_D_OPT & 32) ? rows * splits * (int64_t)(a->head_dim * 2 + 8)       // f16 O/l + m + l
-                          : rows * splits * (int64_t)(a->head_dim + 2) * 4L;     // f32 O partials + m + l
+    return (W_D_OPT_F16 & 32) ? rows * splits * (int64_t)(a->head_dim * 2 + 8)       // f16 O/l + m + l
+                              : rows * splits * (int64_t)(a->head_dim + 2) * 4L;     // f32 O partials + m + l
+}
+
+template <int OPT>
+static int decode_win_impl(const R4DArgsW* a, int nw, int splits, hipStream_t s) {
+    const int num_tiles = a->num_seqs * a->kv_heads;
+    const int tslot = (r4d_use_fused_comb_decode() &&
+                       num_tiles <= kR4dFusedMaxTickets && splits <= kR4dFusedDecodeMaxSplits)
+                    ? r4d_fused_ticket_slot(s) : -1;
+
+    if (tslot >= 0) {
+#define D_LAUNCH_FUSED(NW)                                                                    \
+    hipLaunchKernelGGL((r4d_attn_decode_kernel<NW, W_D_TILE, W_HEAD_DIM, W_GQA, W_BLOCK_SIZE,  \
+                                               0, OPT, 1, 1>),                                \
+                       dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * 32), 0, s, *a, splits, tslot)
+        if      (nw == 1) D_LAUNCH_FUSED(1);
+        else if (nw == 2) D_LAUNCH_FUSED(2);
+        else if (nw == 3) D_LAUNCH_FUSED(3);
+        else              D_LAUNCH_FUSED(4);
+#undef D_LAUNCH_FUSED
+        CHK();
+        return 0;
+    }
+
+#define D_LAUNCH(NW)                                                                          \
+    hipLaunchKernelGGL((r4d_attn_decode_kernel<NW, W_D_TILE, W_HEAD_DIM, W_GQA, W_BLOCK_SIZE,  \
+                                               0, OPT, 1>),                                   \
+                       dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * 32), 0, s, *a, splits)
+    if      (nw == 1) D_LAUNCH(1);
+    else if (nw == 2) D_LAUNCH(2);
+    else if (nw == 3) D_LAUNCH(3);
+    else              D_LAUNCH(4);
+#undef D_LAUNCH
+    CHK();
+
+    const int jobs = a->num_seqs * a->q_len * a->q_heads;
+    if (OPT & 32)
+        hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<W_HEAD_DIM, 4, 1, 1>), dim3(jobs),
+                           dim3(256), splits * sizeof(float), s, *a, splits, W_D_TILE);
+    else
+        hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<W_HEAD_DIM, 4, 0, 1>), dim3(jobs),
+                           dim3(256), splits * sizeof(float), s, *a, splits, W_D_TILE);
+    CHK();
+    return 0;
 }
 
 extern "C" int r4d_attn_decode_h256_gqa2_fp8kv(const R4DArgsW* a, hipStream_t s) {
@@ -97,25 +155,6 @@ extern "C" int r4d_attn_decode_h256_gqa2_fp8kv(const R4DArgsW* a, hipStream_t s)
     if (a->scratch == nullptr) return -5;
     const int nw = (rows + 15) / 16;            // gqa-aligned height; no dead m-tiles issued
     const int splits = decode_splits_win(a);
-
-#define D_LAUNCH(NW)                                                                          \
-    hipLaunchKernelGGL((r4d_attn_decode_kernel<NW, W_D_TILE, W_HEAD_DIM, W_GQA, W_BLOCK_SIZE,  \
-                                               0, W_D_OPT, 1>),                               \
-                       dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * 32), 0, s, *a, splits)
-    if      (nw == 1) D_LAUNCH(1);
-    else if (nw == 2) D_LAUNCH(2);
-    else if (nw == 3) D_LAUNCH(3);
-    else              D_LAUNCH(4);
-#undef D_LAUNCH
-    CHK();
-
-    const int jobs = a->num_seqs * a->q_len * a->q_heads;
-    if (W_D_OPT & 32)
-        hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<W_HEAD_DIM, 4, 1, 1>), dim3(jobs),
-                           dim3(256), splits * sizeof(float), s, *a, splits, W_D_TILE);
-    else
-        hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<W_HEAD_DIM, 4, 0, 1>), dim3(jobs),
-                           dim3(256), splits * sizeof(float), s, *a, splits, W_D_TILE);
-    CHK();
-    return 0;
+    return r4d_use_fa4_fp8_decode() ? decode_win_impl<W_D_OPT_FP8>(a, nw, splits, s)
+                                    : decode_win_impl<W_D_OPT_F16>(a, nw, splits, s);
 }

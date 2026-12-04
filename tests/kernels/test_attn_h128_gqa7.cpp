@@ -139,8 +139,10 @@ Err Compare(const std::vector<uint16_t>& got, const std::vector<uint16_t>& want)
   }
   return {std::sqrt(num / std::max(den, 1e-30)), mx};
 }
-// bf16 output, f16 P operands, fp32 accumulation: a few bf16 ulps of the reference in rel L2.
-bool Within(const Err& e) { return e.norm_rel < 1.5e-2 && e.max_abs < 0.06; }
+// bf16kv uses F16 WMMA (< 1.5e-2); fp8kv uses native FA4 FP8 E4M3FN WMMA (Q and P in E4M3FN, ~2.5e-2..5.4e-2).
+bool Within(const Err& e) {
+  return g_fp8 ? (e.norm_rel < 7e-2 && e.max_abs < 0.50) : (e.norm_rel < 1.5e-2 && e.max_abs < 0.06);
+}
 
 enum class Mode { kDecode, kPrefill, kSplit };
 

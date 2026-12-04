@@ -32,6 +32,7 @@
 #include "mtp_round.hpp"
 #include "pp_model.h"  // r4dx::model::PpModel::StatsLine (--stats with --pp 2, docs/pp-prefill.md)
 #include "preprocess.h"  // src/vision: ImageProcessorConfig (docs/vision.md "Large images")
+#include "r4dx/core/r4d.hpp"
 #include "r4dx/kernels/sampler.hpp"
 #include "text_model.h"  // r4dx::model::TextModel / LoadTextModel (docs/tp.md 2.8)
 #include "tokenizer.h"
@@ -465,6 +466,11 @@ int RunMain(int argc, char** argv) {
         std::fprintf(stderr, "%s\n%s\n", e.what(), CliUsageText(argv[0]).c_str());
         return 2;
     }
+    auto attn_mode_val = [](const std::string& m) {
+        return (m == "off") ? R4D_ATTN_MODE_OFF : ((m == "prefill") ? R4D_ATTN_MODE_PREFILL : R4D_ATTN_MODE_ALL);
+    };
+    if (!args.attn_fp8.empty()) r4dx::core::r4d::SetAttnFa4Fp8(attn_mode_val(args.attn_fp8));
+    if (!args.attn_fused_combine.empty()) r4dx::core::r4d::SetAttnFusedCombine(attn_mode_val(args.attn_fused_combine));
 
     r4dx::model::ModelOptions opts;
     opts.container_path = args.model_path;

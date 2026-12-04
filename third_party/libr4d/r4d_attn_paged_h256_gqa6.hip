@@ -44,24 +44,35 @@ extern "C" void r4d_attn_dims(int* head_dim, int* gqa, int* block_size, int* max
 }
 
 // ---- prefill ---------------------------------------------------------------------------------
-// LDS, head_dim 256, 16-bit K and V: sK = TILE*264*2, sV = 256*(TILE+8)*2. bf16 KV at TILE 64
-// would need 68096 B > 65536, so the geometry stops at 48.
-#define P_NWARPS 24
-#define P_TILE   48
-#define P_OPT    3955211
+// FA4 native FP8 E4M3FN prefill: 12 warps x 16 rows / gqa 6 = 32 query rows per workgroup, TILE 32.
+// F16 fallback (R4DX_ATTN_FP8=off): 24 warps = 64 query rows per workgroup, TILE 48 (54016 B LDS).
+#define P_NWARPS_FP8 12
+#define P_TILE_FP8   32
+#define P_OPT_FP8    (3955211 | O_FA4_FP8)
 
-// KVP: 0 = fp8 e4m3 cache (the only one instantiated here), 1 = bf16 cache.
+#define P_NWARPS_F16 24
+#define P_TILE_F16   48
+#define P_OPT_F16    3955211
+
+template <int KVP, int NW, int TL, int OPT>
+static int prefill_launch_cfg(const R4DArgs* a, hipStream_t s) {
+    constexpr int BQ = (NW * 16) / A_GQA;
+    dim3 grid((a->q_len + BQ - 1) / BQ, a->kv_heads, a->num_seqs);
+    hipLaunchKernelGGL((r4d_attn_prefill_kernel<NW, TL, A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, KVP, OPT, 0>),
+                       grid, dim3(NW * 32), 0, s, *a, 1);
+    CHK();
+    return 0;
+}
+
+// KVP: 0 = fp8 e4m3 cache, 1 = bf16 cache.
 template <int KVP>
 static int prefill_launch(const R4DArgs* a, hipStream_t s) {
     if (a->head_dim != A_HEAD_DIM || a->block_size != A_BLOCK_SIZE) return -1;
     if (a->q_heads / a->kv_heads != A_GQA) return -2;
-    constexpr int BQ = (P_NWARPS * 16) / A_GQA;
-    dim3 grid((a->q_len + BQ - 1) / BQ, a->kv_heads, a->num_seqs);
-    hipLaunchKernelGGL((r4d_attn_prefill_kernel<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA, A_BLOCK_SIZE,
-                                                KVP, P_OPT, 0>),
-                       grid, dim3(P_NWARPS * 32), 0, s, *a, 1);
-    CHK();
-    return 0;
+    if (!KVP && r4d_use_fa4_fp8_prefill()) {
+        return prefill_launch_cfg<KVP, P_NWARPS_FP8, P_TILE_FP8, P_OPT_FP8>(a, s);
+    }
+    return prefill_launch_cfg<KVP, P_NWARPS_F16, P_TILE_F16, P_OPT_F16>(a, s);
 }
 
 extern "C" int r4d_attn_prefill_h256_gqa6_fp8kv(const R4DArgs* a, hipStream_t s) {
@@ -69,26 +80,13 @@ extern "C" int r4d_attn_prefill_h256_gqa6_fp8kv(const R4DArgs* a, hipStream_t s)
 }
 
 // ---- exact-wide prefill ----------------------------------------------------------------------
-// The SAME per-row arithmetic as prefill_launch, spread over more workgroups, so the output is bit
-// for bit the plain launch's:
-//   - NW < P_NWARPS: fewer warps per workgroup, i.e. q-blocks of NW*16/6 rows. A wave's 16 rows
-//     are the same rows as in the 24-warp kernel (BLOCK_Q divides 64 exactly), so the wave-uniform
-//     lazy-max decisions are the same; tiles past a smaller block's causal limit are fully masked,
-//     and adding the exact 0 they contribute changes nothing.
-//   - DS > 1 (DSPLIT): DS workgroups per q-block, each the full QK and softmax (the same m_ref
-//     sequence, the same f16 P, the same row sum) and the PV matmul for 1/DS of the head's output
-//     columns, staging only that slice of V. A d-tile's accumulator never reads another d-tile.
-// The price is redundancy: every workgroup of a q-block recomputes QK and restages K. That caps the
-// speedup well below split-KV's.
-// a->splits picks the geometry for measurement (NW*10 + DS, e.g. 124 = 12 warps, 4 slices);
-// 0 = the default. fp8 cache only (its V stages in 4 d-groups of 64, so DS <= 4).
-template <int NW, int DS, int TL = P_TILE>
+template <int NW, int DS, int TL, int OPT>
 static int prefill_exact_launch_g(const R4DArgs* a, hipStream_t s) {
     constexpr int BQ = (NW * 16) / A_GQA;
     static_assert(BQ * A_GQA == NW * 16 && 64 % BQ == 0, "q-blocks must tile the 24-warp block");
     dim3 grid(((a->q_len + BQ - 1) / BQ) * DS, a->kv_heads, a->num_seqs);
     hipLaunchKernelGGL((r4d_attn_prefill_kernel<NW, TL, A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, 0,
-                                                P_OPT, 0, DS>),
+                                                OPT, 0, DS>),
                        grid, dim3(NW * 32), 0, s, *a, 1);
     CHK();
     return 0;
@@ -97,36 +95,31 @@ static int prefill_exact_launch_g(const R4DArgs* a, hipStream_t s) {
 extern "C" int r4d_attn_prefill_exact_h256_gqa6_fp8kv(const R4DArgs* a, hipStream_t s) {
     if (a->head_dim != A_HEAD_DIM || a->block_size != A_BLOCK_SIZE) return -1;
     if (a->q_heads / a->kv_heads != A_GQA) return -2;
+    const bool fp8 = r4d_use_fa4_fp8_prefill();
+#define EXACT_SW(NW, DS) (fp8 ? prefill_exact_launch_g<NW, DS, P_TILE_FP8, P_OPT_FP8>(a, s) \
+                              : prefill_exact_launch_g<NW, DS, P_TILE_F16, P_OPT_F16>(a, s))
+#define EXACT_96(NW, DS) (fp8 ? prefill_exact_launch_g<NW, DS, 96, P_OPT_FP8>(a, s) \
+                              : prefill_exact_launch_g<NW, DS, 96, P_OPT_F16>(a, s))
     switch (a->splits) {
         case 1:   return prefill_launch<0>(a, s);
-        case 242: return prefill_exact_launch_g<24, 2>(a, s);
-        case 244: return prefill_exact_launch_g<24, 4>(a, s);
-        case 121: return prefill_exact_launch_g<12, 1>(a, s);
-        case 122: return prefill_exact_launch_g<12, 2>(a, s);
-        // 12 warps (32-row q-blocks) x 4 d-slices: 32 workgroups per 64-row chunk at 4 KV heads.
-        // Measured (gfx1201, q_len 64): 2.6x at 8k, 2.2x at 32k, 2.0x at 123k over the plain
-        // launch, 2.2x at 2 KV heads (a TP=2 rank).
-        case 124: return prefill_exact_launch_g<12, 4>(a, s);
-        case 62:  return prefill_exact_launch_g<6, 2>(a, s);
-        case 64:  return prefill_exact_launch_g<6, 4>(a, s);
-        // 96-key tiles (the lazy-max check stays per 16-key m-tile, so the bits do not move): half
-        // the barriers per key. The default: 124 with 96-key tiles, 10-20% faster than 124 at depth
-        // (sK 50.7 KB + the 1/4 V slice 13.3 KB fit the 64 KB LDS).
+        case 242: return EXACT_SW(24, 2);
+        case 244: return EXACT_SW(24, 4);
+        case 121: return EXACT_SW(12, 1);
+        case 122: return EXACT_SW(12, 2);
+        case 124: return EXACT_SW(12, 4);
+        case 62:  return EXACT_SW(6, 2);
+        case 64:  return EXACT_SW(6, 4);
         case 0:
-        case 1124: return prefill_exact_launch_g<12, 4, 96>(a, s);
-        case 1244: return prefill_exact_launch_g<24, 4, 96>(a, s);
-        case 1064: return prefill_exact_launch_g<6, 4, 96>(a, s);
+        case 1124: return EXACT_96(12, 4);
+        case 1244: return EXACT_96(24, 4);
+        case 1064: return EXACT_96(6, 4);
         default:  return -3;
     }
+#undef EXACT_SW
+#undef EXACT_96
 }
 
 // ---- split-KV prefill ------------------------------------------------------------------------
-// The prefill kernel with its KV tile range cut into a->splits segments, then the decode path's
-// fp32 merge (r4d_attn_splitkv_combine_kernel, PF16=0, fixed segment order). splits <= 1 is the
-// plain prefill launch above -- the same kernel instantiation, so the same bits -- and needs no
-// scratch. The split count is the CALLER's (a->splits, no law here): it decides where the result
-// changes, and a caller that wants short prompts to stay bit-identical to the unsplit kernel must be
-// the one that says where "short" ends.
 #define P_MAX_SPLITS 64
 
 static int prefill_splits(const R4DArgs* a) {
@@ -140,6 +133,33 @@ extern "C" int64_t r4d_attn_prefill_splitkv_h256_gqa6_scratch_bytes(const R4DArg
     return rows * splits * (int64_t)(a->head_dim + 2) * 4;    // f32 O partials + m + l
 }
 
+template <int KVP, int NW, int TL, int OPT>
+static int prefill_splitkv_impl(const R4DArgs* a, int splits, hipStream_t s) {
+    constexpr int BQ = (NW * 16) / A_GQA;
+    const int q_blocks = (a->q_len + BQ - 1) / BQ;
+    const int num_tiles = a->num_seqs * a->kv_heads * q_blocks;
+    dim3 grid(q_blocks * splits, a->kv_heads, a->num_seqs);
+    const int tslot = (r4d_use_fused_comb_prefill() &&
+                       num_tiles <= kR4dFusedMaxTickets && splits <= kR4dFusedPrefillMaxSplits)
+                    ? r4d_fused_ticket_slot(s) : -1;
+    if (tslot >= 0) {
+        hipLaunchKernelGGL((r4d_attn_prefill_kernel<NW, TL, A_HEAD_DIM, A_GQA, A_BLOCK_SIZE,
+                                                    KVP, OPT, 1, 1, 0, 0, 1>),
+                           grid, dim3(NW * 32), 0, s, *a, splits, tslot);
+        CHK();
+        return 0;
+    }
+    hipLaunchKernelGGL((r4d_attn_prefill_kernel<NW, TL, A_HEAD_DIM, A_GQA, A_BLOCK_SIZE,
+                                                KVP, OPT, 1>),
+                       grid, dim3(NW * 32), 0, s, *a, splits);
+    CHK();
+    const int jobs = a->num_seqs * a->q_len * a->q_heads;
+    hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<A_HEAD_DIM, 4, 0>), dim3(jobs),
+                       dim3(256), splits * sizeof(float), s, *a, splits, TL);
+    CHK();
+    return 0;
+}
+
 template <int KVP>
 static int prefill_splitkv_launch(const R4DArgs* a, hipStream_t s) {
     const int splits = prefill_splits(a);
@@ -147,17 +167,10 @@ static int prefill_splitkv_launch(const R4DArgs* a, hipStream_t s) {
     if (a->head_dim != A_HEAD_DIM || a->block_size != A_BLOCK_SIZE) return -1;
     if (a->q_heads / a->kv_heads != A_GQA) return -2;
     if (a->scratch == nullptr) return -5;
-    constexpr int BQ = (P_NWARPS * 16) / A_GQA;
-    dim3 grid(((a->q_len + BQ - 1) / BQ) * splits, a->kv_heads, a->num_seqs);
-    hipLaunchKernelGGL((r4d_attn_prefill_kernel<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA, A_BLOCK_SIZE,
-                                                KVP, P_OPT, 1>),
-                       grid, dim3(P_NWARPS * 32), 0, s, *a, splits);
-    CHK();
-    const int jobs = a->num_seqs * a->q_len * a->q_heads;
-    hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<A_HEAD_DIM, 4, 0>), dim3(jobs),
-                       dim3(256), splits * sizeof(float), s, *a, splits, P_TILE);
-    CHK();
-    return 0;
+    if (!KVP && r4d_use_fa4_fp8_prefill()) {
+        return prefill_splitkv_impl<KVP, P_NWARPS_FP8, P_TILE_FP8, P_OPT_FP8>(a, splits, s);
+    }
+    return prefill_splitkv_impl<KVP, P_NWARPS_F16, P_TILE_F16, P_OPT_F16>(a, splits, s);
 }
 
 extern "C" int r4d_attn_prefill_splitkv_h256_gqa6_fp8kv(const R4DArgs* a, hipStream_t s) {
@@ -165,18 +178,10 @@ extern "C" int r4d_attn_prefill_splitkv_h256_gqa6_fp8kv(const R4DArgs* a, hipStr
 }
 
 // ---- decode ----------------------------------------------------------------------------------
-#define D_TILE 16
-#define D_OPT  3430971
+#define D_TILE    16
+#define D_OPT_F16 3430971
+#define D_OPT_FP8 (3430971 | O_FA4_FP8)
 
-// Split law. The first version, splits ~ 16*cbrt(tiles/programs), OVERSHOOTS: at 256K/TILE16 it
-// asks for 322 and clamps to 256, where a sweep of {32,64,128,256} put the argmin at 64 at EVERY
-// depth (0.985 ms vs 1.112 at the law's 256, 256K/bf16 KV). Extra splits do not buy parallelism
-// once the device is full -- they buy partial-buffer traffic, which is written and read back.
-//
-// So the law is a machine-fill target divided by the grid units that are NOT segments, snapped
-// down to an instantiated power of two, then clamped so segments never get thinner than 2 tiles.
-// The argmin is depth-invariant, which is why there is no context term: only the thin-segment
-// clamp depends on length.
 static int decode_splits(const R4DArgs* a) {
     if (a->splits > 0) return a->splits;
     const int tiles = (a->max_ctx + D_TILE - 1) / D_TILE;
@@ -191,13 +196,54 @@ static int decode_splits(const R4DArgs* a) {
     return s;
 }
 
-// Same for both cache dtypes: the split law does not read the dtype, and the partials are f16
-// either way (opt bit 32).
 extern "C" int64_t r4d_attn_decode_h256_gqa6_scratch_bytes(const R4DArgs* a) {
     const int  splits = decode_splits(a);
     const int64_t rows = (int64_t)a->num_seqs * a->q_len * a->q_heads;
-    return (D_OPT & 32) ? rows * splits * (int64_t)(a->head_dim * 2 + 8)       // f16 O/l + m + l
-                        : rows * splits * (int64_t)(a->head_dim + 2) * 4L;     // f32 O partials + m + l
+    return (D_OPT_F16 & 32) ? rows * splits * (int64_t)(a->head_dim * 2 + 8)       // f16 O/l + m + l
+                            : rows * splits * (int64_t)(a->head_dim + 2) * 4L;     // f32 O partials + m + l
+}
+
+template <int KVP, int OPT>
+static int decode_impl(const R4DArgs* a, int nw, int splits, hipStream_t s) {
+    const int num_tiles = a->num_seqs * a->kv_heads;
+    const int tslot = (r4d_use_fused_comb_decode() &&
+                       num_tiles <= kR4dFusedMaxTickets && splits <= kR4dFusedDecodeMaxSplits)
+                    ? r4d_fused_ticket_slot(s) : -1;
+
+    if (tslot >= 0) {
+#define D_LAUNCH_FUSED(NW)                                                                    \
+    hipLaunchKernelGGL((r4d_attn_decode_kernel<NW, D_TILE, A_HEAD_DIM, A_GQA, A_BLOCK_SIZE,    \
+                                               KVP, OPT, 0, 1>),                              \
+                       dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * 32), 0, s, *a, splits, tslot)
+        if      (nw == 1) D_LAUNCH_FUSED(1);
+        else if (nw == 2) D_LAUNCH_FUSED(2);
+        else if (nw == 3) D_LAUNCH_FUSED(3);
+        else              D_LAUNCH_FUSED(4);
+#undef D_LAUNCH_FUSED
+        CHK();
+        return 0;
+    }
+
+#define D_LAUNCH(NW)                                                                          \
+    hipLaunchKernelGGL((r4d_attn_decode_kernel<NW, D_TILE, A_HEAD_DIM, A_GQA, A_BLOCK_SIZE,    \
+                                               KVP, OPT>),                                    \
+                       dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * 32), 0, s, *a, splits)
+    if      (nw == 1) D_LAUNCH(1);
+    else if (nw == 2) D_LAUNCH(2);
+    else if (nw == 3) D_LAUNCH(3);
+    else              D_LAUNCH(4);
+#undef D_LAUNCH
+    CHK();
+
+    const int jobs3 = a->num_seqs * a->q_len * a->q_heads;
+    if (OPT & 32)
+        hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<A_HEAD_DIM, 4, 1>), dim3(jobs3),
+                           dim3(256), splits * sizeof(float), s, *a, splits, D_TILE);
+    else
+        hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<A_HEAD_DIM, 4, 0>), dim3(jobs3),
+                           dim3(256), splits * sizeof(float), s, *a, splits, D_TILE);
+    CHK();
+    return 0;
 }
 
 template <int KVP>
@@ -208,27 +254,8 @@ static int decode_launch(const R4DArgs* a, hipStream_t s) {
     if (rows > A_MAX_DECODE_ROWS) return -4;    // verify width <= 10 at gqa 6
     const int nw = (rows + 15) / 16;            // gqa-aligned height; no dead m-tiles issued
     const int splits = decode_splits(a);
-
-#define D_LAUNCH(NW)                                                                          \
-    hipLaunchKernelGGL((r4d_attn_decode_kernel<NW, D_TILE, A_HEAD_DIM, A_GQA, A_BLOCK_SIZE,    \
-                                               KVP, D_OPT>),                                  \
-                       dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * 32), 0, s, *a, splits)
-    if      (nw == 1) D_LAUNCH(1);
-    else if (nw == 2) D_LAUNCH(2);
-    else if (nw == 3) D_LAUNCH(3);
-    else              D_LAUNCH(4);
-#undef D_LAUNCH
-    CHK();
-
-    const int jobs3 = a->num_seqs * a->q_len * a->q_heads;
-    if (D_OPT & 32)
-        hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<A_HEAD_DIM, 4, 1>), dim3(jobs3),
-                           dim3(256), splits * sizeof(float), s, *a, splits, D_TILE);
-    else
-        hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<A_HEAD_DIM, 4, 0>), dim3(jobs3),
-                           dim3(256), splits * sizeof(float), s, *a, splits, D_TILE);
-    CHK();
-    return 0;
+    if (!KVP && r4d_use_fa4_fp8_decode()) return decode_impl<KVP, D_OPT_FP8>(a, nw, splits, s);
+    return decode_impl<KVP, D_OPT_F16>(a, nw, splits, s);
 }
 
 extern "C" int r4d_attn_decode_h256_gqa6_fp8kv(const R4DArgs* a, hipStream_t s) {

@@ -1,4 +1,5 @@
 #include "qwen4moe_local_text_model.h"
+#include "qwen4moe_tp_model.h"
 
 #include <stdexcept>
 #include <string>
@@ -88,10 +89,10 @@ Qwen4MoeModelOptions MakeQwen4MoeModelOptions(const ModelOptions& opts) {
 }
 
 std::unique_ptr<TextModel> LoadQwen4MoeTextModel(const ModelOptions& opts, const TpOptions& tp) {
+  if (tp.world == 2) return Qwen4MoeTpModel::Load(opts, tp);
   if (tp.world != 1) {
     throw std::invalid_argument("LoadTextModel: --tp " + std::to_string(tp.world) +
-                                " is not supported for qwen4_moe: its two cards are a layer split inside the model, "
-                                "not tensor parallelism");
+                                " is not supported for qwen4_moe (only --tp 1 and --tp 2 are supported)");
   }
   const TpOptions d;
   if (tp.mode != d.mode || !tp.devices.empty() || tp.noop_rank != d.noop_rank || tp.ar_timeout_ms != d.ar_timeout_ms ||

@@ -125,6 +125,11 @@ struct Qwen4MoeLoadOptions {
   int64_t layer_last = -1;
   bool load_embed = false;  // text.embed_tokens into pinned host memory
   bool load_head = false;   // text.hc_final + lm_head onto the device
+  // Tensor parallelism (--tp 2, qwen4moe_container_tp.cpp): tp_world > 1 loads rank `tp_rank`'s shard of every tensor.
+  int tp_world = 1;
+  int tp_rank = 0;
+  // Optional pre-loaded pinned copy of text.embed_tokens (owned by the facade so --tp 2 does not duplicate it across ranks).
+  std::shared_ptr<const core::PinnedBuffer<uint16_t>> shared_embed_host;
 };
 
 class Qwen4MoeContainer {
@@ -135,14 +140,17 @@ class Qwen4MoeContainer {
   static Qwen4MoeContainerInfo Inspect(const std::string& path, std::optional<Layout> body = std::nullopt,
                                        std::optional<Layout> head = std::nullopt);
 
-  // Inspect(), then the upload of the requested range onto `o.device`.
+  // Inspect(), then the upload of the requested range onto `o.device` (dispatches to LoadShard when o.tp_world > 1).
   static Qwen4MoeContainer Load(const std::string& path, const Qwen4MoeLoadOptions& o = Qwen4MoeLoadOptions());
+  static std::shared_ptr<const core::PinnedBuffer<uint16_t>> LoadEmbeddingHost(const std::string& path);
+  static Qwen4MoeContainer LoadShard(const std::string& path, const Qwen4MoeLoadOptions& o);
 
   Qwen4MoeContainer(Qwen4MoeContainer&&) = default;
   Qwen4MoeContainer& operator=(Qwen4MoeContainer&&) = default;
 
   const Qwen4MoeContainerInfo& Info() const { return info_; }
-  const Qwen4MoeConfig& Config() const { return info_.config; }
+  const Qwen4MoeConfig& Config() const { return local_config_; }  // the rank's sharded geometry when tp_world > 1
+  const Qwen4MoeConfig& GlobalConfig() const { return info_.config; }
   const ModelConfig& GenericConfig() const { return info_.model_config; }
   const std::string& ModelId() const { return info_.model_id; }
   int Device() const { return device_; }
@@ -179,6 +187,7 @@ class Qwen4MoeContainer {
   void AssignTrellisTickets();
 
   Qwen4MoeContainerInfo info_;
+  Qwen4MoeConfig local_config_;  // GLOBAL for TP=1, Qwen4MoeConfig::Shard(...) for TP=2
   int device_ = -1;
   int64_t first_layer_ = 0;
   std::vector<qwen4moe::LayerWeights> layers_;

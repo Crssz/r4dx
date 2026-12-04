@@ -245,7 +245,9 @@ void TestQwen4MoeFlags() {
   Qwen4MoeFlags f;
   CHECK(CheckQwen4MoeFlags(f).empty());
   f.tp = 2;
-  CHECK(CheckQwen4MoeFlags(f).find("--tp 2") != std::string::npos);
+  CHECK(CheckQwen4MoeFlags(f).empty());
+  f.tp = 4;
+  CHECK(CheckQwen4MoeFlags(f).find("--tp 4") != std::string::npos);
   f = Qwen4MoeFlags{};
   f.pp = 2;
   CHECK(CheckQwen4MoeFlags(f).find("--pp 2") != std::string::npos);
@@ -266,13 +268,13 @@ void TestQwen4MoeFlags() {
   f.vision_on = true;
   CHECK(CheckQwen4MoeFlags(f).find("--vision on") != std::string::npos);
   // every refused flag is named in the one message
-  f.tp = 2;
+  f.tp = 4;
   f.pp = 2;
   f.mtp = 1;
   f.dflash = true;
   f.images = true;
   const std::string all = CheckQwen4MoeFlags(f);
-  for (const char* want : {"--tp 2", "--pp 2", "--mtp 1", "--dflash", "--vision on", "--image"}) {
+  for (const char* want : {"--tp 4", "--pp 2", "--mtp 1", "--dflash", "--vision on", "--image"}) {
     CHECK(all.find(want) != std::string::npos);
   }
 

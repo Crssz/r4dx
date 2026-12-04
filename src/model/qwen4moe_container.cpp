@@ -577,9 +577,11 @@ void LoadExpertClass(const SafetensorsReader& r, const LinearLoadMeta& meta, Lay
 }  // namespace
 
 Qwen4MoeContainer Qwen4MoeContainer::Load(const std::string& path, const Qwen4MoeLoadOptions& o) {
+  if (o.tp_world > 1) return LoadShard(path, o);
   const core::DirectLoadScope direct_load;  // docs/direct-storage.md
   Qwen4MoeContainer c;
   c.info_ = Inspect(path, o.layout, o.lm_head_layout);
+  c.local_config_ = c.info_.config;
   const Qwen4MoeConfig& cfg = c.info_.config;
   const int64_t last = o.layer_last < 0 ? c.info_.layers_present : o.layer_last;
   if (o.layer_first < 0 || o.layer_first > last || last > c.info_.layers_present) {
@@ -683,9 +685,17 @@ Qwen4MoeContainer Qwen4MoeContainer::Load(const std::string& path, const Qwen4Mo
   }
   if (o.load_embed) {
     const int64_t n = ElemCountBySize(reader, "text.embed_tokens", 2);
-    auto buf = std::make_shared<core::PinnedBuffer<uint16_t>>(static_cast<size_t>(n), hipHostMallocPortable);
-    std::memcpy(buf->data(), reader.Data("text.embed_tokens"), static_cast<size_t>(n) * 2);
-    c.embed_host_ = std::move(buf);
+    if (o.shared_embed_host) {
+      if (o.shared_embed_host->size() != static_cast<size_t>(n)) {
+        throw std::invalid_argument(kWho + "shared_embed_host holds " + std::to_string(o.shared_embed_host->size()) +
+                                    " elements, text.embed_tokens has " + std::to_string(n));
+      }
+      c.embed_host_ = o.shared_embed_host;
+    } else {
+      auto buf = std::make_shared<core::PinnedBuffer<uint16_t>>(static_cast<size_t>(n), hipHostMallocPortable);
+      std::memcpy(buf->data(), reader.Data("text.embed_tokens"), static_cast<size_t>(n) * 2);
+      c.embed_host_ = std::move(buf);
+    }
   }
   if (fallbacks > 0) {
     std::fprintf(stderr, "r4dx: %d linear(s) in %s do not carry the requested layout and were loaded as bf16\n",

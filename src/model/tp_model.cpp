@@ -1294,10 +1294,6 @@ std::unique_ptr<TextModel> LoadTextModel(const ModelOptions& opts, const TpOptio
       throw std::invalid_argument("LoadTextModel: --pp 2 does not support qwen4_moe (it splits its layers over the two "
                                   "cards itself; R4DX_Q4_DEVICES / R4DX_Q4_SPLIT)");
     }
-    if (tp.world != 1) {
-      throw std::invalid_argument("LoadTextModel: --tp " + std::to_string(tp.world) +
-                                  " does not support qwen4_moe (it splits its layers over the two cards itself)");
-    }
     return LoadQwen4MoeTextModel(opts, tp);
   }
   if (arch == Arch::kQwen35Moe) {

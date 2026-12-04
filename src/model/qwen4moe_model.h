@@ -39,10 +39,12 @@
 #include "qwen4moe_stage.h"
 #include "quant_linear.h"
 #include "r4dx/core/pinned_buffer.hpp"
+#include "r4dx/core/tp_comm.hpp"
 #include "r4dx/kernels/sampler.hpp"
 #include "r4dx/model/qwen4moe/ngram_ids.h"
 #include "r4dx/model/qwen4moe/ngram_reader.h"
 #include "r4dx/model/qwen4moe/ngram_sidecar.h"
+#include "tp/tp_submit.h"
 namespace r4dx::model {
 
 struct Qwen4MoeModelOptions {
@@ -62,6 +64,15 @@ struct Qwen4MoeModelOptions {
   // GDN layers prefill through the recurrent decode kernels, one token at a time, instead of libr4d's chunked scan: the slow
   // reference path (see Qwen4MoeGdnCall::prefill_recurrent). Also on when R4DX_Q4_GDN_PREFILL=recurrent.
   bool gdn_prefill_recurrent = false;
+
+  // ---- tensor parallelism (--tp 2; qwen4moe_tp_model.h drives one of these per rank) --------------------------------------
+  int tp_world = 1;
+  int tp_rank = 0;
+  int tp_device = -1;
+  core::TpComm* tp_comm = nullptr;
+  std::shared_ptr<const core::PinnedBuffer<uint16_t>> shared_embed_host;
+  int tp_submit_layers = 0;
+  int tp_max_inflight_units = 0;
 };
 
 class Qwen4MoeModel {
@@ -76,7 +87,12 @@ class Qwen4MoeModel {
   Qwen4MoeModel(const Qwen4MoeModel&) = delete;
   Qwen4MoeModel& operator=(const Qwen4MoeModel&) = delete;
 
-  const Qwen4MoeConfig& Config() const { return cfg_; }
+  const Qwen4MoeConfig& Config() const { return cfg_; }  // the rank-local config under TP
+  const Qwen4MoeConfig& GlobalConfig() const { return global_cfg_; }
+  bool IsTp() const { return opt_.tp_world > 1; }
+  static constexpr int64_t WarmupPositions() { return kChunkRows; }
+  void TpWarmup();
+  tp::SubmitBounder::Stats TpSubmitStats() const;
   const ModelConfig& GenericConfig() const { return generic_config_; }
   const std::string& ModelId() const { return model_id_; }
   int NumStages() const { return static_cast<int>(stages_.size()); }
@@ -159,6 +175,7 @@ class Qwen4MoeModel {
 
   Qwen4MoeModelOptions opt_;
   Qwen4MoeConfig cfg_;
+  Qwen4MoeConfig global_cfg_;
   ModelConfig generic_config_;
   std::string model_id_;
   int64_t split_ = 0;

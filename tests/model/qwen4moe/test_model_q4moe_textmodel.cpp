@@ -5,7 +5,7 @@
 //     Vram / capabilities describe the model, and whose Prefill / DecodeStep / DecodeStepGreedy / DecodeStepSampled /
 //     Save / Restore / Reset behave like the underlying Qwen4MoeModel (bit-identical logits);
 //   * MTP, DFlash, vision and the step profilers throw std::runtime_error naming the feature;
-//   * the requests this arch refuses (--tp 2, --pp 2, MTP, a drafter, --vision on, a partial layer load) are refused before
+//   * the requests this arch refuses (--tp 4, --pp 2, MTP, a drafter, --vision on, a partial layer load) are refused before
 //     any weight loads, with a message that names the request.
 #include <hip/hip_runtime.h>
 
@@ -87,8 +87,8 @@ int RunTest() {
   // ---- refusals (no weight is loaded) -----------------------------------------------------------------------------------
   {
     TpOptions tp;
-    tp.world = 2;
-    Check(ThrowsWith<std::invalid_argument>([&] { LoadTextModel(o, tp); }, "--tp 2"), "--tp 2 is refused by name");
+    tp.world = 4;
+    Check(ThrowsWith<std::invalid_argument>([&] { LoadTextModel(o, tp); }, "--tp 4"), "--tp 4 is refused by name");
     ModelOptions pp = o;
     pp.pp = 2;
     Check(ThrowsWith<std::invalid_argument>([&] { LoadTextModel(pp, TpOptions{}); }, "--pp 2"), "--pp 2 is refused by name");

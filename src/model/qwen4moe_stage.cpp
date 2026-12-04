@@ -7,6 +7,7 @@
 #include <deque>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 #include "gdn_state.h"
@@ -28,6 +29,7 @@
 #include "r4dx/model/qwen4moe/moe_trellis_grouped.h"
 #include "r4dx/model/qwen4moe/ple_layer.h"
 #include "r4dx/model/qwen4moe/qsa.h"
+#include "tp/tp_vocab.h"
 
 namespace r4dx::model {
 
@@ -151,6 +153,13 @@ struct Qwen4MoeStage::Impl {
   int device = 0;
   int64_t first = 0, end = 0;
   int64_t hidden = 0, wide = 0, hc = 0, vocab = 0;
+  // --tp 2: this rank's endpoint and its slice of the vocabulary (vocab_local == vocab, vocab_offset == 0 at TP=1)
+  core::TpComm* comm = nullptr;
+  int64_t vocab_local = 0, vocab_offset = 0;
+  core::DeviceBuffer<int32_t> argmax_pair_dev;  // [2]: {local index, value bits} of the local argmax (TP)
+  std::vector<float> gather_shard_host;
+  tp::SubmitBounder submit;  // inert unless TP with tp_submit_layers > 0
+  int64_t submit_layers = 0;
 
   core::Stream stream;
   core::Arena arena;          // per-block scratch (reset between blocks)
@@ -242,6 +251,19 @@ struct Qwen4MoeStage::Impl {
   void RunGdn(LayerRt& L, const Qwen4MoeChunk& c);
   void RunQsa(LayerRt& L, const Qwen4MoeChunk& c);
   void RunMoe(LayerRt& L, const Qwen4MoeChunk& c);
+
+  // --tp 2: sums blk [rows, hidden] over the ranks in place (bf16 RNE of the two fp32-added partials).
+  void AllReduceBlock(int64_t rows) {
+    if (comm != nullptr) comm->AllReduceSumBf16Rows(blk.data(), rows, hidden, stream.get());
+  }
+  // --tp 2: gathers the full fp32 logits row from the ranks' vocab slices (collective).
+  std::vector<float> GatherVocabRow() {
+    gather_shard_host.resize(static_cast<size_t>(vocab_local));
+    logits_dev.CopyToHost(gather_shard_host.data(), gather_shard_host.size());
+    std::vector<float> full(static_cast<size_t>(vocab));
+    comm->HostAllGather(gather_shard_host.data(), gather_shard_host.size() * sizeof(float), full.data());
+    return full;
+  }
 };
 
 // The stage's core::Stream is created by Impl's default constructor, so Impl itself must be constructed with the stage's
@@ -282,6 +304,24 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
   m.hc = cfg.hc_count;
   m.wide = m.hc * m.hidden;
   m.vocab = cfg.vocab_size;
+  m.comm = options.tp_comm;
+  m.vocab_local = cfg.VocabShardSize();
+  m.vocab_offset = cfg.VocabShardBegin();
+  if (cfg.tp_world > 1) {
+    if (m.comm == nullptr || m.comm->World() != cfg.tp_world || m.comm->Rank() != cfg.tp_rank) {
+      Fail("a tensor-parallel stage (config.tp_world > 1) needs a TpComm endpoint of the same world and rank");
+    }
+    if (options.tp_submit_layers < 0 || options.tp_submit_layers > 64 ||
+        options.tp_max_inflight_units < 0 || options.tp_max_inflight_units > 64) {
+      Fail("tp_submit_layers and tp_max_inflight_units must be in [0, 64]");
+    }
+    if (options.tp_submit_layers > 0) {
+      m.submit = tp::SubmitBounder(options.tp_max_inflight_units);
+      m.submit_layers = options.tp_submit_layers;
+    }
+  } else if (m.comm != nullptr) {
+    Fail("tp_comm is set but config.tp_world is 1");
+  }
   const int64_t R = options.max_rows;
   const int64_t ple_dim = cfg.ple_embed_dim;
 
@@ -446,9 +486,9 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
   // ---- head ---------------------------------------------------------------------------------------------------------
   if (m.head_refs) {
     if (m.head_refs->lm_head == nullptr) Fail("the head has no lm_head");
-    if (m.head_refs->lm_head->N != m.vocab || m.head_refs->lm_head->K != m.hidden) {
+    if (m.head_refs->lm_head->N != m.vocab_local || m.head_refs->lm_head->K != m.hidden) {
       Fail("lm_head is [" + std::to_string(m.head_refs->lm_head->N) + ", " + std::to_string(m.head_refs->lm_head->K) +
-           "], expected [" + std::to_string(m.vocab) + ", " + std::to_string(m.hidden) + "]");
+           "], expected [" + std::to_string(m.vocab_local) + ", " + std::to_string(m.hidden) + "]");
     }
     qwen4moe::HyperConnWeights w;
     w.norm = m.head_refs->hc_final.norm;
@@ -458,7 +498,8 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     m.head_views.push_back(BorrowedBf16Linear(m.head_refs->hc_final.up, m.wide, cfg.hc_lowrank, "hc_final.up"));
     w.up = &m.head_views.back();
     m.hc_final = std::make_unique<qwen4moe::HyperConn>(hcc, w);
-    m.logits_dev = core::DeviceBuffer<float>(static_cast<size_t>(m.vocab));
+    m.logits_dev = core::DeviceBuffer<float>(static_cast<size_t>(m.vocab_local));
+    if (m.comm != nullptr) m.argmax_pair_dev = core::DeviceBuffer<int32_t>(2);
     m.argmax_dev = core::DeviceBuffer<int32_t>(1);
     m.greedy_host = core::PinnedBuffer<int32_t>(1);
     m.summary_ids_dev = core::DeviceBuffer<int32_t>(R4DX_TOPK_LSE_K);
@@ -466,7 +507,7 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     m.summary_lse_dev = core::DeviceBuffer<float>(1);
     m.topk_ws = core::DeviceBuffer<uint8_t>(static_cast<size_t>(r4dx_topk_lse_workspace_bytes()));
     bump(m.hc_final->ArenaBytes(R));
-    bump(Padded(static_cast<size_t>(m.vocab) * 2));
+    bump(Padded(static_cast<size_t>(m.vocab_local) * 2));
   }
 
   // ---- stage-wide buffers -----------------------------------------------------------------------------------------
@@ -586,7 +627,7 @@ void Qwen4MoeStage::SetCapture(Qwen4MoeCaptureFn fn) {
   Impl& m = *impl_;
   Qwen4MoeDeviceScope dev(m.device);
   m.capture = std::move(fn);
-  if (m.capture && m.head_refs && m.logits_all.size() == 0) {
+  if (m.capture && m.head_refs && m.logits_all.size() == 0 && m.comm == nullptr) {
     m.logits_all = core::DeviceBuffer<uint16_t>(static_cast<size_t>(m.opt.max_rows * m.vocab));
   }
 }
@@ -754,6 +795,7 @@ void Qwen4MoeStage::Impl::RunMlpDecode(LayerRt& L) {
   L.hc_mlp->Prep(s, arena, h.data(), 1, x.data(), inj.data());
   arena.Reset();
   RunMoeGroupedDecode(L);
+  AllReduceBlock(1);
   arena.Reset();
   L.hc_mlp->Inject(s, h.data(), blk.data(), inj.data(), 1, h.data());
 }
@@ -802,6 +844,10 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
     m.profile_recorded = false;
   }
   m.arena.Reset();
+  const bool bounded = m.comm != nullptr && c.is_prefill && m.submit.Active();
+  int64_t unit_layers = bounded ? tp::UnitLayersForContext(m.submit_layers, c.first_pos + T) : 0;
+  if (bounded && T > 64) unit_layers = std::max<int64_t>(1, unit_layers * 64 / T);
+  if (bounded) m.submit.Reset();
   if (m.has_qsa) {
     for (int64_t t = 0; t < T; ++t) m.positions_host[static_cast<size_t>(t)] = static_cast<int32_t>(c.first_pos + t);
     R4DX_HIP_CHECK(hipMemcpyAsync(m.positions.data(), m.positions_host.data(), static_cast<size_t>(T) * 4,
@@ -825,6 +871,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
   for (auto& lp : m.layers) {
     LayerRt& L = *lp;
     if (c.only_layer >= 0 && L.index != c.only_layer) continue;
+    if (bounded && L.index > m.first && (L.index - m.first) % unit_layers == 0) m.submit.EndUnit(s);
     m.CapBf16(L.index, "residual_in", m.h.data(), T, m.wide, c.first_pos);
 
     if (L.ple) {
@@ -840,8 +887,8 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
       m.CapBf16(L.index, "residual_ple", m.h.data(), T, m.wide, c.first_pos);
     }
 
-    // Steady-state decode fast path for GDN layers: capture & launch full layer graph
-    if (is_decode && !L.ple && !L.qsa && L.grouped) {
+    // Steady-state decode fast path for GDN layers: capture & launch full layer graph (TP=1 only)
+    if (is_decode && m.comm == nullptr && !L.ple && !L.qsa && L.grouped) {
       if (L.decode_graph_exec == nullptr && m.decode_steps_seen > 1) {
         CaptureDecodeGraph(s, &L.decode_graph_exec, [&] {
           L.hc_attn->Prep(s, m.arena, m.h.data(), 1, m.x.data(), m.inj.data());
@@ -868,13 +915,14 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
     } else {
       m.RunGdn(L, c);
     }
+    m.AllReduceBlock(T);
     m.arena.Reset();
     m.CapBf16(L.index, "attn_out", m.blk.data(), T, m.hidden, c.first_pos);
     L.hc_attn->Inject(s, m.h.data(), m.blk.data(), m.inj.data(), T, m.h.data());
     m.CapBf16(L.index, "residual_attn", m.h.data(), T, m.wide, c.first_pos);
 
     // ---- MoE block ----
-    if (is_decode && L.grouped) {
+    if (is_decode && m.comm == nullptr && L.grouped) {
       if (L.moe_graph_exec == nullptr && m.decode_steps_seen > 1) {
         CaptureDecodeGraph(s, &L.moe_graph_exec, [&] { m.RunMlpDecode(L); });
       }
@@ -889,6 +937,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
       m.CapBf16(L.index, "mlp_mix", m.x.data(), T, m.hidden, c.first_pos);
       m.CapBf16(L.index, "mlp_inject", m.inj.data(), T, m.hc, c.first_pos);
       m.RunMoe(L, c);
+      m.AllReduceBlock(T);
       m.arena.Reset();
       m.CapBf16(L.index, "moe_out", m.blk.data(), T, m.hidden, c.first_pos);
       L.hc_mlp->Inject(s, m.h.data(), m.blk.data(), m.inj.data(), T, m.h.data());
@@ -920,9 +969,11 @@ Qwen4MoeHeadResult Qwen4MoeStage::Head(int64_t rows, const Qwen4MoeHeadRequest& 
     m.hc_final->Mix(s, m.arena, m.h.data(), rows, m.x.data());
     m.arena.Reset();
     m.Cap(-1, "mixer_out", m.x.data(), Qwen4MoeCapture::Dtype::kBf16, rows, m.hidden, m.last_first_pos);
-    qwen4moe::ApplyBf16Linear(s, m.arena, lm, m.x.data(), m.logits_all.data(), rows);
-    m.arena.Reset();
-    m.Cap(-1, "logits", m.logits_all.data(), Qwen4MoeCapture::Dtype::kBf16, rows, m.vocab, m.last_first_pos);
+    if (m.comm == nullptr) {
+      qwen4moe::ApplyBf16Linear(s, m.arena, lm, m.x.data(), m.logits_all.data(), rows);
+      m.arena.Reset();
+      m.Cap(-1, "logits", m.logits_all.data(), Qwen4MoeCapture::Dtype::kBf16, rows, m.vocab, m.last_first_pos);
+    }
   }
 
   // the last row only: the mixer and the lm_head are row-independent
@@ -932,20 +983,45 @@ Qwen4MoeHeadResult Qwen4MoeStage::Head(int64_t rows, const Qwen4MoeHeadRequest& 
   }
   const uint16_t* h_last = m.h.data() + (rows - 1) * m.wide;
   m.hc_final->Mix(s, m.arena, h_last, 1, m.x.data());
-  uint16_t* logits_bf16 = m.arena.Alloc<uint16_t>(static_cast<size_t>(m.vocab));
+  uint16_t* logits_bf16 = m.arena.Alloc<uint16_t>(static_cast<size_t>(m.vocab_local));
   qwen4moe::ApplyBf16Linear(s, m.arena, lm, m.x.data(), logits_bf16, 1);
 
   Qwen4MoeHeadResult out;
   switch (req.kind) {
     case Qwen4MoeHeadRequest::Kind::kLogits: {
       r4dx_model_widen_bf16_to_f32(reinterpret_cast<int64_t>(logits_bf16), reinterpret_cast<int64_t>(m.logits_dev.data()),
-                                   m.vocab, reinterpret_cast<int64_t>(s));
+                                   m.vocab_local, reinterpret_cast<int64_t>(s));
       m.stream.Synchronize();
+      if (m.comm != nullptr) {
+        out.logits = m.GatherVocabRow();
+        break;
+      }
       out.logits.resize(static_cast<size_t>(m.vocab));
       m.logits_dev.CopyToHost(out.logits.data(), static_cast<size_t>(m.vocab));
       break;
     }
     case Qwen4MoeHeadRequest::Kind::kArgmax: {
+      if (m.comm != nullptr) {
+        r4dx_model_widen_bf16_to_f32(reinterpret_cast<int64_t>(logits_bf16), reinterpret_cast<int64_t>(m.logits_dev.data()),
+                                     m.vocab_local, reinterpret_cast<int64_t>(s));
+        r4dx_argmax_val_f32(reinterpret_cast<int64_t>(m.logits_dev.data()),
+                            reinterpret_cast<int64_t>(m.argmax_pair_dev.data()),
+                            reinterpret_cast<int64_t>(m.argmax_pair_dev.data() + 1), m.vocab_local,
+                            reinterpret_cast<int64_t>(s));
+        if (m.hev_end != nullptr) {
+          R4DX_HIP_CHECK(hipEventRecord(m.hev_end, s));
+          m.head_profile_recorded = true;
+        }
+        m.stream.Synchronize();
+        tp::ArgmaxPair mine{};
+        static_assert(sizeof(tp::ArgmaxPair) == 2 * sizeof(int32_t), "{idx, value} pair is two 32-bit words");
+        R4DX_HIP_CHECK(hipMemcpy(&mine, m.argmax_pair_dev.data(), sizeof(mine), hipMemcpyDeviceToHost));
+        mine.idx += static_cast<int32_t>(m.vocab_offset);
+        std::vector<tp::ArgmaxPair> all(static_cast<size_t>(m.comm->World()));
+        m.comm->HostAllGather(&mine, sizeof(mine), all.data());
+        out.token = tp::MergeArgmax(all.data(), m.comm->World());
+        break;
+      }
       r4dx_argmax_bf16(reinterpret_cast<int64_t>(logits_bf16), reinterpret_cast<int64_t>(m.argmax_dev.data()), m.vocab,
                        reinterpret_cast<int64_t>(s));
       R4DX_HIP_CHECK(hipMemcpyAsync(m.greedy_host.data(), m.argmax_dev.data(), sizeof(int32_t), hipMemcpyDeviceToHost, s));
@@ -960,10 +1036,10 @@ Qwen4MoeHeadResult Qwen4MoeStage::Head(int64_t rows, const Qwen4MoeHeadRequest& 
     case Qwen4MoeHeadRequest::Kind::kSummary: {
       if (!(req.inv_temperature > 0.0f)) Fail("Head: kSummary needs inv_temperature > 0");
       r4dx_model_widen_bf16_to_f32(reinterpret_cast<int64_t>(logits_bf16), reinterpret_cast<int64_t>(m.logits_dev.data()),
-                                   m.vocab, reinterpret_cast<int64_t>(s));
+                                   m.vocab_local, reinterpret_cast<int64_t>(s));
       r4dx_topk_lse_f32_ws(reinterpret_cast<int64_t>(m.logits_dev.data()), reinterpret_cast<int64_t>(m.summary_ids_dev.data()),
                            reinterpret_cast<int64_t>(m.summary_vals_dev.data()),
-                           reinterpret_cast<int64_t>(m.summary_lse_dev.data()), 1, m.vocab, req.inv_temperature,
+                           reinterpret_cast<int64_t>(m.summary_lse_dev.data()), 1, m.vocab_local, req.inv_temperature,
                            reinterpret_cast<int64_t>(s), reinterpret_cast<int64_t>(m.topk_ws.data()));
       m.stream.Synchronize();
       std::vector<int32_t> ids(R4DX_TOPK_LSE_K);
@@ -974,12 +1050,18 @@ Qwen4MoeHeadResult Qwen4MoeStage::Head(int64_t rows, const Qwen4MoeHeadRequest& 
       m.summary_lse_dev.CopyToHost(&lse, 1);
       kernels::RowSummary& sm = out.summary;
       sm.k = R4DX_TOPK_LSE_K;
-      sm.vocab = m.vocab;
+      sm.vocab = m.vocab_local;
       sm.inv_temperature = req.inv_temperature;
       sm.lse = lse;
       for (int j = 0; j < R4DX_TOPK_LSE_K; ++j) {
-        sm.ids[j] = ids[static_cast<size_t>(j)];
+        sm.ids[j] = ids[static_cast<size_t>(j)] + static_cast<int32_t>(m.vocab_offset);
         sm.vals[j] = vals[static_cast<size_t>(j)];
+      }
+      if (m.comm != nullptr) {
+        static_assert(std::is_trivially_copyable_v<kernels::RowSummary>, "row summaries cross the host exchange as raw bytes");
+        std::vector<kernels::RowSummary> all(static_cast<size_t>(m.comm->World()));
+        m.comm->HostAllGather(&sm, sizeof(kernels::RowSummary), all.data());
+        sm = tp::MergeRowSummaries(all.data(), m.comm->World(), m.vocab);
       }
       break;
     }
@@ -993,10 +1075,13 @@ std::vector<float> Qwen4MoeStage::LastLogitsRow() {
   Impl& m = *impl_;
   Qwen4MoeDeviceScope dev(m.device);
   if (!m.head_refs) Fail("LastLogitsRow: this stage has no head");
+  if (m.comm != nullptr) return m.GatherVocabRow();
   std::vector<float> row(static_cast<size_t>(m.vocab));
   m.logits_dev.CopyToHost(row.data(), row.size());
   return row;
 }
+
+tp::SubmitBounder::Stats Qwen4MoeStage::SubmitStats() const { return impl_->submit.GetStats(); }
 
 // ---- state ----------------------------------------------------------------------------------------------------------
 
@@ -1016,6 +1101,7 @@ void Qwen4MoeStage::Reset() {
   m.stream.Synchronize();
   m.arena.Reset();
   m.expert_arena.Reset();
+  m.submit.Reset();
 }
 
 void Qwen4MoeStage::SaveCheckpoint() {
@@ -1043,6 +1129,7 @@ void Qwen4MoeStage::RestoreCheckpoint(int64_t pos) {
   m.stream.Synchronize();
   m.arena.Reset();
   m.expert_arena.Reset();
+  m.submit.Reset();
 }
 
 }  // namespace r4dx::model

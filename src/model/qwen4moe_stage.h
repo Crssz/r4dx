@@ -27,7 +27,9 @@
 #include "qwen4moe_config.h"
 #include "qwen4moe_gdn.h"
 #include "quant_linear.h"
+#include "r4dx/core/tp_comm.hpp"
 #include "r4dx/kernels/summary_sampler.hpp"
+#include "tp/tp_submit.h"
 
 namespace r4dx::model {
 
@@ -118,6 +120,11 @@ struct Qwen4MoeStageOptions {
   int64_t max_ctx = 0;       // KV / QSA capacity in tokens
   int64_t max_rows = 256;    // rows per chunk (<= QsaLayerCore::kMaxChunk)
   bool prompt_checkpoint = false;
+  // --tp 2: non-null on every rank when config.tp_world > 1 (world / rank must match).
+  core::TpComm* tp_comm = nullptr;
+  // Bounded prefill submission under TP: 0 = unbounded (see tp/tp_submit.h).
+  int tp_submit_layers = 0;
+  int tp_max_inflight_units = 0;
 };
 
 // Test hook: a named intermediate of the forward pass, handed to the callback with a DEVICE pointer that is valid on
@@ -226,6 +233,7 @@ class Qwen4MoeStage {
   void SetProfile(bool on);
   double LastGpuMs();
   double LastHeadGpuMs();  // the same for the argmax head (greedy decode steps only), 0 otherwise
+  tp::SubmitBounder::Stats SubmitStats() const;
 
   struct Impl;
 

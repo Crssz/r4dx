@@ -175,11 +175,13 @@ set(R4DX_MODEL_SOURCES
   tp_model_hybrid.cpp
   # qwen4_moe (docs/qwen4moe-plan.md 4.11, M1-3): the layer-range weight loader (a separate type from Container).
   qwen4moe_container.cpp
+  qwen4moe_container_tp.cpp
   # qwen4_moe runtime (docs/qwen4moe-plan.md 4.11, M1-16..18): the GDN mixer, the per-device stage (kernel side: it must not see
   # qwen4moe_weights.h), the two-stage model (container side) and the TextModel wrapper + LoadQwen4MoeTextModel.
   qwen4moe_gdn.cpp
   qwen4moe_stage.cpp
   qwen4moe_model.cpp
+  qwen4moe_tp_model.cpp
   qwen4moe_local_text_model.cpp
   # qwen3_5_moe (Ornith-1.5-122B, docs/qwen35moe-plan.md M3): the layer-range weight loader.
   qwen35moe_container.cpp

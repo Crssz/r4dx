@@ -171,7 +171,20 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
 
   const Qwen4MoeContainerInfo info =
       Qwen4MoeContainer::Inspect(options.container_path, options.layout, options.lm_head_layout);
-  m.cfg_ = info.config;
+  m.global_cfg_ = info.config;
+  const bool tp = options.tp_world > 1;
+  if (tp) {
+    if (options.tp_world != 2 || options.tp_rank < 0 || options.tp_rank >= options.tp_world ||
+        options.tp_device < 0 || options.tp_comm == nullptr) {
+      throw std::invalid_argument("Qwen4MoeModel::Load: TP rank needs tp_world == 2, valid tp_rank/tp_device and non-null tp_comm");
+    }
+    m.cfg_ = Qwen4MoeConfig::Shard(info.config, options.tp_world, options.tp_rank);
+  } else {
+    if (options.tp_world != 1 || options.tp_rank != 0 || options.tp_comm != nullptr) {
+      throw std::invalid_argument("Qwen4MoeModel::Load: tp_rank / tp_comm require tp_world > 1");
+    }
+    m.cfg_ = info.config;
+  }
   m.generic_config_ = info.model_config;
   m.model_id_ = info.model_id;
   const Qwen4MoeConfig& cfg = m.cfg_;
@@ -192,7 +205,12 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
   R4DX_HIP_CHECK(hipGetDeviceCount(&visible));
   if (visible < 1) Fail("no HIP device");
   std::vector<int> devices = options.devices;
-  if (devices.empty()) {
+  if (tp) {
+    if (options.tp_device >= visible) {
+      throw std::invalid_argument("Qwen4MoeModel::Load: tp_device " + std::to_string(options.tp_device) + " is not visible");
+    }
+    devices = {options.tp_device, options.tp_device};
+  } else if (devices.empty()) {
     if (const char* e = std::getenv("R4DX_Q4_DEVICES"); e != nullptr && *e != '\0') {
       devices = ParseDevices(e, "R4DX_Q4_DEVICES");
     } else {
@@ -217,7 +235,7 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
       split = v;
     }
   }
-  const bool two_stage = devices[0] != devices[1] || split > 0;
+  const bool two_stage = !tp && (devices[0] != devices[1] || split > 0);
   if (two_stage) {
     if (L < 2) Fail("a two-stage split needs at least two layers");
     if (split == 0) {
@@ -266,6 +284,9 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     lo.layer_last = r.last;
     lo.load_embed = r.embed;
     lo.load_head = r.head;
+    lo.tp_world = options.tp_world;
+    lo.tp_rank = options.tp_rank;
+    lo.shared_embed_host = options.shared_embed_host;
     m.containers_.push_back(std::make_unique<Qwen4MoeContainer>(Qwen4MoeContainer::Load(options.container_path, lo)));
   }
   for (size_t s = 0; s < ranges.size(); ++s) {
@@ -286,6 +307,9 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     so.max_ctx = options.max_ctx;
     so.max_rows = kChunkRows;
     so.prompt_checkpoint = options.prompt_checkpoint;
+    so.tp_comm = options.tp_comm;
+    so.tp_submit_layers = options.tp_submit_layers;
+    so.tp_max_inflight_units = options.tp_max_inflight_units;
     m.stages_.push_back(std::make_unique<Qwen4MoeStage>(so, std::move(layers), std::move(head)));
     {
       Qwen4MoeDeviceScope dev(r.device);
@@ -668,5 +692,30 @@ std::vector<VramReport> Qwen4MoeModel::Vram() const {
   }
   return out;
 }
+
+void Qwen4MoeModel::TpWarmup() {
+  if (!IsTp()) throw std::logic_error("Qwen4MoeModel::TpWarmup: only a tensor-parallel rank (tp_world > 1) warms up");
+  if (opt_.max_ctx < WarmupPositions()) {
+    throw std::invalid_argument("Qwen4MoeModel::TpWarmup: max_ctx " + std::to_string(opt_.max_ctx) + " < " +
+                                std::to_string(WarmupPositions()) + " warm-up positions");
+  }
+  const auto ids = [&](int64_t n) {
+    std::vector<int32_t> v(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) v[static_cast<size_t>(i)] = static_cast<int32_t>((i * 7919 + 13) % cfg_.vocab_size);
+    return v;
+  };
+  Reset();
+  (void)Prefill(ids(kChunkRows));  // M = 256 chunk, sliced all-reduces, host-routed MoE shapes
+  Reset();
+  (void)Prefill(ids(64));
+  (void)DecodeStepGreedy(0);
+  kernels::SampleParams sp;  // temperature 1: summary path + merge
+  std::mt19937_64 rng(0x7e57);
+  (void)DecodeStepSampled(1, sp, rng);
+  (void)DecodeStep(2);  // full-row gather
+  Reset();
+}
+
+tp::SubmitBounder::Stats Qwen4MoeModel::TpSubmitStats() const { return stages_.front()->SubmitStats(); }
 
 }  // namespace r4dx::model

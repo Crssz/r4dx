@@ -376,8 +376,8 @@ Qwen4MoeFlags MakeQwen4MoeFlags(int64_t tp, int64_t pp, int64_t mtp, bool dflash
 std::string CheckQwen4MoeFlags(const Qwen4MoeFlags& f) {
   std::string refused;
   const auto add = [&](const std::string& what) { refused += (refused.empty() ? "" : "; ") + what; };
-  if (f.tp != 1) {
-    add("--tp " + std::to_string(f.tp) + " (qwen4_moe splits its own layers over the two cards; there is no tensor parallelism)");
+  if (f.tp != 1 && f.tp != 2) {
+    add("--tp " + std::to_string(f.tp) + " (qwen4_moe supports only --tp 1 and --tp 2)");
   }
   if (f.pp == 2) add("--pp 2 (qwen4_moe already runs as a two-stage pipeline of its own; there is no --pp)");
   if (f.mtp > 0) add("--mtp " + std::to_string(f.mtp) + " (the qwen4_moe MTP head is not implemented)");

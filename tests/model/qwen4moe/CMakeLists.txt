@@ -70,3 +70,12 @@ target_sources(test_gpu_q4moe PRIVATE test_q4moe_e2e.cpp)
 add_executable(tool_q4moe_tp_parity tool_q4moe_tp_parity.cpp)
 target_include_directories(tool_q4moe_tp_parity PRIVATE ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(tool_q4moe_tp_parity PRIVATE r4dx_model r4dx_model_qwen4moe_kernels r4dx_core r4d_core)
+
+# Long-context (default 128k) prefill benchmark: per-segment prefill rate vs context depth, TTFT, decode at full context.
+add_executable(tool_q4moe_prefill_bench tool_q4moe_prefill_bench.cpp)
+target_include_directories(tool_q4moe_prefill_bench PRIVATE ${CMAKE_SOURCE_DIR}/third_party)
+target_link_libraries(tool_q4moe_prefill_bench PRIVATE r4dx_model r4dx_core r4d_core)
+
+# NgramReader on the sidecar alone (no GPU): per-batch latency of random-row reads.
+add_executable(tool_ngram_read_bench tool_ngram_read_bench.cpp)
+target_link_libraries(tool_ngram_read_bench PRIVATE r4dx_model_qwen4moe_kernels r4dx_core r4d_core)

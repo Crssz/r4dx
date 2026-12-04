@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -261,8 +263,11 @@ struct Qwen4MoeStage::Impl {
   // they are dedicated [experts * 10] / [experts * 20] arrays (not a slice of the Container's interleaved tickets).
   core::DeviceBuffer<uint32_t> dmoe_tickets_gu, dmoe_tickets_down;
 
-  // Grouped W4A16 decode & verify MoE buffers (M = 1..16, zero CPU-GPU sync)
+  // Grouped W4A16 MoE buffers, zero CPU-GPU sync: decode & verify (M = 1..16, GroupedMoePlanRows) and prefill chunks
+  // (M up to w4moe_prefill_rows, GroupedMoePlanLarge). R4DX_Q4_PREFILL_HOST_MOE=1 sends prefill back to the host-routed MoE.
   int64_t w4moe_max_rows = 0;
+  int64_t w4moe_prefill_rows = 0;
+  core::DeviceBuffer<int32_t> w4moe_counts;  // GroupedMoePlanLarge scratch [experts]
   core::DeviceBuffer<uint16_t> w4moe_logits;
   core::DeviceBuffer<int32_t> w4moe_ids;
   core::DeviceBuffer<float> w4moe_weights;
@@ -287,10 +292,75 @@ struct Qwen4MoeStage::Impl {
   // R4DX_Q4_PROFILE (SetProfile): a hipEvent pair around RunLayers and one around the argmax head on the stage's stream
   hipEvent_t ev_begin = nullptr, ev_end = nullptr, hev_begin = nullptr, hev_end = nullptr;
   bool profile_recorded = false, head_profile_recorded = false;
+
+  // R4DX_Q4_PREFILL_PROFILE=1: a hipEvent at every phase boundary of a prefill chunk; after the chunk's closing
+  // synchronize the gap before each mark is added to that mark's phase. Summed over the chunks and printed to stderr (one
+  // line per stage) by Reset() and the destructor. Each event costs a few us of GPU time: use it for the breakdown, not tok/s.
+  bool pf_on = false;
+  bool pf_active = false;  // the current chunk is being profiled
+  std::vector<hipEvent_t> pf_pool;
+  std::vector<std::pair<const char*, hipEvent_t>> pf_marks;
+  std::vector<std::pair<std::string, double>> pf_ms;  // phase -> ms, first-seen order
+  int64_t pf_rows = 0, pf_chunks = 0;
+  double pf_wall_ms = 0;
+  std::function<void(const char*)> pf_mark_fn;
+
+  // Ends the phase `phase` on the stream (the first mark of a chunk only opens it).
+  void PfMark(const char* phase) {
+    if (!pf_active) return;
+    const size_t i = pf_marks.size();
+    if (i == pf_pool.size()) {
+      hipEvent_t e = nullptr;
+      R4DX_HIP_CHECK(hipEventCreate(&e));
+      pf_pool.push_back(e);
+    }
+    R4DX_HIP_CHECK(hipEventRecord(pf_pool[i], stream.get()));
+    pf_marks.emplace_back(phase, pf_pool[i]);
+  }
+  void PfCollect(int64_t rows, double wall_ms) {
+    for (size_t i = 1; i < pf_marks.size(); ++i) {
+      float ms = 0;
+      R4DX_HIP_CHECK(hipEventElapsedTime(&ms, pf_marks[i - 1].second, pf_marks[i].second));
+      const char* name = pf_marks[i].first;
+      auto it = std::find_if(pf_ms.begin(), pf_ms.end(), [&](const auto& p) { return p.first == name; });
+      if (it == pf_ms.end()) {
+        pf_ms.emplace_back(name, ms);
+      } else {
+        it->second += ms;
+      }
+    }
+    pf_marks.clear();
+    pf_rows += rows;
+    ++pf_chunks;
+    pf_wall_ms += wall_ms;
+  }
+  void PfReport() noexcept {
+    if (pf_chunks == 0) return;
+    double gpu = 0;
+    for (const auto& p : pf_ms) gpu += p.second;
+    std::string line;
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "rows %lld, chunks %lld, wall %.1f ms, gpu %.1f ms |", static_cast<long long>(pf_rows),
+                  static_cast<long long>(pf_chunks), pf_wall_ms, gpu);
+    line += buf;
+    auto sorted = pf_ms;
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    for (const auto& p : sorted) {
+      std::snprintf(buf, sizeof(buf), " %s %.1f (%.1f%%)", p.first.c_str(), p.second, gpu > 0 ? 100.0 * p.second / gpu : 0.0);
+      line += buf;
+    }
+    std::fprintf(stderr, "[r4dx::model::Qwen4MoeStage] prefill profile, layers [%lld, %lld) device %d: %s\n",
+                 static_cast<long long>(first), static_cast<long long>(end), device, line.c_str());
+    pf_ms.clear();
+    pf_rows = pf_chunks = 0;
+    pf_wall_ms = 0;
+  }
+
   ~Impl() {
     for (hipEvent_t e : {ev_begin, ev_end, hev_begin, hev_end}) {
       if (e != nullptr) static_cast<void>(hipEventDestroy(e));
     }
+    for (hipEvent_t e : pf_pool) static_cast<void>(hipEventDestroy(e));
   }
 
   void Cap(int64_t layer, const char* suffix, const void* dev, Qwen4MoeCapture::Dtype dt, int64_t rows, int64_t cols,
@@ -343,7 +413,8 @@ struct Qwen4MoeStage::Impl {
   }
 
   void RunGdn(LayerRt& L, const Qwen4MoeChunk& c);
-  void RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, const int32_t* pos_dev, bool run_o_proj);
+  // `row0`: the rows [row0, row0 + T) of x / blk (RunQsa's pieces of a long chunk); 0 for the MTP layer.
+  void RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, const int32_t* pos_dev, bool run_o_proj, int64_t row0 = 0);
   void RunQsa(LayerRt& L, const Qwen4MoeChunk& c);
   void RunMoe(LayerRt& L, const Qwen4MoeChunk& c);
   void RunMtpFuse(const uint16_t* h_in, const uint16_t* emb_dev, uint16_t* out_wide, int64_t rows);
@@ -384,8 +455,10 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
   m.device = options.device;
   const Qwen4MoeConfig& cfg = m.cfg;
   if (layers.empty()) Fail("no layers");
-  if (options.max_rows < 1 || options.max_rows > qwen4moe::QsaLayerCore::kMaxChunk) {
-    Fail("max_rows must be in [1, " + std::to_string(qwen4moe::QsaLayerCore::kMaxChunk) + "]");
+  // A chunk above QsaLayerCore::kMaxChunk rows runs the QSA layers in kMaxChunk-row pieces (RunQsa); the cap is the
+  // grouped MoE plan's (kMoePlanMaxPairs at top-8).
+  if (options.max_rows < 1 || options.max_rows > kStageMaxRows) {
+    Fail("max_rows must be in [1, " + std::to_string(kStageMaxRows) + "]");
   }
   if (options.max_ctx < 1) Fail("max_ctx must be >= 1");
   if (options.spec_window < 1 || options.spec_window > std::min<int64_t>(options.max_rows, 64)) {
@@ -524,8 +597,9 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
       L->qsa_core = std::make_unique<qwen4moe::QsaLayerCore>(qd);
       L->kv = std::make_unique<attention::PagedKvCache>(qd.heads_kv, qd.head_dim, /*block_size=*/16,
                                                         static_cast<int>(options.max_ctx));
-      const size_t proj = Padded(static_cast<size_t>(R * (2 * q_width + 2 * kv_width + idx_width)) * 2);
-      bump(proj + L->qsa_core->ArenaBytes(static_cast<int>(R)));
+      const int64_t Rq = std::min<int64_t>(R, qwen4moe::QsaLayerCore::kMaxChunk);  // RunQsa's piece
+      const size_t proj = Padded(static_cast<size_t>(Rq * (2 * q_width + 2 * kv_width + idx_width)) * 2);
+      bump(proj + L->qsa_core->ArenaBytes(static_cast<int>(Rq)));
       m.has_qsa = true;
     }
 
@@ -735,12 +809,19 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
         std::min<int64_t>(std::max<int64_t>(m.spec_window, 1), qwen4moe::kMoeRowsMax),
         qwen4moe::kMoePlanDecodePairs / std::max<int64_t>(1, cfg.num_experts_per_tok));
     m.w4moe_max_rows = r_max;
-    const size_t kRows = static_cast<size_t>(r_max);
+    const char* host_moe = std::getenv("R4DX_Q4_PREFILL_HOST_MOE");
+    const bool prefill_grouped = host_moe == nullptr || *host_moe == '\0' || std::string(host_moe) == "0";
+    m.w4moe_prefill_rows =
+        prefill_grouped ? std::min<int64_t>(m.opt.max_rows,
+                                            qwen4moe::kMoePlanMaxPairs / std::max<int64_t>(1, cfg.num_experts_per_tok))
+                        : 0;
+    const size_t kRows = static_cast<size_t>(std::max(r_max, m.w4moe_prefill_rows));
     const size_t kPairs = kRows * kTopK;
     m.w4moe_logits = core::DeviceBuffer<uint16_t>(kRows * static_cast<size_t>(cfg.num_experts));
     m.w4moe_ids = core::DeviceBuffer<int32_t>(kPairs);
     m.w4moe_weights = core::DeviceBuffer<float>(kPairs);
-    if (r_max > 1) m.w4moe_plan = core::DeviceBuffer<int32_t>(static_cast<size_t>(qwen4moe::kMoePlanInts));
+    if (kRows > 1) m.w4moe_plan = core::DeviceBuffer<int32_t>(static_cast<size_t>(qwen4moe::kMoePlanInts));
+    if (m.w4moe_prefill_rows > r_max) m.w4moe_counts = core::DeviceBuffer<int32_t>(static_cast<size_t>(cfg.num_experts));
     m.w4moe_x_f16 = core::DeviceBuffer<uint16_t>(kRows * static_cast<size_t>(m.hidden));
     m.w4moe_gu = core::DeviceBuffer<uint16_t>(kPairs * 2 * kInter);
     m.w4moe_h_f16 = core::DeviceBuffer<uint16_t>(kPairs * kInter);
@@ -750,6 +831,11 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     m.w4moe_shared_h = core::DeviceBuffer<uint16_t>(kRows * kSharedInter);
     m.w4moe_shared_y = core::DeviceBuffer<uint16_t>(kRows * static_cast<size_t>(m.hidden));
     m.w4moe_shared_gate_logit = core::DeviceBuffer<uint16_t>(kRows);
+  }
+  if (const char* e = std::getenv("R4DX_Q4_PREFILL_PROFILE"); e != nullptr && *e != '\0' && std::string(e) != "0") {
+    m.pf_on = true;
+    Impl* mp = &m;
+    m.pf_mark_fn = [mp](const char* phase) { mp->PfMark(phase); };
   }
   // Prewarm GDN control cache so it never calls hipMalloc during stream capture
   m.control.Prewarm(std::min<int64_t>(m.opt.max_rows, 256), 0, 1);
@@ -767,6 +853,7 @@ Qwen4MoeStage::~Qwen4MoeStage() {
   if (!impl_) return;
   Qwen4MoeDeviceScope dev(impl_->device);
   static_cast<void>(hipStreamSynchronize(impl_->stream.get()));
+  impl_->PfReport();
   impl_.reset();  // frees on the stage's device
 }
 
@@ -868,8 +955,11 @@ void Qwen4MoeStage::Impl::RunGdn(LayerRt& L, const Qwen4MoeChunk& c) {
   L.gdn->Forward(stream.get(), arena, *L.gdn_states, control, x.data(), blk.data(), c.rows, call);
 }
 
-void Qwen4MoeStage::Impl::RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, const int32_t* pos_dev, bool run_o_proj) {
+void Qwen4MoeStage::Impl::RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, const int32_t* pos_dev, bool run_o_proj,
+                                   int64_t row0) {
   const hipStream_t s = stream.get();
+  const uint16_t* x_in = x.data() + row0 * hidden;
+  uint16_t* blk_out = blk.data() + row0 * hidden;
   const int64_t q_width = cfg.num_attention_heads * cfg.head_dim;
   const int64_t kv_width = cfg.num_key_value_heads * cfg.head_dim;
   const int64_t idx_width = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
@@ -877,10 +967,10 @@ void Qwen4MoeStage::Impl::RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, con
   uint16_t* k = arena.Alloc<uint16_t>(static_cast<size_t>(T * kv_width));
   uint16_t* v = arena.Alloc<uint16_t>(static_cast<size_t>(T * kv_width));
   uint16_t* idxqk = arena.Alloc<uint16_t>(static_cast<size_t>(T * idx_width));
-  qwen4moe::ApplyBf16Linear(s, arena, *L.qg, x.data(), qg, T);
-  qwen4moe::ApplyBf16Linear(s, arena, *L.k, x.data(), k, T);
-  qwen4moe::ApplyBf16Linear(s, arena, *L.v, x.data(), v, T);
-  qwen4moe::ApplyBf16Linear(s, arena, *L.idx_qk, x.data(), idxqk, T);
+  qwen4moe::ApplyBf16Linear(s, arena, *L.qg, x_in, qg, T);
+  qwen4moe::ApplyBf16Linear(s, arena, *L.k, x_in, k, T);
+  qwen4moe::ApplyBf16Linear(s, arena, *L.v, x_in, v, T);
+  qwen4moe::ApplyBf16Linear(s, arena, *L.idx_qk, x_in, idxqk, T);
   qwen4moe::QsaInputs in;
   in.qg = qg;
   in.k = k;
@@ -897,12 +987,19 @@ void Qwen4MoeStage::Impl::RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, con
           first_pos);
       Cap(L.index, "sel_count", L.qsa_core->SelectedCounts(), Qwen4MoeCapture::Dtype::kI32, T, 1, first_pos);
     }
-    qwen4moe::ApplyBf16Linear(s, arena, *L.o, attn, blk.data(), T);
+    qwen4moe::ApplyBf16Linear(s, arena, *L.o, attn, blk_out, T);
   }
 }
 
 void Qwen4MoeStage::Impl::RunQsa(LayerRt& L, const Qwen4MoeChunk& c) {
-  RunQsaOn(L, c.first_pos, c.rows, positions.data(), /*run_o_proj=*/true);
+  // Pieces of at most kMaxChunk rows, in order: piece i writes its KV / block keys before piece i + 1 attends, so this is the
+  // same causal computation as consecutive chunks of that size (every QSA op is per row given the cache).
+  constexpr int64_t kPiece = qwen4moe::QsaLayerCore::kMaxChunk;
+  for (int64_t r0 = 0; r0 < c.rows; r0 += kPiece) {
+    if (r0 > 0) arena.Reset();
+    const int64_t n = std::min<int64_t>(kPiece, c.rows - r0);
+    RunQsaOn(L, c.first_pos + r0, n, positions.data() + r0, /*run_o_proj=*/true, r0);
+  }
 }
 
 void Qwen4MoeStage::Impl::RunMtpFuse(const uint16_t* h_in, const uint16_t* emb_dev, uint16_t* out_wide, int64_t rows) {
@@ -1062,6 +1159,7 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows) {
                   q4x_moe_route_bf16(w4moe_logits.data(), w4moe_ids.data(), w4moe_weights.data(), nullptr, rows,
                                      num_experts, top_k, cfg.norm_topk_prob ? 1 : 0, s),
                   "grouped w4a16 route");
+  PfMark("moe.router");
 
   qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_gate_proj, x.data(), w4moe_shared_g.data(), rows);
   qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_up_proj, x.data(), w4moe_shared_u.data(), rows);
@@ -1071,6 +1169,7 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows) {
                   "grouped w4a16 shared silu_mul");
   qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_down_proj, w4moe_shared_h.data(), w4moe_shared_y.data(), rows);
   qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_gate, x.data(), w4moe_shared_gate_logit.data(), rows);
+  PfMark("moe.shared");
 
   qwen4moe::Check(kCtx,
                   qwen4moe::GroupedW4a16CastBf16ToF16(x.data(), w4moe_x_f16.data(), rows * hidden_dim, s),
@@ -1095,27 +1194,42 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows) {
                                                      blk.data(), 1, top_k, hidden_dim, s),
                     "grouped w4a16 combine M1");
   } else {
-    qwen4moe::Check(kCtx, qwen4moe::GroupedMoePlanRows(w4moe_ids.data(), w4moe_plan.data(), r, top_k, s),
-                    "grouped w4a16 plan rows");
-    const int max_groups = std::min(num_experts, pairs);
+    // A verify window sorts in one workgroup; a prefill chunk takes the multi-block plan, which splits an expert with
+    // more than 16 pairs into consecutive groups (each re-reads that expert's weights).
+    const bool small = r <= qwen4moe::kMoeRowsMax && pairs <= qwen4moe::kMoePlanDecodePairs;
+    if (small) {
+      qwen4moe::Check(kCtx, qwen4moe::GroupedMoePlanRows(w4moe_ids.data(), w4moe_plan.data(), r, top_k, s),
+                      "grouped w4a16 plan rows");
+    } else {
+      qwen4moe::Check(kCtx,
+                      qwen4moe::GroupedMoePlanLarge(w4moe_ids.data(), w4moe_plan.data(), w4moe_counts.data(), r, top_k,
+                                                    num_experts, s),
+                      "grouped w4a16 plan large");
+    }
+    const int max_groups = small ? std::min(num_experts, pairs) : std::min(pairs, pairs / 16 + num_experts);
+    PfMark("moe.plan");
     qwen4moe::Check(kCtx,
                     qwen4moe::GroupedW4a16GemmRows(w4.gate_up_group, w4moe_x_f16.data(), w4moe_plan.data(),
                                                    w4.gate_up_wq, w4.gate_up_wsz, w4moe_gu.data(), hidden_dim,
                                                    2 * inter, max_groups, /*index_by_token=*/true, s),
                     "grouped w4a16 gate_up rows");
+    PfMark("moe.gate_up");
     qwen4moe::Check(kCtx, qwen4moe::GroupedW4a16SiluMulToF16(w4moe_gu.data(), w4moe_h_f16.data(), pairs, inter, s),
                     "grouped w4a16 silu_mul");
+    PfMark("moe.silu");
     qwen4moe::Check(kCtx,
                     qwen4moe::GroupedW4a16GemmRows(w4.down_group, w4moe_h_f16.data(), w4moe_plan.data(), w4.down_wq,
                                                    w4.down_wsz, w4moe_yp.data(), inter, hidden_dim, max_groups,
                                                    /*index_by_token=*/false, s),
                     "grouped w4a16 down rows");
+    PfMark("moe.down");
     qwen4moe::Check(kCtx,
                     qwen4moe::GroupedW4a16CombineRows(w4moe_yp.data(), w4moe_plan.data() + qwen4moe::kMoePlanPosOfSrc,
                                                      w4moe_weights.data(), w4moe_shared_y.data(),
                                                      w4moe_shared_gate_logit.data(), blk.data(), r, top_k, hidden_dim,
                                                      s),
                     "grouped w4a16 combine rows");
+    PfMark("moe.combine");
   }
 }
 
@@ -1140,7 +1254,7 @@ void Qwen4MoeStage::Impl::RunMoe(LayerRt& L, const Qwen4MoeChunk& c) {
     RunMoeGroupedDecode(L);
     return;
   }
-  if (L.grouped_w4a16 && !capture && c.rows >= 1 && c.rows <= w4moe_max_rows) {
+  if (L.grouped_w4a16 && !capture && c.rows >= 1 && c.rows <= std::max(w4moe_max_rows, w4moe_prefill_rows)) {
     RunMoeGroupedW4a16(L, c.rows);
     return;
   }
@@ -1154,7 +1268,7 @@ void Qwen4MoeStage::Impl::RunMoe(LayerRt& L, const Qwen4MoeChunk& c) {
                                                                      : e.expert_down[static_cast<size_t>(expert)];
     qwen4moe::ApplyBf16Linear(s, expert_arena, *w, xin, y, rows);
   };
-  moe->Forward(s, arena, L.moe_w, x.data(), blk.data(), c.rows, fn);
+  moe->Forward(s, arena, L.moe_w, x.data(), blk.data(), c.rows, fn, pf_active ? &pf_mark_fn : nullptr);
   if (capture) {
     Cap(L.index, "topk_ids", moe->last_ids(), Qwen4MoeCapture::Dtype::kI32, c.rows, cfg.num_experts_per_tok,
         c.first_pos, /*on_host=*/true);
@@ -1186,6 +1300,8 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
   int64_t unit_layers = bounded ? tp::UnitLayersForContext(m.submit_layers, c.first_pos + T) : 0;
   if (bounded && T > 64) unit_layers = std::max<int64_t>(1, unit_layers * 64 / T);
   if (bounded) m.submit.Reset();
+  m.pf_active = m.pf_on && c.is_prefill && !m.capture && c.only_layer < 0;
+  m.PfMark("start");
   if (m.has_qsa) {
     for (int64_t t = 0; t < T; ++t) m.positions_host[static_cast<size_t>(t)] = static_cast<int32_t>(c.first_pos + t);
     R4DX_HIP_CHECK(hipMemcpyAsync(m.positions.data(), m.positions_host.data(), static_cast<size_t>(T) * 4,
@@ -1209,7 +1325,10 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
   for (auto& lp : m.layers) {
     LayerRt& L = *lp;
     if (c.only_layer >= 0 && L.index != c.only_layer) continue;
-    if (bounded && L.index > m.first && (L.index - m.first) % unit_layers == 0) m.submit.EndUnit(s);
+    if (bounded && L.index > m.first && (L.index - m.first) % unit_layers == 0) {
+      m.submit.EndUnit(s);
+      m.PfMark("submit");
+    }
     m.CapBf16(L.index, "residual_in", m.h.data(), T, m.wide, c.first_pos);
 
     if (L.ple) {
@@ -1228,6 +1347,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
         L.ple->Forward(s, m.arena, m.h.data(), m.ple_emb.data(), T);
       }
       m.arena.Reset();
+      m.PfMark("ple");
       m.CapBf16(L.index, "residual_ple", m.h.data(), T, m.wide, c.first_pos);
     }
 
@@ -1253,17 +1373,22 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
     // ---- mixer block ----
     L.hc_attn->Prep(s, m.arena, m.h.data(), T, m.x.data(), m.inj.data());
     m.arena.Reset();
+    m.PfMark("hc");
     m.CapBf16(L.index, "attn_mix", m.x.data(), T, m.hidden, c.first_pos);
     m.CapBf16(L.index, "attn_inject", m.inj.data(), T, m.hc, c.first_pos);
     if (L.qsa) {
       m.RunQsa(L, c);
+      m.PfMark("qsa");
     } else {
       m.RunGdn(L, c);
+      m.PfMark("gdn");
     }
     m.AllReduceBlock(T);
+    m.PfMark("allreduce");
     m.arena.Reset();
     m.CapBf16(L.index, "attn_out", m.blk.data(), T, m.hidden, c.first_pos);
     L.hc_attn->Inject(s, m.h.data(), m.blk.data(), m.inj.data(), T, m.h.data());
+    m.PfMark("hc");
     m.CapBf16(L.index, "residual_attn", m.h.data(), T, m.wide, c.first_pos);
 
     // ---- MoE block ----
@@ -1279,13 +1404,16 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
     } else {
       L.hc_mlp->Prep(s, m.arena, m.h.data(), T, m.x.data(), m.inj.data());
       m.arena.Reset();
+      m.PfMark("hc");
       m.CapBf16(L.index, "mlp_mix", m.x.data(), T, m.hidden, c.first_pos);
       m.CapBf16(L.index, "mlp_inject", m.inj.data(), T, m.hc, c.first_pos);
       m.RunMoe(L, c);
       m.AllReduceBlock(T);
+      m.PfMark("allreduce");
       m.arena.Reset();
       m.CapBf16(L.index, "moe_out", m.blk.data(), T, m.hidden, c.first_pos);
       L.hc_mlp->Inject(s, m.h.data(), m.blk.data(), m.inj.data(), T, m.h.data());
+      m.PfMark("hc");
     }
     m.CapBf16(L.index, "residual_out", m.h.data(), T, m.wide, c.first_pos);
   }
@@ -1305,6 +1433,10 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
   }
   if (!is_decode && !(c.verify && !m.capture)) m.stream.Synchronize();
   m.last_run_ms = MsSince(t0);
+  if (m.pf_active) {
+    m.PfCollect(T, m.last_run_ms);
+    m.pf_active = false;
+  }
 }
 
 // ---- head -----------------------------------------------------------------------------------------------------------
@@ -1668,6 +1800,7 @@ tp::SubmitBounder::Stats Qwen4MoeStage::SubmitStats() const { return impl_->subm
 void Qwen4MoeStage::Reset() {
   Impl& m = *impl_;
   Qwen4MoeDeviceScope dev(m.device);
+  m.PfReport();
   const hipStream_t s = m.stream.get();
   for (auto& lp : m.layers) {
     LayerRt& L = *lp;

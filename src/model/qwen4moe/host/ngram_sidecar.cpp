@@ -99,12 +99,33 @@ NgramSidecar NgramSidecar::Open(const std::filesystem::path& path, bool allow_tr
   if (size < NgramSidecarHeader::kHeaderBytes)
     throw std::runtime_error("ngram sidecar: " + shown + " is " + std::to_string(size) + " bytes, shorter than the " +
                              std::to_string(NgramSidecarHeader::kHeaderBytes) + "-byte header");
-  std::ifstream f(path, std::ios::binary);
-  if (!f) throw std::runtime_error("ngram sidecar: cannot open " + shown);
   std::vector<uint8_t> buf(NgramSidecarHeader::kHeaderBytes);
-  f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
-  if (static_cast<size_t>(f.gcount()) != buf.size())
-    throw std::runtime_error("ngram sidecar: short read of the header of " + shown);
+  // The header is read unbuffered, like the rows. A buffered read here would give the file a cache map, and for the few
+  // seconds until the cache manager lazily tears it down every unbuffered sector read pays for cache coherency: the
+  // reader ran at ~5k instead of ~95k sectors/s for the first 2-4 s after Open (tool_ngram_read_bench).
+  bool have_header = false;
+  {
+    static_assert(NgramSidecarHeader::kHeaderBytes % 4096 == 0, "the unbuffered header read is whole sectors");
+    const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+      void* aligned = VirtualAlloc(nullptr, buf.size(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);  // page-aligned
+      DWORD got = 0;
+      if (aligned != nullptr && ReadFile(h, aligned, static_cast<DWORD>(buf.size()), &got, nullptr) && got == buf.size()) {
+        std::memcpy(buf.data(), aligned, buf.size());
+        have_header = true;
+      }
+      if (aligned != nullptr) VirtualFree(aligned, 0, MEM_RELEASE);
+      CloseHandle(h);
+    }
+  }
+  if (!have_header) {  // e.g. a file system without unbuffered I/O
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("ngram sidecar: cannot open " + shown);
+    f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    if (static_cast<size_t>(f.gcount()) != buf.size())
+      throw std::runtime_error("ngram sidecar: short read of the header of " + shown);
+  }
 
   NgramSidecar s;
   try {

@@ -133,11 +133,14 @@ struct Qwen4MoeMtpRefs {
   Qwen4MoeHcRefs hc_final;                          // inject null
 };
 
+// The largest prefill chunk a stage takes: the grouped MoE plan's pair cap (kMoePlanMaxPairs = 8192) at top-8.
+inline constexpr int64_t kStageMaxRows = 1024;
+
 struct Qwen4MoeStageOptions {
   int device = 0;
   Qwen4MoeConfig config;
   int64_t max_ctx = 0;       // KV / QSA capacity in tokens
-  int64_t max_rows = 256;    // rows per chunk (<= QsaLayerCore::kMaxChunk)
+  int64_t max_rows = 256;    // rows per chunk (<= kStageMaxRows; QSA layers run it in 256-row pieces)
   bool prompt_checkpoint = false;
   int64_t spec_window = 1;   // > 1 enables GDN write-once + PLE conv spec + HeadRows
   // --tp 2: non-null on every rank when config.tp_world > 1 (world / rank must match).

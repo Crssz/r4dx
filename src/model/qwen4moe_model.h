@@ -82,6 +82,8 @@ struct Qwen4MoeModelOptions {
 class Qwen4MoeModel {
  public:
   static constexpr int64_t kChunkRows = 256;
+  // The prompt prefill's chunk (R4DX_Q4_PREFILL_CHUNK overrides): 1024 rows halve the MoE GEMM time vs 256 (32k, TP1).
+  static constexpr int64_t kPrefillChunkRows = 1024;
 
   // Loads the container (one range per stage), builds the stages and the n-gram path, zeroes the state. Prints one
   // line per stage to stderr (layers, device, bytes).
@@ -184,6 +186,14 @@ class Qwen4MoeModel {
   // R4DX_Q4_PROFILE=1: every decode step's Timings is summed; the mean is printed to stderr by Reset() and the destructor.
   void ProfileDecodeStep();
   void ReportDecodeProfile() noexcept;
+  // R4DX_Q4_PREFILL_PROFILE=1: every Prefill's Timings is summed; printed to stderr by Reset() and the destructor (the
+  // stages print their own per-phase GPU breakdown next to it).
+  void ReportPrefillProfile() noexcept;
+  bool pf_profile_ = false;
+  // Prefill chunk rows: R4DX_Q4_PREFILL_CHUNK (1..kStageMaxRows), default kPrefillChunkRows. Decode / verify are unaffected.
+  int64_t chunk_rows_ = kPrefillChunkRows;
+  Timings pf_sum_;
+  int64_t pf_rows_ = 0;
 
   Qwen4MoeModelOptions opt_;
   Qwen4MoeConfig cfg_;
@@ -201,13 +211,38 @@ class Qwen4MoeModel {
   std::optional<qwen4moe::NgramSidecarHeader> ngram_header_;
   std::unique_ptr<qwen4moe::NgramIds> ngram_ids_;
   std::unique_ptr<qwen4moe::NgramReader> ngram_reader_;
-  core::PinnedBuffer<int64_t> ngram_ids_host_;    // [kChunkRows, 16]
-  core::PinnedBuffer<uint16_t> ngram_rows_host_;  // [kChunkRows, ple_embed_dim]
+  // Two buffer pairs: chunk k reads into ngram_cur_, the prefetch of chunk k + 1 into the other one.
+  core::PinnedBuffer<int64_t> ngram_ids_host_[2];    // [chunk_rows_, 16]
+  core::PinnedBuffer<uint16_t> ngram_rows_host_[2];  // [chunk_rows_, ple_embed_dim]
+  int ngram_cur_ = 0;
   std::optional<qwen4moe::NgramReader::Handle> ngram_pending_;
   double ngram_wait_ms_ = 0;
+  // Prefill's look-ahead: the next chunk's n-gram reads, submitted once the current chunk's rows have arrived (WaitNgramRows
+  // runs ngram_next_), consumed by the RunChunk at `pos` with `rows` rows. `pre` is the id generator's state before the
+  // prefetch generated, restored when the prefetch is dropped unused. R4DX_Q4_NGRAM_PREFETCH=0 turns it off.
+  struct NgramPrefetch {
+    qwen4moe::NgramReader::Handle handle;
+    int buf;
+    int64_t pos;
+    int64_t rows;
+    qwen4moe::NgramIds::State pre;
+  };
+  std::optional<NgramPrefetch> ngram_prefetch_;
+  std::function<void()> ngram_next_;
+  bool ngram_prefetch_on_ = true;
+  void PrefetchNgram(const int32_t* tokens, int64_t rows, int64_t pos);
+  void DropNgramPrefetch() noexcept;
 
-  core::PinnedBuffer<uint16_t> embed_rows_host_;  // [kChunkRows, hidden]
-  core::PinnedBuffer<uint16_t> handoff_host_;     // [kChunkRows, hc * hidden]
+  // Two of each: the pipelined prefill (PrefillPipelined) fills [k & 1] for chunk k while stage 1 still reads chunk k - 1's.
+  // Every other path uses [0].
+  core::PinnedBuffer<uint16_t> embed_rows_host_[2];  // [chunk_rows_, hidden]
+  core::PinnedBuffer<uint16_t> handoff_host_[2];     // [chunk_rows_, hc * hidden]
+  // Two-stage prefill with stage 0 on chunk k + 1 while stage 1 runs chunk k (a worker thread drives stage 1).
+  // R4DX_Q4_PREFILL_PIPELINE=0 turns it off.
+  bool pipeline_on_ = true;
+  std::vector<float> PrefillPipelined(const std::vector<int32_t>& token_ids);
+  // The host half of a chunk's start: embedding rows into `embed_dst` (validates the ids), n-gram ids + reads.
+  void PrepChunkHost(const int32_t* tokens, int64_t rows, uint16_t* embed_dst);
 
   int64_t pos_ = 0;
   int64_t mtp_draft_k_ = 0;

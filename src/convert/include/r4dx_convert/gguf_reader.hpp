@@ -170,7 +170,10 @@ enum class GgmlType : uint32_t {
   kF32 = 0,
   kF16 = 1,
   kQ8_0 = 8,
+  kQ4_K = 12,
   kQ5_K = 13,
+  kQ6_K = 14,
+  kIQ4_NL = 20,
   kIQ3_S = 21,
   kIQ4_XS = 23,
   kI8 = 24,
@@ -185,8 +188,11 @@ enum class GgmlType : uint32_t {
 inline int64_t GgmlBlockSize(GgmlType t) {
   switch (t) {
     case GgmlType::kQ8_0:
+    case GgmlType::kIQ4_NL:
       return 32;
+    case GgmlType::kQ4_K:
     case GgmlType::kQ5_K:
+    case GgmlType::kQ6_K:
     case GgmlType::kIQ3_S:
     case GgmlType::kIQ4_XS:
       return 256;
@@ -212,8 +218,14 @@ inline int64_t GgmlTypeSize(GgmlType t) {
       return 8;
     case GgmlType::kQ8_0:
       return 34;   // 2 (f16 scale) + 32 (int8) per block of 32 elements
+    case GgmlType::kIQ4_NL:
+      return 18;   // 2 (f16 d) + 16 (two 4-bit codes per byte) per block of 32 elements
+    case GgmlType::kQ4_K:
+      return 144;  // 2 (d) + 2 (dmin) + 12 (scales) + 128 (qs) per 256 elements
     case GgmlType::kQ5_K:
       return 176;  // 2 (d) + 2 (dmin) + 12 (scales) + 32 (qh) + 128 (qs) per 256 elements
+    case GgmlType::kQ6_K:
+      return 210;  // 128 (ql) + 64 (qh) + 16 (int8 scales) + 2 (d) per 256 elements
     case GgmlType::kIQ3_S:
       return 110;  // 2 (d) + 64 (qs) + 8 (qh) + 32 (signs) + 4 (scales) per 256 elements
     case GgmlType::kIQ4_XS:
@@ -230,7 +242,10 @@ inline const char* GgmlTypeName(GgmlType t) {
     case GgmlType::kF16: return "F16";
     case GgmlType::kBF16: return "BF16";
     case GgmlType::kQ8_0: return "Q8_0";
+    case GgmlType::kQ4_K: return "Q4_K";
     case GgmlType::kQ5_K: return "Q5_K";
+    case GgmlType::kQ6_K: return "Q6_K";
+    case GgmlType::kIQ4_NL: return "IQ4_NL";
     case GgmlType::kIQ3_S: return "IQ3_S";
     case GgmlType::kIQ4_XS: return "IQ4_XS";
     case GgmlType::kI8: return "I8";
@@ -384,42 +399,7 @@ class GgufReader {
     const GgufTensorInfo& info = TensorInfo(name);
     const int64_t n = info.ElemCount();
     std::vector<float> out(static_cast<size_t>(n));
-    const uint8_t* data = TensorData(name);
-    switch (info.type) {
-      case GgmlType::kF32: {
-        std::memcpy(out.data(), data, static_cast<size_t>(n) * 4);
-        break;
-      }
-      case GgmlType::kF16: {
-        const uint16_t* src = reinterpret_cast<const uint16_t*>(data);
-        for (int64_t i = 0; i < n; ++i) out[static_cast<size_t>(i)] = r4dx::core::F16ToFloat(src[i]);
-        break;
-      }
-      case GgmlType::kBF16: {
-        const uint16_t* src = reinterpret_cast<const uint16_t*>(data);
-        for (int64_t i = 0; i < n; ++i) out[static_cast<size_t>(i)] = r4dx::core::Bf16ToFloat(src[i]);
-        break;
-      }
-      case GgmlType::kQ8_0: {
-        DequantQ8_0ToF32(data, n, out.data());
-        break;
-      }
-      case GgmlType::kQ5_K: {
-        DequantQ5_KToF32(data, n, out.data());
-        break;
-      }
-      case GgmlType::kIQ3_S: {
-        DequantIQ3_SToF32(data, n, out.data());
-        break;
-      }
-      case GgmlType::kIQ4_XS: {
-        DequantIQ4_XSToF32(data, n, out.data());
-        break;
-      }
-      default:
-        throw std::runtime_error(std::string("gguf: DequantToF32 unsupported ggml_type ") +
-                                  GgmlTypeName(info.type) + " for '" + name + "'");
-    }
+    DequantRawToF32(info.type, TensorData(name), n, out.data(), name);
     return out;
   }
 
@@ -460,8 +440,17 @@ class GgufReader {
       case GgmlType::kQ8_0:
         DequantQ8_0ToF32(data, n, out);
         break;
+      case GgmlType::kQ4_K:
+        DequantQ4_KToF32(data, n, out);
+        break;
       case GgmlType::kQ5_K:
         DequantQ5_KToF32(data, n, out);
+        break;
+      case GgmlType::kQ6_K:
+        DequantQ6_KToF32(data, n, out);
+        break;
+      case GgmlType::kIQ4_NL:
+        DequantIQ4_NLToF32(data, n, out);
         break;
       case GgmlType::kIQ3_S:
         DequantIQ3_SToF32(data, n, out);
@@ -549,6 +538,101 @@ class GgufReader {
         is += 2;
         u1 <<= 2;
         u2 <<= 2;
+      }
+    }
+  }
+
+  // The packed 6-bit (scale, min) pair `j` of a Q4_K / Q5_K block's 12 scale bytes.
+  static void GetScaleMinK4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+    if (j < 4) {
+      d = q[j] & 63;
+      m = q[j + 4] & 63;
+    } else {
+      d = static_cast<uint8_t>((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4));
+      m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+  }
+
+  // Q4_K: 8 sub-blocks of 32, value = d * sc * q - dmin * m, q a 4-bit code (low nibbles first).
+  static void DequantQ4_KToF32(const uint8_t* data, int64_t n_elems, float* out) {
+    if (n_elems % 256 != 0)
+      throw std::runtime_error("gguf: Q4_K element count not a multiple of 256");
+    const int64_t n_blocks = n_elems / 256;
+    for (int64_t b = 0; b < n_blocks; ++b) {
+      const uint8_t* blk = data + static_cast<size_t>(b) * 144;
+      uint16_t d16, dmin16;
+      std::memcpy(&d16, blk, 2);
+      std::memcpy(&dmin16, blk + 2, 2);
+      const float d = r4dx::core::F16ToFloat(d16);
+      const float dmin = r4dx::core::F16ToFloat(dmin16);
+      const uint8_t* scales = blk + 4;
+      const uint8_t* q = blk + 16;
+      float* y = out + b * 256;
+      int is = 0;
+      for (int j = 0; j < 256; j += 64) {
+        uint8_t sc, m;
+        GetScaleMinK4(is + 0, scales, sc, m);
+        const float d1 = d * sc, m1 = dmin * m;
+        GetScaleMinK4(is + 1, scales, sc, m);
+        const float d2 = d * sc, m2 = dmin * m;
+        for (int l = 0; l < 32; ++l) *y++ = d1 * static_cast<float>(q[l] & 0xF) - m1;
+        for (int l = 0; l < 32; ++l) *y++ = d2 * static_cast<float>(q[l] >> 4) - m2;
+        q += 32;
+        is += 2;
+      }
+    }
+  }
+
+  // Q6_K: 16 sub-blocks of 16, value = d * int8 scale * (6-bit code - 32); 4 low bits in ql, 2 high in qh.
+  static void DequantQ6_KToF32(const uint8_t* data, int64_t n_elems, float* out) {
+    if (n_elems % 256 != 0)
+      throw std::runtime_error("gguf: Q6_K element count not a multiple of 256");
+    const int64_t n_blocks = n_elems / 256;
+    for (int64_t b = 0; b < n_blocks; ++b) {
+      const uint8_t* blk = data + static_cast<size_t>(b) * 210;
+      const uint8_t* ql = blk;
+      const uint8_t* qh = blk + 128;
+      const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192);
+      uint16_t d16;
+      std::memcpy(&d16, blk + 208, 2);
+      const float d = r4dx::core::F16ToFloat(d16);
+      float* y = out + b * 256;
+      for (int n = 0; n < 256; n += 128) {
+        for (int l = 0; l < 32; ++l) {
+          const int is = l / 16;
+          const int q1 = static_cast<int>((ql[l + 0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+          const int q2 = static_cast<int>((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+          const int q3 = static_cast<int>((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+          const int q4 = static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+          y[l + 0] = d * static_cast<float>(sc[is + 0]) * static_cast<float>(q1);
+          y[l + 32] = d * static_cast<float>(sc[is + 2]) * static_cast<float>(q2);
+          y[l + 64] = d * static_cast<float>(sc[is + 4]) * static_cast<float>(q3);
+          y[l + 96] = d * static_cast<float>(sc[is + 6]) * static_cast<float>(q4);
+        }
+        y += 128;
+        ql += 64;
+        qh += 32;
+        sc += 8;
+      }
+    }
+  }
+
+  // IQ4_NL: blocks of 32, value = d * kvalues_iq4nl[code] (low nibbles = elements 0..15, high = 16..31).
+  static void DequantIQ4_NLToF32(const uint8_t* data, int64_t n_elems, float* out) {
+    if (n_elems % 32 != 0)
+      throw std::runtime_error("gguf: IQ4_NL element count not a multiple of 32");
+    static constexpr int8_t kIq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+    const int64_t n_blocks = n_elems / 32;
+    for (int64_t b = 0; b < n_blocks; ++b) {
+      const uint8_t* blk = data + static_cast<size_t>(b) * 18;
+      uint16_t d16;
+      std::memcpy(&d16, blk, 2);
+      const float d = r4dx::core::F16ToFloat(d16);
+      const uint8_t* qs = blk + 2;
+      float* y = out + b * 32;
+      for (int j = 0; j < 16; ++j) {
+        y[j + 0] = d * static_cast<float>(kIq4nl[qs[j] & 0xf]);
+        y[j + 16] = d * static_cast<float>(kIq4nl[qs[j] >> 4]);
       }
     }
   }

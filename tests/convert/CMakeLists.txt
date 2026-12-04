@@ -334,6 +334,12 @@ endif()
 add_test(NAME convert_qwen4moe_fixtures COMMAND convert_qwen4moe_fixtures)
 set_tests_properties(convert_qwen4moe_fixtures PROPERTIES SKIP_RETURN_CODE 77)
 
+# convert_qwen4moe_gguf: the GGUF source (--gguf-source) against the HF bf16 tensors on disk (skips 77 without them).
+add_executable(convert_qwen4moe_gguf test_convert_qwen4moe_gguf.cpp)
+target_link_libraries(convert_qwen4moe_gguf PRIVATE r4dx_convert_qwen4moe)
+add_test(NAME convert_qwen4moe_gguf COMMAND convert_qwen4moe_gguf)
+set_tests_properties(convert_qwen4moe_gguf PROPERTIES SKIP_RETURN_CODE 77)
+
 add_executable(convert_qwen4moe test_convert_qwen4moe.cpp)
 target_link_libraries(convert_qwen4moe PRIVATE r4dx_convert_qwen4moe)
 if(TARGET r4dx-convert)

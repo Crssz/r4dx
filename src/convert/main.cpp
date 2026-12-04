@@ -23,6 +23,8 @@
 //                 [--trellis-manifest-sha256 <hex>] [--trellis-verify full|none]
 //                 [--trellis-allow-basis exl3] [--trellis-prescale-log2 <int>]]
 //                [--ngram-sidecar <tools/reference/qwen4moe/ngram_sidecar.py output>]  (qwen4_moe only; required there)
+//                [--gguf-source <llama.cpp qwen4exp .gguf>]  (qwen4_moe only: the text / lm_head / mtp tensors come
+//                 from the GGUF, dequantized; --input is the HF directory for config.json and model.visual.*)
 //                [--plan-only]  (qwen4_moe only: register, audit and plan every tensor, print the container's
 //                 tensor count / data bytes / header size and per-phase seconds, then exit WITHOUT writing --output)
 //
@@ -286,6 +288,7 @@
 #include "lfm2_layout.hpp"
 #include "llama_layout.hpp"
 #include "awq_source.hpp"
+#include "qwen4moe_gguf_source.hpp"
 #include "fused_experts_source.hpp"
 #include "qwen35moe_layout.hpp"
 #include "qwen4moe_layout.hpp"
@@ -521,6 +524,9 @@ struct AppArgs {
 
   // --ngram-sidecar (qwen4_moe only, required there): the n-gram table's sidecar file.
   std::string ngram_sidecar;
+  // --gguf-source (qwen4_moe only): a llama.cpp `qwen4exp` GGUF that supplies every text / lm_head / mtp tensor
+  // (qwen4moe_gguf_source.hpp); --input still names the HF directory (config.json, index, model.visual.* shards).
+  std::string gguf_source;
   bool plan_only = false;
 };
 
@@ -649,6 +655,7 @@ AppArgs ParseArgs(int argc, char** argv) {
     else if (arg == "--record-reuse-guard") a.record_reuse_guard = true;
     else if (arg == "--trellis-from") a.trellis.from = next(i);
     else if (arg == "--ngram-sidecar") a.ngram_sidecar = next(i);
+    else if (arg == "--gguf-source") a.gguf_source = next(i);
     else if (arg == "--plan-only") a.plan_only = true;
     else if (arg == "--trellis-manifest-sha256") {
       a.trellis.manifest_sha256 = next(i);
@@ -1890,6 +1897,8 @@ int RunConvert(const AppArgs& args) {
   const bool is_q35moe = config.value("model_type", std::string()) == r4dx_convert::qwen35moe::kModelArch;
   if (!is_qwen4 && !args.ngram_sidecar.empty())
     throw std::runtime_error("--ngram-sidecar applies to qwen4_moe checkpoints only (this one is not qwen4_moe)");
+  if (!is_qwen4 && !args.gguf_source.empty())
+    throw std::runtime_error("--gguf-source applies to qwen4_moe checkpoints only (this one is not qwen4_moe)");
   if (!is_qwen4 && !is_q35moe && !is_inkling2 && args.plan_only)
     throw std::runtime_error("--plan-only applies to qwen4_moe, qwen3_5_moe and inkling2_loop checkpoints only");
   r4dx_convert::qwen35moe::TextShape mshape;
@@ -2184,7 +2193,16 @@ int RunConvert(const AppArgs& args) {
   // every `<b>.weight_packed/_scale/_zero_point/_shape` quad appears as one bf16 `<b>.weight`. Any other
   // checkpoint is untouched (0 linears, nothing installed).
   const auto t_awq0 = std::chrono::steady_clock::now();
-  const size_t awq_linears = r4dx_convert::awq::InstallAwqSource(model, config);
+  // qwen4_moe --gguf-source: every text / lm_head / mtp tensor from a llama.cpp GGUF (no AWQ, no fused experts).
+  std::shared_ptr<r4dx_convert::qwen4moe_gguf::GgufOverlay> gguf_source;
+  if (!args.gguf_source.empty()) {
+    if (config.contains("quantization_config") && config.at("quantization_config").is_object())
+      throw std::runtime_error("--gguf-source: config.json has a quantization_config; use the bf16 checkpoint's config");
+    gguf_source = r4dx_convert::qwen4moe_gguf::InstallGgufSource(model, args.gguf_source, config);
+    std::cout << "[r4dx-convert] gguf source: " << gguf_source->TensorCount() << " virtual tensor(s) from "
+              << args.gguf_source << " " << gguf_source->SourceTypes().dump() << "\n";
+  }
+  const size_t awq_linears = gguf_source ? 0 : r4dx_convert::awq::InstallAwqSource(model, config);
   if (awq_linears > 0)
     std::cout << "[r4dx-convert] awq source: " << awq_linears
               << " pack-quantized linear(s) (int4, group 128, asymmetric) dequantized to bf16 on demand\n";
@@ -2200,7 +2218,7 @@ int RunConvert(const AppArgs& args) {
       throw std::runtime_error("qwen3_5_moe: the checkpoint has no fused mlp.experts.gate_up_proj / down_proj tensors");
     std::cout << "[r4dx-convert] fused experts source: " << fused_expert_tensors
               << " virtual per-expert tensor(s) over the fused gate_up_proj / down_proj\n";
-  } else if (is_qwen4 && awq_linears == 0) {
+  } else if (is_qwen4 && awq_linears == 0 && !gguf_source) {
     fused_expert_tensors = r4dx_convert::fused_experts::InstallFusedExpertsSource(model);
     if (fused_expert_tensors > 0) {
       std::cout << "[r4dx-convert] fused experts source: " << fused_expert_tensors
@@ -3422,6 +3440,14 @@ int RunConvert(const AppArgs& args) {
         awq_linears > 0 ? nlohmann::json({{"format", "pack-quantized"}, {"num_bits", 4}, {"group_size", 128},
                                            {"symmetric", false}, {"linears", awq_linears}})
                         : nlohmann::json("none (bf16 checkpoint)");
+    if (gguf_source) {
+      const std::string& p = args.gguf_source;
+      metadata["r4dx_convert_run"]["gguf_source"] = {
+          {"filename", p.substr(p.find_last_of("/\\") + 1)},
+          {"tensors", gguf_source->Reader().TensorNames().size()},
+          {"types", gguf_source->SourceTypes()},
+          {"note", "dequantized from llama.cpp qwen4exp GGUF types to bf16, llama.cpp's convert transforms inverted"}};
+    }
     metadata["r4dx_convert_run"]["skipped"] = {
         "vision.* (model.visual.*): milestone 1 is text only",
         "mtp.*: not converted yet",

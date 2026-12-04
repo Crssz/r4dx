@@ -311,9 +311,199 @@ def verify(model_dir: str | Path, sidecar: str | Path, samples: int = 1000, samp
     return errors
 
 
+# ---- from-gguf: the table of a llama.cpp `qwen4exp` GGUF (per_layer_token_embd.weight) ----------------------------
+# llama.cpp's convert (conversion/qwen4exp.py _place_ple_shard) concatenates the shards in shard-index order into one
+# [rows, head_dim] tensor, so its row r is HF's global row r. Types handled: IQ4_NL (blocks of 32: f16 d + 16 bytes of
+# 4-bit codes, value = d * KVALUES_IQ4NL[code], low nibbles = elements 0..15), F16, BF16, F32. Rows are written as bf16
+# (round to nearest even), the sidecar's only row format.
+_GGUF_SCALAR = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+_KVALUES_IQ4NL = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], dtype=np.float32)
+_GGML_IQ4_NL, _GGML_F32, _GGML_F16, _GGML_BF16 = 20, 0, 1, 30
+_PLE_TABLE = "per_layer_token_embd.weight"
+
+
+def read_gguf_header(path: str | Path) -> tuple[dict, dict, int]:
+    """(metadata kv, {tensor name: (ne, ggml type, offset)}, absolute data start) of a GGUF v3 file."""
+    with open(path, "rb") as f:
+        def rd(fmt):
+            s = struct.calcsize(fmt)
+            return struct.unpack(fmt, f.read(s))[0]
+
+        def rstr():
+            return f.read(rd("<Q")).decode("utf-8", "replace")
+
+        def rval(t):
+            if t in _GGUF_SCALAR:
+                return rd(_GGUF_SCALAR[t])
+            if t == 8:
+                return rstr()
+            if t == 9:
+                et, n = rd("<I"), rd("<Q")
+                return [rval(et) for _ in range(n)]
+            raise ValueError(f"{path}: unknown GGUF value type {t}")
+
+        if f.read(4) != b"GGUF":
+            raise ValueError(f"{path}: not a GGUF file")
+        if rd("<I") != 3:
+            raise ValueError(f"{path}: only GGUF v3 is read")
+        n_tensors, n_kv = rd("<Q"), rd("<Q")
+        kv = {}
+        for _ in range(n_kv):
+            key = rstr()
+            kv[key] = rval(rd("<I"))
+        tensors = {}
+        for _ in range(n_tensors):
+            name = rstr()
+            ne = [rd("<Q") for _ in range(rd("<I"))]
+            tensors[name] = (ne, rd("<I"), rd("<Q"))
+        align = int(kv.get("general.alignment", 32))
+        pos = f.tell()
+        return kv, tensors, pos + (-pos) % align
+
+
+def _f32_to_bf16(x: np.ndarray) -> np.ndarray:
+    u = x.astype(np.float32, copy=False).view(np.uint32)
+    return ((u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+
+
+def _dequant_rows(raw: bytes, ggml_type: int, nrows: int, head_dim: int) -> np.ndarray:
+    """`nrows` rows of the table as float32 [nrows, head_dim]."""
+    if ggml_type == _GGML_IQ4_NL:
+        blk = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 18)
+        d = blk[:, :2].copy().view(np.float16).astype(np.float32)          # [nb, 1]
+        qs = blk[:, 2:]
+        codes = np.concatenate([qs & 0x0F, qs >> 4], axis=1)                 # [nb, 32]: low nibbles, then high
+        return (d * _KVALUES_IQ4NL[codes]).reshape(nrows, head_dim)
+    if ggml_type == _GGML_F16:
+        return np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(nrows, head_dim)
+    if ggml_type == _GGML_BF16:
+        return (np.frombuffer(raw, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(nrows, head_dim)
+    if ggml_type == _GGML_F32:
+        return np.frombuffer(raw, dtype=np.float32).reshape(nrows, head_dim)
+    raise ValueError(f"{_PLE_TABLE}: ggml type {ggml_type} is not handled (IQ4_NL, F16, BF16, F32 are)")
+
+
+def _row_bytes_in_gguf(ggml_type: int, head_dim: int) -> int:
+    if ggml_type == _GGML_IQ4_NL:
+        if head_dim % 32:
+            raise ValueError(f"head_dim {head_dim} is not a multiple of IQ4_NL's 32-element block")
+        return head_dim // 32 * 18
+    return head_dim * {_GGML_F16: 2, _GGML_BF16: 2, _GGML_F32: 4}[ggml_type]
+
+
+def gguf_header_for(gguf_path: str | Path, config_path: str | Path) -> tuple[SidecarHeader, int, int, int]:
+    """(sidecar header without sha, GGUF data offset of the table, its ggml type, its row bytes); checks the GGUF's
+    n-gram constants against the config's NGramHash."""
+    kv, tensors, data_start = read_gguf_header(gguf_path)
+    if kv.get("general.architecture") != "qwen4exp":
+        raise ValueError(f"{gguf_path}: general.architecture {kv.get('general.architecture')!r}, expected 'qwen4exp'")
+    if _PLE_TABLE not in tensors:
+        raise ValueError(f"{gguf_path}: no {_PLE_TABLE}")
+    ne, ggml_type, offset = tensors[_PLE_TABLE]
+    head_dim, rows = int(ne[0]), int(ne[1])
+    h = NGramHash.from_config_file(config_path)
+    checks = {
+        "qwen4exp.ple.layer_multipliers": [int(x) for x in h.multipliers],
+        "qwen4exp.ple.head_offsets": [int(x) for x in h.head_offsets],
+        "qwen4exp.ple.head_vocab_sizes": [int(x) for x in h.head_primes],
+        "qwen4exp.ple.ngram_size": h.ngram_size,
+        "qwen4exp.ple.heads_per_ngram": h.heads_per_ngram,
+        "qwen4exp.ple.eos_token_id": h.eos_token_id,
+        "qwen4exp.embedding_length_per_layer_input": h.head_dim,
+    }
+    bad = [f"{k}: GGUF {kv.get(k)!r} != config {v!r}" for k, v in checks.items() if kv.get(k) != v]
+    if rows != h.padded_rows:
+        bad.append(f"{_PLE_TABLE}: {rows} rows != config padded_rows {h.padded_rows}")
+    if bad:
+        raise ValueError("the GGUF's n-gram table is not this config's:\n  " + "\n  ".join(bad))
+    header = SidecarHeader(version=VERSION, rows=rows, row_bytes=head_dim * 2, heads=h.heads, head_dim=head_dim,
+                           ngram_size=h.ngram_size, heads_per_ngram=h.heads_per_ngram, eos_token_id=h.eos_token_id,
+                           seed=h.seed, multipliers=tuple(int(x) for x in h.multipliers),
+                           head_offsets=tuple(int(x) for x in h.head_offsets),
+                           head_primes=tuple(int(x) for x in h.head_primes), padded_rows=h.padded_rows,
+                           body_sha256=bytes(32))
+    return header, data_start + offset, ggml_type, _row_bytes_in_gguf(ggml_type, head_dim)
+
+
+def from_gguf(gguf_path: str | Path, config_path: str | Path, out: str | Path, chunk_rows: int = 1 << 20,
+              log=print) -> SidecarHeader:
+    header, table_offset, ggml_type, src_row_bytes = gguf_header_for(gguf_path, config_path)
+    out = Path(out)
+    partial = out.with_name(out.name + ".partial")
+    sha = hashlib.sha256()
+    try:
+        with open(gguf_path, "rb") as src, open(partial, "wb") as f:
+            f.write(bytes(HEADER_BYTES))
+            src.seek(table_offset)
+            done = 0
+            while done < header.rows:
+                n = min(chunk_rows, header.rows - done)
+                raw = src.read(n * src_row_bytes)
+                if len(raw) != n * src_row_bytes:
+                    raise IOError(f"{gguf_path}: truncated in {_PLE_TABLE} at row {done}")
+                body = _f32_to_bf16(_dequant_rows(raw, ggml_type, n, header.head_dim)).tobytes()
+                sha.update(body)
+                f.write(body)
+                done += n
+                if (done // chunk_rows) % 16 == 0 or done == header.rows:
+                    log(f"{done}/{header.rows} rows")
+            header = SidecarHeader(**{**header.__dict__, "body_sha256": sha.digest()})
+            f.seek(0)
+            f.write(header.pack())
+            f.flush()
+            os.fsync(f.fileno())
+        if partial.stat().st_size != HEADER_BYTES + header.rows * header.row_bytes:
+            raise IOError(f"{partial}: size {partial.stat().st_size} is wrong")
+        os.replace(partial, out)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    log(f"wrote {out}: {header.rows} rows x {header.row_bytes} B, sha256 {header.body_sha256.hex()}")
+    return header
+
+
+def verify_gguf(gguf_path: str | Path, config_path: str | Path, sidecar: str | Path, samples: int = 1000,
+                sample_seed: int = 0, log=print) -> list[str]:
+    """Problems found comparing a from-gguf sidecar with the GGUF table (header, body sha256, sampled rows)."""
+    want_header, table_offset, ggml_type, src_row_bytes = gguf_header_for(gguf_path, config_path)
+    with open(sidecar, "rb") as f, open(gguf_path, "rb") as src:
+        header = SidecarHeader.unpack(f.read(HEADER_BYTES))
+        errors = [f"header {d}" for d in header.diff(want_header)]
+        if errors:
+            return errors
+        sha = hashlib.sha256()
+        while chunk := f.read(_CHUNK_BYTES):
+            sha.update(chunk)
+        if sha.digest() != header.body_sha256:
+            errors.append(f"body sha256 {sha.hexdigest()} != header {header.body_sha256.hex()}")
+        rng = np.random.default_rng(sample_seed)
+        rows = sorted(set(rng.integers(0, header.rows, size=samples).tolist()) | {0, header.rows - 1})
+        for row in rows:
+            src.seek(table_offset + row * src_row_bytes)
+            want = _f32_to_bf16(_dequant_rows(src.read(src_row_bytes), ggml_type, 1, header.head_dim)).tobytes()
+            f.seek(HEADER_BYTES + row * header.row_bytes)
+            if f.read(header.row_bytes) != want:
+                errors.append(f"row {row} differs from the GGUF")
+                if len(errors) >= 20:
+                    break
+    log(f"verify {sidecar} against {gguf_path}: {len(rows)} rows compared, "
+        f"{'OK' if not errors else f'{len(errors)} problem(s)'}")
+    return errors
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
+    gp = sub.add_parser("from-gguf", help="write the sidecar from a llama.cpp qwen4exp GGUF's per_layer_token_embd")
+    gp.add_argument("--gguf", required=True)
+    gp.add_argument("--config", required=True, help="the HF config.json the GGUF was converted from")
+    gp.add_argument("--out", required=True)
+    gp.add_argument("--samples", type=int, default=1000, help="random rows compared by the post-write verify")
+    gv = sub.add_parser("verify-gguf", help="check a from-gguf sidecar against its GGUF")
+    gv.add_argument("--gguf", required=True)
+    gv.add_argument("--config", required=True)
+    gv.add_argument("--sidecar", required=True)
+    gv.add_argument("--samples", type=int, default=1000)
     rp = sub.add_parser("repack", help="write the sidecar from the checkpoint shards")
     rp.add_argument("--model-dir", required=True)
     rp.add_argument("--out", required=True)
@@ -326,6 +516,19 @@ def main(argv=None) -> int:
     vp.add_argument("--samples", type=int, default=1000)
     vp.add_argument("--sample-seed", type=int, default=0)
     args = ap.parse_args(argv)
+
+    if args.cmd in ("from-gguf", "verify-gguf"):
+        if args.cmd == "from-gguf":
+            header = from_gguf(args.gguf, args.config, args.out)
+            print(json.dumps({"rows": header.rows, "sha256": header.body_sha256.hex()}))
+            sidecar = args.out
+        else:
+            sidecar = args.sidecar
+        errors = verify_gguf(args.gguf, args.config, sidecar, args.samples)
+        if errors:
+            print("verify FAILED:\n  " + "\n  ".join(errors))
+            return 1
+        return 0
 
     if args.cmd == "repack":
         header = repack(args.model_dir, args.out)

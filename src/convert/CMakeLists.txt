@@ -31,9 +31,10 @@ target_link_libraries(r4dx_convert_llama PUBLIC r4dx_convert)
 
 # r4dx_convert_qwen4moe: the qwen4_moe branch -- its tensor layout, coverage audit, per-(layer, class)
 # trellis KB rule and n-gram sidecar record (qwen4moe_layout.hpp), and the virtual AWQ source that
-# presents compressed-tensors pack-quantized linears as bf16 `<b>.weight` tensors (awq_source.hpp).
+# presents compressed-tensors pack-quantized linears as bf16 `<b>.weight` tensors (awq_source.hpp), and the
+# GGUF source (qwen4moe_gguf_source.hpp: a llama.cpp qwen4exp GGUF under the HF names, --gguf-source).
 # Plain C++, no HIP, no weights.
-add_library(r4dx_convert_qwen4moe STATIC qwen4moe_layout.cpp awq_source.cpp)
+add_library(r4dx_convert_qwen4moe STATIC qwen4moe_layout.cpp awq_source.cpp qwen4moe_gguf_source.cpp)
 target_include_directories(r4dx_convert_qwen4moe PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(r4dx_convert_qwen4moe PUBLIC r4dx_convert)
 

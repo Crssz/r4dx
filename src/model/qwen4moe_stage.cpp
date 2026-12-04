@@ -952,6 +952,7 @@ void Qwen4MoeStage::Impl::RunGdn(LayerRt& L, const Qwen4MoeChunk& c) {
     call.num_accepted = num_accepted_valid ? num_accepted_dev.data() : nullptr;
     call.gdn_pending = book.Pending() ? num_accepted_dev.data() : nullptr;
   }
+  if (pf_active) call.mark = &pf_mark_fn;
   L.gdn->Forward(stream.get(), arena, *L.gdn_states, control, x.data(), blk.data(), c.rows, call);
 }
 

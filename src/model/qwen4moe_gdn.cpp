@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -37,6 +38,12 @@ void CheckPtr(const void* p, const char* name) {
 // super-chunk of the 27B path), else consecutive 64-row slices, the last one short -- each the call a chunk makes
 // (gdn_layer.cpp's seq_slice contract: the bytes equal the consecutive 64-row calls).
 int64_t SliceRows(int64_t T) { return (T <= kScanChunk || T % kScanChunk == 0) ? T : kScanChunk; }
+
+// R4DX_Q4_GDN_LEGACY=1: the pre-optimisation prefill path (64-row w4a16 GEMM launches, the old fallback tuning in linear.cpp).
+bool Legacy() {
+  static const bool v = [] { const char* e = std::getenv("R4DX_Q4_GDN_LEGACY"); return e != nullptr && e[0] == '1'; }();
+  return v;
+}
 
 }  // namespace
 
@@ -119,9 +126,12 @@ void Qwen4MoeGdn::Forward(hipStream_t s, core::Arena& arena, GdnStateManager& st
   const float scale = 1.0f / std::sqrt(static_cast<float>(K_));
   const int32_t slot = states.SlotForSeq(0);
 
+  // Prefill: the w4a16 projections launch up to 256 rows per GEMM (one cast + one launch per 256 rows, not per 64).
+  ScopedW4a16WideRows wide(call.is_prefill && T > 64 && !Legacy() ? 1024 : 0);
   // ---- projections ------------------------------------------------------------------------------------------------
   uint16_t* mixed_qkv = arena.Alloc<uint16_t>(static_cast<size_t>(T * conv_dim_));
   qwen4moe::ApplyBf16Linear(s, arena, *w_.in_proj_qkv, x, mixed_qkv, T);
+  if (call.mark != nullptr) (*call.mark)("gdn.qkv");
   // in_proj_a / in_proj_b: plain bf16 GEMMs, <= 64 rows per launch, the 27B layer's own WV 4 / SK 4 / MB 1 (its
   // non-merged path, gdn_layer.cpp: a feeds conv_prep's `a`, b its `b`).
   uint16_t* a_buf = arena.Alloc<uint16_t>(static_cast<size_t>(T * H_));
@@ -133,10 +143,11 @@ void Qwen4MoeGdn::Forward(hipStream_t s, core::Arena& arena, GdnStateManager& st
     core::r4d::GemmBf16NtM64(x + m0 * hidden_, w_.in_proj_b, b_buf + m0 * H_, m, static_cast<int>(hidden_),
                              Hi, 4, 4, 1, s);
   }
+  if (call.mark != nullptr) (*call.mark)("gdn.ab");
   uint16_t* z_buf = arena.Alloc<uint16_t>(static_cast<size_t>(T * value_dim_));
   qwen4moe::ApplyBf16Linear(s, arena, *w_.in_proj_z, x, z_buf, T);
 
-  if (call.mark != nullptr) (*call.mark)("proj");
+  if (call.mark != nullptr) (*call.mark)("gdn.z");
   // ---- the GDN core -----------------------------------------------------------------------------------------------
   const int32_t* cache_idx_dev = control.CacheIdx(slot);
   uint16_t* q_buf = arena.Alloc<uint16_t>(static_cast<size_t>(T * Hg_ * K_));
@@ -170,17 +181,21 @@ void Qwen4MoeGdn::Forward(hipStream_t s, core::Arena& arena, GdnStateManager& st
                               w_.dt_bias, q_buf + r0 * Hg_ * K_, k_buf + r0 * Hg_ * K_, v_buf + r0 * H_ * V_,
                               g_buf + r0 * H_, beta_buf + r0 * H_, cu_dev, /*N=*/1, ts, Hi, Hgi, Ki, Vi,
                               static_cast<int>(width_), kSoftplusThr, s);
+      if (call.mark != nullptr) (*call.mark)("gdn.conv");
       core::r4d::GdnKktSolve(k_buf + r0 * Hg_ * K_, beta_buf + r0 * H_, g_buf + r0 * H_, A_buf, cu_dev, /*N=*/1, ts,
                              Hi, Hgi, Ki, static_cast<int>(kScanChunk), s);
+      if (call.mark != nullptr) (*call.mark)("gdn.kkt");
       // The span-safe scan, not the 27B's: this checkpoint's gate A = e^A_log reaches 158, so a 64-row chunk's gate span reaches the
       // thousands (layer 0 of the real model: 6505), where the shipped scan's midpoint split zeroes the near-diagonal weights
       // (r4d_gdn_chunk_scan_stable_*.hip; tools/reference/qwen4moe/gdn_probe.py reproduces the failure and the fix on the CPU).
       core::r4d::GdnChunkScanStable(q_buf + r0 * Hg_ * K_, k_buf + r0 * Hg_ * K_, v_buf + r0 * H_ * V_, A_buf,
                                     g_buf + r0 * H_, beta_buf + r0 * H_, h0, o_core + r0 * H_ * V_, ht_scratch, cu_dev,
                                     /*N=*/1, Hi, Hgi, Ki, Vi, static_cast<int>(kScanChunk), scale, s);
+      if (call.mark != nullptr) (*call.mark)("gdn.scan");
       // commit the scanned state into the slot (stream-ordered after the scan, before any later reader)
       R4DX_HIP_CHECK(hipMemcpyAsync(h0, ht_scratch, static_cast<size_t>(H_ * V_ * K_) * sizeof(float),
                                     hipMemcpyDeviceToDevice, s));
+      if (call.mark != nullptr) (*call.mark)("gdn.commit");
       if (sigmoid_gate_) {
         const int rc = q4x_gdn_sigmoid_gated_rmsnorm_h128_bf16(
             o_core + r0 * H_ * V_, z_buf + r0 * value_dim_, w_.norm_weight, out_core + r0 * value_dim_,
@@ -194,6 +209,7 @@ void Qwen4MoeGdn::Forward(hipStream_t s, core::Arena& arena, GdnStateManager& st
                                    out_core + r0 * value_dim_, static_cast<int64_t>(ts) * H_, V_, V_, V_, Vi, eps_,
                                    kActSilu, s);
       }
+      if (call.mark != nullptr) (*call.mark)("gdn.norm");
     }
   } else if (spec && !call.is_prefill) {
     // The speculative window (gdn_layer.cpp's decode / verify branch, same calls): ONE conv_update over the T rows reading its
@@ -250,7 +266,7 @@ void Qwen4MoeGdn::Forward(hipStream_t s, core::Arena& arena, GdnStateManager& st
     }
   }
 
-  if (call.mark != nullptr) (*call.mark)("scan");
+  if (call.mark != nullptr) (*call.mark)("gdn.misc");
   // ---- out_proj ---------------------------------------------------------------------------------------------------
   // temporal weight loads: out_proj is the first weight stream after the recurrent update left the new state dirty in
   // the L2 (gdn_layer.cpp, docs/trellis-kernel.md 10.6); ApplyBf16Linear has no such flag, so a trellis out_proj takes
@@ -260,7 +276,7 @@ void Qwen4MoeGdn::Forward(hipStream_t s, core::Arena& arena, GdnStateManager& st
   } else {
     qwen4moe::ApplyBf16Linear(s, arena, *w_.out_proj, out_core, out, T);
   }
-  if (call.mark != nullptr) (*call.mark)("out_proj");
+  if (call.mark != nullptr) (*call.mark)("gdn.out");
 }
 
 }  // namespace r4dx::model

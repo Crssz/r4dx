@@ -665,6 +665,10 @@ bool TrellisFusionEnabled() {
   return kEnabled;
 }
 
+thread_local int64_t t_w4a16_wide_rows = 0;
+ScopedW4a16WideRows::ScopedW4a16WideRows(int64_t rows) : prev_(t_w4a16_wide_rows) { t_w4a16_wide_rows = rows; }
+ScopedW4a16WideRows::~ScopedW4a16WideRows() { t_w4a16_wide_rows = prev_; }
+
 ScopedTrellisM256::ScopedTrellisM256(bool on) : prev_(t_trellis_m256) { t_trellis_m256 = on; }
 ScopedTrellisM256::~ScopedTrellisM256() { t_trellis_m256 = prev_; }
 bool TrellisM256Active() { return t_trellis_m256; }
@@ -1224,6 +1228,8 @@ void ApplyLinear(hipStream_t stream, core::Arena& arena, const QuantLinear& w, c
   // pre-quantized buffer for this layout was provided (nothing to compute).
   uint16_t* f16_scratch = nullptr;   // w4a16; trellis: its parts, kMaxChunkM * K apart
   float* trellis_ws = nullptr;       // trellis: split-group partials
+  // ScopedW4a16WideRows: a w4a16 linear takes w4_step rows per launch (64 unless the scope is open).
+  const int64_t w4_step = (w.layout == Layout::kW4a16 && t_w4a16_wide_rows > kMaxChunkM) ? t_w4a16_wide_rows : kMaxChunkM;
   if (!have_pre) {
     switch (w.layout) {
       case Layout::kBf16:
@@ -1231,7 +1237,7 @@ void ApplyLinear(hipStream_t stream, core::Arena& arena, const QuantLinear& w, c
       case Layout::kMxfp8:  // returned above
         break;
       case Layout::kW4a16:
-        f16_scratch = arena.Alloc<uint16_t>(static_cast<size_t>(kMaxChunkM * K));
+        f16_scratch = arena.Alloc<uint16_t>(static_cast<size_t>(std::min<int64_t>(M, w4_step) * K));
         break;
       case Layout::kTrellis: {
         if (!trellis_pre) {
@@ -1259,8 +1265,8 @@ void ApplyLinear(hipStream_t stream, core::Arena& arena, const QuantLinear& w, c
     }
   }
 
-  for (int64_t m0 = 0; m0 < M; m0 += kMaxChunkM) {
-    const int m = static_cast<int>(std::min(kMaxChunkM, M - m0));
+  for (int64_t m0 = 0; m0 < M; m0 += w4_step) {
+    const int m = static_cast<int>(std::min(w4_step, M - m0));
     const uint16_t* xc = x + m0 * K;
     uint16_t* yc = y + m0 * N;
     // Picked per sub-chunk (not once for the whole call): a decode call (M=1) and a prefill call
@@ -1270,10 +1276,13 @@ void ApplyLinear(hipStream_t stream, core::Arena& arena, const QuantLinear& w, c
     // chunk's pick is also checked against the linear's part boundary (TrellisChunkTuning).
     LinearTuning t = w.layout == Layout::kTrellis
                          ? TrellisChunkTuning(w, m)
-                         : PickTuning(w.layout, N, K, m,
+                         : PickTuning(w.layout, N, K, std::min<int64_t>(m, kMaxChunkM),
                                       w.layout == Layout::kW8a16 ? w.w8a16_group : w.w4a16_group);
     // linear.h: the caller asked for normal weight loads (a cache hint; the same bits).
     if (temporal_weight_loads && w.layout == Layout::kTrellis) t.NT = 0;
+    // ScopedW4a16WideRows (qwen4_moe GDN prefill only): two row tiles per block and normal weight loads -- 20-30% under the
+    // fallback's MB 1 / NT 1 at N 10240 / 6144 / 2560 (tool_q4moe_gemm_sweep). MB and NT change no arithmetic.
+    if (w4_step > kMaxChunkM && m > kRowTile && t.MB == 1 && t.NPW == 1) { t.MB = 2; t.NT = 0; }
     // R4DX_PROFILE_LINEARS (debug_probe.h): the stamp between the input stage and the GEMM, inside
     // an open "gemm:" span only; one static pointer test otherwise.
     DebugProbe* const probe = DebugProbe::Linears();

@@ -9,6 +9,8 @@
 #include "r4dx/model/qwen4moe/hc_bf16_gemm.h"
 #include "r4dx/model/qwen4moe/hc_fused.h"
 #include "r4dx/model/qwen4moe/hc_kernels.h"
+#include "r4dx/model/qwen4moe/hc_prefill.h"
+#include <cstdlib>
 
 namespace r4dx::model::qwen4moe {
 
@@ -19,7 +21,24 @@ constexpr const char* kCtx = "qwen4moe::HyperConn";
 [[noreturn]] void Fail(const std::string& msg) { qwen4moe::Fail(kCtx, msg); }
 void Check(int code, const char* what) { qwen4moe::Check(kCtx, code, what); }
 
+// Prefill path (hc_prefill.h): large row counts only; R4DX_Q4_HC_LEGACY=1 keeps the old chain for A/B.
+constexpr int64_t kPrefillMinRows = 128;
+bool LegacyHc() {
+  const char* e = std::getenv("R4DX_Q4_HC_LEGACY");
+  return e != nullptr && e[0] == '1' && e[1] == 0;
+}
+
+void Mark(const char* p) {
+  auto& h = HcMarkHook();
+  if (h) h(p);
+}
+
 }  // namespace
+
+std::function<void(const char*)>& HcMarkHook() {
+  thread_local std::function<void(const char*)> hook;
+  return hook;
+}
 
 HyperConn::HyperConn(const HyperConnConfig& cfg, const HyperConnWeights& w) : cfg_(cfg), w_(w) {
   if (cfg.hc < 1 || cfg.hidden < 1 || cfg.lowrank < 1) Fail("non-positive dimension in the config");
@@ -48,11 +67,27 @@ void HyperConn::Prep(hipStream_t stream, core::Arena& arena, const uint16_t* h, 
                               : "inj_out given but this block has no inject weights");
   }
   const int64_t wide = static_cast<int64_t>(cfg_.hc) * cfg_.hidden;
+  if (rows >= kPrefillMinRows && !LegacyHc() && q4x_hc_pf_supported(cfg_.hc, cfg_.hidden, cfg_.lowrank) != 0 &&
+      w_.down->layout == Layout::kBf16 && w_.up->layout == Layout::kBf16 &&
+      (w_.inject == nullptr || w_.inject->layout == Layout::kBf16)) {
+    float* inv = arena.Alloc<float>(static_cast<size_t>(rows * cfg_.hc));
+    uint16_t* mid_pf = arena.Alloc<uint16_t>(static_cast<size_t>(rows * cfg_.lowrank));
+    Check(q4x_hc_pf_stats(h, inv, rows, cfg_.eps, cfg_.hidden, stream), "hc pf stats");
+    Mark("hc.norm");
+    Check(q4x_hc_pf_gemm1(h, inv, w_.norm, w_.down->bf16_w.data(), w_.inject != nullptr ? w_.inject->bf16_w.data() : nullptr,
+                          mid_pf, inj_out, rows, cfg_.hidden, stream),
+          "hc pf gemm1");
+    Mark("hc.down");
+    Check(q4x_hc_pf_up_mix(mid_pf, w_.up->bf16_w.data(), h, inv, w_.norm, x_out, rows, cfg_.hidden, stream), "hc pf up/mix");
+    Mark("hc.up");
+    return;
+  }
   uint16_t* n = arena.Alloc<uint16_t>(static_cast<size_t>(rows * wide));
   uint16_t* mid = arena.Alloc<uint16_t>(static_cast<size_t>(rows * cfg_.lowrank));
   uint16_t* up = arena.Alloc<uint16_t>(static_cast<size_t>(rows * wide));
 
   Check(q4x_grouped_rmsnorm_bf16(h, w_.norm, n, rows, cfg_.hc, cfg_.hidden, cfg_.eps, stream), "hc norm");
+  Mark("hc.norm");
   // Decode (one row): the down GEMM + silu + inject GEMM + gate and the up GEMM + mix collapse into two launches
   // (hc_fused.h; bit-identical, R4DX_Q4_FUSE_HC=0 switches it off).
   if (rows == 1 && (FuseMask() & kFuseHc) != 0 && q4x_hc_fused_supported(cfg_.hc, cfg_.hidden, cfg_.lowrank) != 0 &&
@@ -66,19 +101,31 @@ void HyperConn::Prep(hipStream_t stream, core::Arena& arena, const uint16_t* h, 
     return;
   }
   ApplyBf16Linear(stream, arena, *w_.down, n, mid, rows);
+  Mark("hc.down");
   Check(q4x_hc_silu_scaled_bf16(mid, mid, rows * cfg_.lowrank, 1.0f / static_cast<float>(cfg_.hc), stream),
         "hc silu");
+  Mark("hc.silu");
   ApplyBf16Linear(stream, arena, *w_.up, mid, up, rows);
+  Mark("hc.up");
   Check(q4x_hc_mix_bf16(n, up, x_out, rows, cfg_.hc, cfg_.hidden, stream), "hc mix");
+  Mark("hc.mix");
   if (w_.inject != nullptr) {
     ApplyBf16Linear(stream, arena, *w_.inject, n, inj_out, rows);
+    Mark("hc.injgemm");
     Check(q4x_hc_inject_gate_bf16(inj_out, inj_out, rows * cfg_.hc, cfg_.hc, stream), "hc inject gate");
+    Mark("hc.injgate");
   }
 }
 
 void HyperConn::Inject(hipStream_t stream, const uint16_t* h, const uint16_t* block_out, const uint16_t* inj,
                        int64_t rows, uint16_t* h_out) const {
+  if (rows >= kPrefillMinRows && !LegacyHc() && q4x_hc_pf_supported(cfg_.hc, cfg_.hidden, cfg_.lowrank) != 0) {
+    Check(q4x_hc_pf_inject(h, block_out, inj, h_out, rows, cfg_.hidden, stream), "hc pf inject");
+    Mark("hc.inject");
+    return;
+  }
   Check(q4x_hc_inject_bf16(h, block_out, inj, h_out, rows, cfg_.hc, cfg_.hidden, stream), "hc inject");
+  Mark("hc.inject");
 }
 
 void HyperConn::Mix(hipStream_t stream, core::Arena& arena, const uint16_t* h, int64_t rows,

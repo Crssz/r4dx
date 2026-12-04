@@ -79,6 +79,15 @@ struct Qwen4MoeMoeTrellisPointers {
   int down_bits = 0;
 };
 
+struct Qwen4MoeMoeW4a16Pointers {
+  const uint8_t* gate_up_wq = nullptr;
+  const uint32_t* gate_up_wsz = nullptr;
+  int gate_up_group = 0;
+  const uint8_t* down_wq = nullptr;
+  const uint32_t* down_wsz = nullptr;
+  int down_group = 0;
+};
+
 struct Qwen4MoeMoeRefs {
   const uint16_t* router = nullptr;                   // bf16 [experts, hidden]
   const QuantLinear* shared_gate_proj = nullptr;      // [shared_inter, hidden]
@@ -88,6 +97,7 @@ struct Qwen4MoeMoeRefs {
   std::vector<const QuantLinear*> expert_gate_up;     // [experts]: [2 * inter, hidden]
   std::vector<const QuantLinear*> expert_down;        // [experts]: [hidden, inter]
   Qwen4MoeMoeTrellisPointers trellis_ptrs;
+  Qwen4MoeMoeW4a16Pointers w4a16_ptrs;
 };
 
 struct Qwen4MoePleRefs {

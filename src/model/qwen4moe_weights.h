@@ -58,6 +58,7 @@ struct ExpertClassStorage {
   int64_t N = 0, K = 0;  // every expert's linear is [N, K]
   int64_t experts = 0;
   int bits = 0;          // trellis only: the class's one KB (3, 4 or 5); 0 otherwise
+  int w4a16_group = 0;   // w4a16 only: concrete kernel group (e.g. 32 or 64); 0 otherwise
   core::DeviceBuffer<uint16_t> bf16_w;  // kBf16: E * N * K
   core::DeviceBuffer<uint8_t> wq;       // kW4a16: E * N * K / 2
   core::DeviceBuffer<uint32_t> wsz;     // kW4a16: E * N * K / group

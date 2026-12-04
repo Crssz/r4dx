@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <stdexcept>
@@ -30,6 +31,7 @@
 #include "r4dx/model/qwen4moe/moe_block.h"
 #include "r4dx/model/qwen4moe/moe_kernels.h"
 #include "r4dx/model/qwen4moe/moe_trellis_grouped.h"
+#include "r4dx/model/qwen4moe/moe_w4a16_grouped.h"
 #include "r4dx/model/qwen4moe/ple_layer.h"
 #include "r4dx/model/qwen4moe/qsa.h"
 #include "tp/tp_vocab.h"
@@ -61,6 +63,15 @@ bool GroupedDecodeSupported(const Qwen4MoeConfig& cfg, const Qwen4MoeMoeTrellisP
   return p.gate_up_w != nullptr && p.gate_up_suh != nullptr && p.gate_up_svh != nullptr && p.down_w != nullptr &&
          p.down_suh != nullptr && p.down_svh != nullptr && bits_ok(p.gate_up_bits) && bits_ok(p.down_bits) &&
          geom_ok && cfg.num_experts_per_tok >= 1 && cfg.num_experts_per_tok <= 16 && cfg.num_experts <= 1024;
+}
+
+bool GroupedW4a16Supported(const Qwen4MoeConfig& cfg, const Qwen4MoeMoeW4a16Pointers& p) {
+  if (const char* e = std::getenv("R4DX_Q4_W4A16_GROUPED"); e != nullptr && std::strcmp(e, "0") == 0) return false;
+  const auto group_ok = [](int g) { return g == 32 || g == 64; };
+  return p.gate_up_wq != nullptr && p.gate_up_wsz != nullptr && p.down_wq != nullptr && p.down_wsz != nullptr &&
+         group_ok(p.gate_up_group) && group_ok(p.down_group) && (cfg.hidden_size % 64) == 0 &&
+         (cfg.moe_intermediate_size % 64) == 0 && cfg.num_experts_per_tok >= 1 && cfg.num_experts_per_tok <= 16 &&
+         cfg.num_experts >= 1 && cfg.num_experts <= 1024;
 }
 
 // Records `record()` into a HIP graph on `s` and instantiates it into *exec. False (nothing recorded, stream usable)
@@ -132,6 +143,7 @@ struct LayerRt {
   qwen4moe::MoeWeights moe_w;
   const Qwen4MoeMoeRefs* moe_refs = nullptr;  // points into Impl::layer_refs
   bool grouped = false;                       // decode MoE takes the grouped trellis path (GroupedDecodeSupported)
+  bool grouped_w4a16 = false;                 // decode & verify MoE takes the grouped w4a16 path (GroupedW4a16Supported)
   // PLE
   std::unique_ptr<qwen4moe::PleLayer> ple;
   core::DeviceBuffer<uint16_t> ple_ckpt;
@@ -249,7 +261,24 @@ struct Qwen4MoeStage::Impl {
   // they are dedicated [experts * 10] / [experts * 20] arrays (not a slice of the Container's interleaved tickets).
   core::DeviceBuffer<uint32_t> dmoe_tickets_gu, dmoe_tickets_down;
 
+  // Grouped W4A16 decode & verify MoE buffers (M = 1..16, zero CPU-GPU sync)
+  int64_t w4moe_max_rows = 0;
+  core::DeviceBuffer<uint16_t> w4moe_logits;
+  core::DeviceBuffer<int32_t> w4moe_ids;
+  core::DeviceBuffer<float> w4moe_weights;
+  core::DeviceBuffer<int32_t> w4moe_plan;
+  core::DeviceBuffer<uint16_t> w4moe_x_f16;
+  core::DeviceBuffer<uint16_t> w4moe_gu;
+  core::DeviceBuffer<uint16_t> w4moe_h_f16;
+  core::DeviceBuffer<uint16_t> w4moe_yp;
+  core::DeviceBuffer<uint16_t> w4moe_shared_g;
+  core::DeviceBuffer<uint16_t> w4moe_shared_u;
+  core::DeviceBuffer<uint16_t> w4moe_shared_h;
+  core::DeviceBuffer<uint16_t> w4moe_shared_y;
+  core::DeviceBuffer<uint16_t> w4moe_shared_gate_logit;
+
   void RunMoeGroupedDecode(LayerRt& L);
+  void RunMoeGroupedW4a16(LayerRt& L, int64_t rows);
   void RunMlpDecode(LayerRt& L);  // MLP-side Prep -> grouped MoE -> Inject for one decode token
 
   Qwen4MoeCaptureFn capture;
@@ -524,6 +553,7 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     L->moe_w.shared_down_proj = e.shared_down_proj;
     L->moe_refs = &e;
     L->grouped = GroupedDecodeSupported(cfg, e.trellis_ptrs);
+    L->grouped_w4a16 = !L->grouped && GroupedW4a16Supported(cfg, e.w4a16_ptrs);
 
     // PLE
     if (is_mtp) {
@@ -692,6 +722,34 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     m.dmoe_tickets_down = core::DeviceBuffer<uint32_t>(static_cast<size_t>(cfg.num_experts) * tk_dn_per);
     m.dmoe_tickets_gu.Zero();
     m.dmoe_tickets_down.Zero();
+  }
+  // Grouped W4A16 MoE buffers (M = 1..16, zero CPU-GPU sync)
+  const bool any_grouped_w4 =
+      std::any_of(m.layers.begin(), m.layers.end(), [](const auto& lp) { return lp->grouped_w4a16; }) ||
+      (m.mtp_layer && m.mtp_layer->grouped_w4a16);
+  if (any_grouped_w4) {
+    const size_t kTopK = static_cast<size_t>(cfg.num_experts_per_tok);
+    const size_t kInter = static_cast<size_t>(cfg.moe_intermediate_size);
+    const size_t kSharedInter = static_cast<size_t>(cfg.shared_expert_intermediate_size);
+    const int64_t r_max = std::min<int64_t>(
+        std::min<int64_t>(std::max<int64_t>(m.spec_window, 1), qwen4moe::kMoeRowsMax),
+        qwen4moe::kMoePlanDecodePairs / std::max<int64_t>(1, cfg.num_experts_per_tok));
+    m.w4moe_max_rows = r_max;
+    const size_t kRows = static_cast<size_t>(r_max);
+    const size_t kPairs = kRows * kTopK;
+    m.w4moe_logits = core::DeviceBuffer<uint16_t>(kRows * static_cast<size_t>(cfg.num_experts));
+    m.w4moe_ids = core::DeviceBuffer<int32_t>(kPairs);
+    m.w4moe_weights = core::DeviceBuffer<float>(kPairs);
+    if (r_max > 1) m.w4moe_plan = core::DeviceBuffer<int32_t>(static_cast<size_t>(qwen4moe::kMoePlanInts));
+    m.w4moe_x_f16 = core::DeviceBuffer<uint16_t>(kRows * static_cast<size_t>(m.hidden));
+    m.w4moe_gu = core::DeviceBuffer<uint16_t>(kPairs * 2 * kInter);
+    m.w4moe_h_f16 = core::DeviceBuffer<uint16_t>(kPairs * kInter);
+    m.w4moe_yp = core::DeviceBuffer<uint16_t>(kPairs * static_cast<size_t>(m.hidden));
+    m.w4moe_shared_g = core::DeviceBuffer<uint16_t>(kRows * kSharedInter);
+    m.w4moe_shared_u = core::DeviceBuffer<uint16_t>(kRows * kSharedInter);
+    m.w4moe_shared_h = core::DeviceBuffer<uint16_t>(kRows * kSharedInter);
+    m.w4moe_shared_y = core::DeviceBuffer<uint16_t>(kRows * static_cast<size_t>(m.hidden));
+    m.w4moe_shared_gate_logit = core::DeviceBuffer<uint16_t>(kRows);
   }
   // Prewarm GDN control cache so it never calls hipMalloc during stream capture
   m.control.Prewarm(std::min<int64_t>(m.opt.max_rows, 256), 0, 1);
@@ -987,11 +1045,89 @@ void Qwen4MoeStage::Impl::RunMoeGroupedDecode(LayerRt& L) {
                   "grouped combine");
 }
 
+void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows) {
+  const hipStream_t s = stream.get();
+  const Qwen4MoeMoeRefs& e = *L.moe_refs;
+  const Qwen4MoeMoeW4a16Pointers& w4 = e.w4a16_ptrs;
+  const int top_k = static_cast<int>(cfg.num_experts_per_tok);
+  const int hidden_dim = static_cast<int>(cfg.hidden_size);
+  const int inter = static_cast<int>(cfg.moe_intermediate_size);
+  const int shared_inter = static_cast<int>(cfg.shared_expert_intermediate_size);
+  const int num_experts = static_cast<int>(cfg.num_experts);
+  const int r = static_cast<int>(rows);
+  const int pairs = r * top_k;
+
+  qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.router, x.data(), w4moe_logits.data(), rows);
+  qwen4moe::Check(kCtx,
+                  q4x_moe_route_bf16(w4moe_logits.data(), w4moe_ids.data(), w4moe_weights.data(), nullptr, rows,
+                                     num_experts, top_k, cfg.norm_topk_prob ? 1 : 0, s),
+                  "grouped w4a16 route");
+
+  qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_gate_proj, x.data(), w4moe_shared_g.data(), rows);
+  qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_up_proj, x.data(), w4moe_shared_u.data(), rows);
+  qwen4moe::Check(kCtx,
+                  q4x_moe_silu_mul_bf16(w4moe_shared_g.data(), w4moe_shared_u.data(), w4moe_shared_h.data(), rows,
+                                        shared_inter, shared_inter, shared_inter, s),
+                  "grouped w4a16 shared silu_mul");
+  qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_down_proj, w4moe_shared_h.data(), w4moe_shared_y.data(), rows);
+  qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_gate, x.data(), w4moe_shared_gate_logit.data(), rows);
+
+  qwen4moe::Check(kCtx,
+                  qwen4moe::GroupedW4a16CastBf16ToF16(x.data(), w4moe_x_f16.data(), rows * hidden_dim, s),
+                  "grouped w4a16 cast input");
+
+  if (rows == 1) {
+    qwen4moe::Check(kCtx,
+                    qwen4moe::GroupedW4a16GemmM1(w4.gate_up_group, w4moe_x_f16.data(), w4moe_ids.data(),
+                                                 w4.gate_up_wq, w4.gate_up_wsz, w4moe_gu.data(), hidden_dim, 2 * inter,
+                                                 top_k, /*per_slot_a=*/false, s),
+                    "grouped w4a16 gate_up M1");
+    qwen4moe::Check(kCtx, qwen4moe::GroupedW4a16SiluMulToF16(w4moe_gu.data(), w4moe_h_f16.data(), pairs, inter, s),
+                    "grouped w4a16 silu_mul");
+    qwen4moe::Check(kCtx,
+                    qwen4moe::GroupedW4a16GemmM1(w4.down_group, w4moe_h_f16.data(), w4moe_ids.data(), w4.down_wq,
+                                                 w4.down_wsz, w4moe_yp.data(), inter, hidden_dim, top_k,
+                                                 /*per_slot_a=*/true, s),
+                    "grouped w4a16 down M1");
+    qwen4moe::Check(kCtx,
+                    qwen4moe::GroupedW4a16CombineRows(w4moe_yp.data(), nullptr, w4moe_weights.data(),
+                                                     w4moe_shared_y.data(), w4moe_shared_gate_logit.data(),
+                                                     blk.data(), 1, top_k, hidden_dim, s),
+                    "grouped w4a16 combine M1");
+  } else {
+    qwen4moe::Check(kCtx, qwen4moe::GroupedMoePlanRows(w4moe_ids.data(), w4moe_plan.data(), r, top_k, s),
+                    "grouped w4a16 plan rows");
+    const int max_groups = std::min(num_experts, pairs);
+    qwen4moe::Check(kCtx,
+                    qwen4moe::GroupedW4a16GemmRows(w4.gate_up_group, w4moe_x_f16.data(), w4moe_plan.data(),
+                                                   w4.gate_up_wq, w4.gate_up_wsz, w4moe_gu.data(), hidden_dim,
+                                                   2 * inter, max_groups, /*index_by_token=*/true, s),
+                    "grouped w4a16 gate_up rows");
+    qwen4moe::Check(kCtx, qwen4moe::GroupedW4a16SiluMulToF16(w4moe_gu.data(), w4moe_h_f16.data(), pairs, inter, s),
+                    "grouped w4a16 silu_mul");
+    qwen4moe::Check(kCtx,
+                    qwen4moe::GroupedW4a16GemmRows(w4.down_group, w4moe_h_f16.data(), w4moe_plan.data(), w4.down_wq,
+                                                   w4.down_wsz, w4moe_yp.data(), inter, hidden_dim, max_groups,
+                                                   /*index_by_token=*/false, s),
+                    "grouped w4a16 down rows");
+    qwen4moe::Check(kCtx,
+                    qwen4moe::GroupedW4a16CombineRows(w4moe_yp.data(), w4moe_plan.data() + qwen4moe::kMoePlanPosOfSrc,
+                                                     w4moe_weights.data(), w4moe_shared_y.data(),
+                                                     w4moe_shared_gate_logit.data(), blk.data(), r, top_k, hidden_dim,
+                                                     s),
+                    "grouped w4a16 combine rows");
+  }
+}
+
 void Qwen4MoeStage::Impl::RunMlpDecode(LayerRt& L) {
   const hipStream_t s = stream.get();
   L.hc_mlp->Prep(s, arena, h.data(), 1, x.data(), inj.data());
   arena.Reset();
-  RunMoeGroupedDecode(L);
+  if (L.grouped_w4a16) {
+    RunMoeGroupedW4a16(L, 1);
+  } else {
+    RunMoeGroupedDecode(L);
+  }
   AllReduceBlock(1);
   arena.Reset();
   L.hc_mlp->Inject(s, h.data(), blk.data(), inj.data(), 1, h.data());
@@ -1002,6 +1138,10 @@ void Qwen4MoeStage::Impl::RunMoe(LayerRt& L, const Qwen4MoeChunk& c) {
   const Qwen4MoeMoeRefs& e = *L.moe_refs;
   if (c.rows == 1 && L.grouped && !capture) {
     RunMoeGroupedDecode(L);
+    return;
+  }
+  if (L.grouped_w4a16 && !capture && c.rows >= 1 && c.rows <= w4moe_max_rows) {
+    RunMoeGroupedW4a16(L, c.rows);
     return;
   }
   // One expert GEMM's ApplyLinear scratch comes from its own small arena, reset before each call: the experts' calls
@@ -1092,7 +1232,8 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
     }
 
     // Steady-state decode fast path for GDN layers: capture & launch full layer graph (TP=1, non-speculative only)
-    if (is_decode && m.spec_window == 1 && m.comm == nullptr && !L.ple && !L.qsa && L.grouped) {
+    const bool layer_grouped_m1 = L.grouped || L.grouped_w4a16;
+    if (is_decode && m.spec_window == 1 && m.comm == nullptr && !L.ple && !L.qsa && layer_grouped_m1) {
       if (L.decode_graph_exec == nullptr && m.decode_steps_seen > 1) {
         CaptureDecodeGraph(s, &L.decode_graph_exec, [&] {
           L.hc_attn->Prep(s, m.arena, m.h.data(), 1, m.x.data(), m.inj.data());
@@ -1126,7 +1267,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
     m.CapBf16(L.index, "residual_attn", m.h.data(), T, m.wide, c.first_pos);
 
     // ---- MoE block ----
-    if (is_decode && m.spec_window == 1 && m.comm == nullptr && L.grouped) {
+    if (is_decode && m.spec_window == 1 && m.comm == nullptr && layer_grouped_m1) {
       if (L.moe_graph_exec == nullptr && m.decode_steps_seen > 1) {
         CaptureDecodeGraph(s, &L.moe_graph_exec, [&] { m.RunMlpDecode(L); });
       }
@@ -1162,7 +1303,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
     R4DX_HIP_CHECK(hipEventRecord(m.ev_end, s));
     m.profile_recorded = true;
   }
-  if (!is_decode) m.stream.Synchronize();
+  if (!is_decode && !(c.verify && !m.capture)) m.stream.Synchronize();
   m.last_run_ms = MsSince(t0);
 }
 

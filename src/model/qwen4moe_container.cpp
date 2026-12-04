@@ -538,6 +538,7 @@ void LoadExpertClass(const SafetensorsReader& r, const LinearLoadMeta& meta, Lay
       const std::string wsz0 = meta.w4a16.groups.WszName(base_of(0));
       const size_t wq_per = nk / 2;
       const size_t wsz_per = static_cast<size_t>(SpanOf(r, wsz0) / 4);
+      st.w4a16_group = meta.w4a16.KernelGroup(base_of(0));
       st.wq = core::DeviceBuffer<uint8_t>(static_cast<size_t>(E) * wq_per);
       st.wsz = core::DeviceBuffer<uint32_t>(static_cast<size_t>(E) * wsz_per);
       for (int64_t e = 0; e < E; ++e) {

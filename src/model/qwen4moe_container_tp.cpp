@@ -173,6 +173,7 @@ void LoadExpertClassSharded(const SafetensorsReader& r, const LinearLoadMeta& me
       const std::string wsz0 = meta.w4a16.groups.WszName(base0);
       CheckW4a16Shape(r, base0, wsz0, N, K, meta.w4a16.KernelGroup(base0));
       const int kgroup = meta.w4a16.KernelGroup(base0);
+      st.w4a16_group = kgroup;
       const std::vector<tp::ByteRun> pq = plan_of(shape(tp::Part::kW4Wq, 0)),
                                      pz = plan_of(shape(tp::Part::kW4a16Wsz, kgroup));
       const size_t perq = RunsBytes(pq), perz = RunsBytes(pz);

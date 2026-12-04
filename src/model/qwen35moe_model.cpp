@@ -85,7 +85,7 @@ Qwen35MoeLayerRefs LayerRefs(const Qwen35MoeContainer& c, int64_t i) {
   r.post_attention_layernorm = lw.post_attention_layernorm.data();
   if (!lw.full_attention) {
     if (!lw.gdn) Fail("layer " + std::to_string(i) + " has no GDN weights");
-    const qwen4exp::GdnWeights& g = *lw.gdn;
+    const qwen4moe::GdnWeights& g = *lw.gdn;
     r.gdn.in_proj_qkv = &g.in_proj_qkv;
     r.gdn.in_proj_z = &g.in_proj_z;
     r.gdn.in_proj_a = g.in_proj_a.data();
@@ -107,7 +107,7 @@ Qwen35MoeLayerRefs LayerRefs(const Qwen35MoeContainer& c, int64_t i) {
     r.attn.k_descale = a.k_descale.data();
     r.attn.v_descale = a.v_descale.data();
   }
-  const qwen4exp::MoeWeights& mw = lw.moe;
+  const qwen4moe::MoeWeights& mw = lw.moe;
   r.moe.router = mw.router.data();
   r.moe.shared_gate_proj = &mw.shared.gate;
   r.moe.shared_up_proj = &mw.shared.up;
@@ -115,7 +115,7 @@ Qwen35MoeLayerRefs LayerRefs(const Qwen35MoeContainer& c, int64_t i) {
   r.moe.shared_gate = mw.shared_gate.data();
   r.moe.expert_gate_up.reserve(mw.experts.size());
   r.moe.expert_down.reserve(mw.experts.size());
-  for (const qwen4exp::ExpertLinears& e : mw.experts) {
+  for (const qwen4moe::ExpertLinears& e : mw.experts) {
     r.moe.expert_gate_up.push_back(&e.gate_up);
     r.moe.expert_down.push_back(&e.down);
   }

@@ -2207,7 +2207,7 @@ three hashes as M6's `g6-mix45m`; `smoke -Tp 2 -TpMode emulate -Dflash` all chec
 
 ---
 
-## 11. KB = 3 (2026-10-10, qwen4_exp; `docs/qwen4exp-plan.md` 4.3, 4.11 item 6)
+## 11. KB = 3 (2026-10-10, qwen4_moe; `docs/qwen4moe-plan.md` 4.3, 4.11 item 6)
 
 The trellis GEMM now decodes KB = 3 as well as 4 and 5: 3 bits per weight, 24 uint32 words per 16 x 16
 tile (`N*K*3/8` bytes per linear), a (tile pair, k-tile) block of 48 words = 192 bytes. The format is the
@@ -2251,14 +2251,14 @@ reconstruct kernels, and the `_wq`, M = 256 and int8 units) are byte-identical t
 `linear_layouts.hpp` (`trellis.k3`, `CheckTrellisLayout`), `trellis_import.hpp` (ring tables, `K` in
 {3, 4, 5}), `TrellisMaxMt` (KB 3 takes KB 5's MT table) and `CheckTrellisRate` (through `has_rate`). There
 are no KB 3 rows in the tuning tables: a KB 3 linear takes `FallbackTuning` (4.4), which is legal for every
-qwen4_exp shape (N, K in {1280 x 2560 (2 parts of 640), 2560 x 640, 12288 x 2560, 10240 x 2560,
+qwen4_moe shape (N, K in {1280 x 2560 (2 parts of 640), 2560 x 640, 12288 x 2560, 10240 x 2560,
 6144 x 2560, 2560 x 6144, 512 x 2560}; tuning rows are optional).
 
 **Tests.** `test_trellis_decode` (KB 3: reconstruct, 48 instantiations x split / unsplit at K = 1024 and
 1152, the whole legal tuning space at K = 8192 (2568 legal), the fp64 / row-identity / determinism test,
-every k of the qwen4_exp shapes at the decode fallback and the 64-row tuning), `test_trellis_gemm`
+every k of the qwen4_moe shapes at the decode fallback and the 64-row tuning), `test_trellis_gemm`
 (accuracy, epilogue bit-exactness, tuning invariance, determinism at KB 3), and
-`tests/model/qwen4exp/test_gpu_trellis_kb3` (the shapes above through `ApplyLinear`, M in
+`tests/model/qwen4moe/test_gpu_trellis_kb3` (the shapes above through `ApplyLinear`, M in
 {1, 2, 8, 16, 17, 64}, against the CPU reference; reconstruct bit-exact; verify rows == decode rows).
 
 **Measured** (device 1, M = 1, graph of 64 launches, per-launch GPU time; `R4DX_KB3_BENCH=1` on

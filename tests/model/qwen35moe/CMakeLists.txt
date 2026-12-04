@@ -1,4 +1,4 @@
-# tests/model/qwen35moe: one executable + one ctest per file, registered explicitly below (like tests/model/qwen4exp).
+# tests/model/qwen35moe: one executable + one ctest per file, registered explicitly below (like tests/model/qwen4moe).
 #   q35moe_add_test(<name>)   links r4dx_model (Container / Model / TextModel of the arch)
 #   SINGLE_DEVICE             runs on device 1 (HIP_VISIBLE_DEVICES=1)
 #   TWO_DEVICES               removes HIP_VISIBLE_DEVICES from the test's environment: both cards visible
@@ -8,7 +8,7 @@
 function(q35moe_add_test name)
   cmake_parse_arguments(ARG "SINGLE_DEVICE;TWO_DEVICES" "" "" ${ARGN})
   add_executable(${name} "${CMAKE_CURRENT_SOURCE_DIR}/${name}.cpp")
-  target_link_libraries(${name} PRIVATE r4dx_model r4dx_model_qwen4exp_kernels r4dx_core r4d_core)
+  target_link_libraries(${name} PRIVATE r4dx_model r4dx_model_qwen4moe_kernels r4dx_core r4d_core)
   target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
   add_test(NAME ${name} COMMAND ${name})
   set_tests_properties(${name} PROPERTIES LABELS "q35moe;q35moe_gpu" SKIP_RETURN_CODE 77)
@@ -47,24 +47,24 @@ set_tests_properties(test_q35moe_tp_shard PROPERTIES LABELS "q35moe" ENVIRONMENT
 
 # tool_q35moe_tp_step: the P2 economic gate (layer split vs one TP rank without a peer, GPU-event spans); not a ctest.
 add_executable(tool_q35moe_tp_step tool_q35moe_tp_step.cpp)
-target_link_libraries(tool_q35moe_tp_step PRIVATE r4dx_model r4dx_model_qwen4exp_kernels r4dx_core r4d_core)
+target_link_libraries(tool_q35moe_tp_step PRIVATE r4dx_model r4dx_model_qwen4moe_kernels r4dx_core r4d_core)
 
 # tool_q35moe_tp_e2e: layer split vs real --tp 2 through the TextModel interface in one process (G7'; both cards; not a ctest).
 add_executable(tool_q35moe_tp_e2e tool_q35moe_tp_e2e.cpp)
-target_link_libraries(tool_q35moe_tp_e2e PRIVATE r4dx_model r4dx_model_qwen4exp_kernels r4dx_core r4d_core)
+target_link_libraries(tool_q35moe_tp_e2e PRIVATE r4dx_model r4dx_model_qwen4moe_kernels r4dx_core r4d_core)
 
 # tool_q35moe_tp_soak: the --tp 2 soak (G8'); wrapped by tools/tp/q35moe_soak.ps1 (TDR watch); not a ctest.
 add_executable(tool_q35moe_tp_soak tool_q35moe_tp_soak.cpp)
-target_link_libraries(tool_q35moe_tp_soak PRIVATE r4dx_model r4dx_model_qwen4exp_kernels r4dx_core r4d_core)
+target_link_libraries(tool_q35moe_tp_soak PRIVATE r4dx_model r4dx_model_qwen4moe_kernels r4dx_core r4d_core)
 
 # tool_q35moe_dflash: the real-container DFlash2 benchmark / lossless audit (not a ctest: it needs the 52 GB Ornith container and both cards).
 add_executable(tool_q35moe_dflash tool_q35moe_dflash.cpp)
-target_link_libraries(tool_q35moe_dflash PRIVATE r4dx_model r4dx_model_qwen4exp_kernels r4dx_core r4d_core)
+target_link_libraries(tool_q35moe_dflash PRIVATE r4dx_model r4dx_model_qwen4moe_kernels r4dx_core r4d_core)
 q35moe_add_test(test_model_q35moe_prefill SINGLE_DEVICE)
 
 # tool_q35moe_prefill_cmp: the prefill MoE against the host-routed MoE layer by layer on the real container (both cards; not a ctest).
 add_executable(tool_q35moe_prefill_cmp tool_q35moe_prefill_cmp.cpp)
-target_link_libraries(tool_q35moe_prefill_cmp PRIVATE r4dx_model r4dx_model_qwen4exp_kernels r4dx_core r4d_core)
+target_link_libraries(tool_q35moe_prefill_cmp PRIVATE r4dx_model r4dx_model_qwen4moe_kernels r4dx_core r4d_core)
 target_include_directories(tool_q35moe_prefill_cmp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 
 # Ornith image input (docs/qwen35moe-vision.md): the tiny container with the REAL vision tower against the HF goldens of tools/reference/qwen35moe/tiny_vision.py.

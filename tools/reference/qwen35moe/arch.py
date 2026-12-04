@@ -1,6 +1,6 @@
 """qwen3_5_moe (Ornith-1.5-122B) architecture table: what the reference, quantization and validation scripts need to know about
 the text stack, derived from a HF `config.json` (no torch, no transformers) -- the qwen3_5_moe counterpart of
-tools/reference/qwen4exp/arch.py.
+tools/reference/qwen4moe/arch.py.
 
 Checkpoint tensor names are those of the HF 5.x checkpoint (docs/qwen35moe-plan.md 1.1): `model.language_model.*`, plain bf16
 `weight` everywhere, and the routed experts of each layer as TWO FUSED 3-D tensors

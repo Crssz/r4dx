@@ -5,7 +5,7 @@ run on a GPU. Every number is either read from the code / docs / container (and 
 [`tools/tp/q35moe_tp_numbers.py`](../tools/tp/q35moe_tp_numbers.py) (byte model checked against the shipped allocation, routing statistics from
 the Hessian pass's `routing_counts.json`, 1,003,172 calibration tokens per layer), or an **estimate** and labelled as one. Inputs: `docs/tp.md`,
 `docs/lfm2-plan.md` 3.6, `docs/lfm2.md`, `docs/w8a16.md` ("TP=2 outcome"), `docs/trellis-kernel.md` 2.4 / 5.5, `docs/qwen35moe-plan.md`,
-`docs/qwen4exp.md` ("Decode performance"), `docs/pp-prefill.md`, `src/model/tp/*`, `src/model/shard_loader.h`,
+`docs/qwen4moe.md` ("Decode performance"), `docs/pp-prefill.md`, `src/model/tp/*`, `src/model/shard_loader.h`,
 `src/model/{qwen35moe_*,lfm2_tp_model.*,tp_model.cpp}`, `third_party/libr4d` GDN / attention kernels, `moe_trellis_decode.hip`.
 
 ## 0. Answers at a glance
@@ -64,10 +64,10 @@ rank gathers its slice from the one `.r4dx` at load (`ShardLoader`, `shard_loade
 | shard rules for the arch | `RuleFor` falls through to the dense table for `text.layers.*`: the GDN and attention names (`gdn.in_proj_qkv`, `attn.qg`, ...) match, the `moe.*` names are `unknown()` | a `Qwen35Moe` branch next to `LookupLfm2LayerRule` (`tp_shard.cpp:351`): reuse `LookupLayerRule` for gdn / attn, add `moe.router`, `moe.shared_gate` (replicate), `moe.shared.gate|up` (rows `{1024}`), `moe.shared.down` (cols 1024), `moe.experts.{e}.gate_up` (rows `{1024, 1024}`), `.down` (cols 1024) |
 | rank-local config | `ModelConfig::Shard` has no knowledge of this arch (it needs a dense `intermediate_size`) | `Qwen35MoeConfig::Shard(world, rank)`: heads, kv heads, GDN key / value heads, `moe_intermediate_size`, `shared_expert_intermediate_size` / world; vocab stays global; checks of section 2.2 |
 | sharded container | `Qwen35MoeContainer::Load` has no TP | `Qwen35MoeLoadOptions{tp_world, tp_rank, shared_embed_host}`; p-class + shared expert via `ShardLoader::Linear`, small tensors via `Raw`, **experts via a new `LoadExpertClassSharded`** (section 2.3) |
-| rank-local stage | `Qwen35MoeStage` builds `GdnGeometry`, `AttnConfig`, `MoeConfig` from the config (`qwen35moe_stage.cpp:213-249`), so a rank-local `Qwen35MoeConfig` makes them rank-local for free | `TpComm*` in `Qwen35MoeStageOptions`; **3 all-reduce sites** (after `Qwen4ExpGdn::Forward` in `RunGdn`; `AttnConfig::comm` for attention; after `gmoe->Run` / `moe->Forward` in `RunMoe`); vocab-split head |
+| rank-local stage | `Qwen35MoeStage` builds `GdnGeometry`, `AttnConfig`, `MoeConfig` from the config (`qwen35moe_stage.cpp:213-249`), so a rank-local `Qwen35MoeConfig` makes them rank-local for free | `TpComm*` in `Qwen35MoeStageOptions`; **3 all-reduce sites** (after `Qwen4MoeGdn::Forward` in `RunGdn`; `AttnConfig::comm` for attention; after `gmoe->Run` / `moe->Forward` in `RunMoe`); vocab-split head |
 | facade | `Lfm2TpModel` (35 KB) is the template; it already does host-routed MoE with TP-split experts | `Qwen35MoeTpModel` copy-adapt (docs/lfm2-plan.md open question 3 chose copy over a template; keep that) |
 
-No change is needed to `Qwen4ExpGdn` or `qwen4exp::MoeBlockBase` (shared with qwen4_exp): the stage puts the all-reduce *between* their output and the
+No change is needed to `Qwen4MoeGdn` or `qwen4moe::MoeBlockBase` (shared with qwen4_moe): the stage puts the all-reduce *between* their output and the
 residual add, exactly where `RunGdn` / `RunMoe` already hold `blk`. `MoeBlockBase` is parametric (`MoeConfig::inter` / `shared_inter`; its gate_up
 convention gate = columns `[0, inter)`, up = `[inter, 2 inter)` is what the per-segment row split produces at `inter = 512`).
 
@@ -231,8 +231,8 @@ it is an upper bound because adjacent tokens share experts.) The 16-row verify s
 **GDN** (36 layers). Per rank: value heads 32, key heads 8 (`GqaRepeats` stays 4), dim 128, conv channels `2*1024 + 4096 = 6144`, `GdnStateManager(max_seqs 1, value_heads 32, 128, 128, conv_dim 6144, kernel 4)`;
 state 2.1 MB per layer per rank (4.2 MB at TP=1), 75 MB for 36 layers (plus the same again with `prompt_checkpoint`). The head mapping is by contiguous blocks exactly as the 27B (`hv -> hk = hv / (H / Hg)`,
 `r4d_gdn_recurrent_update...hip:100`; the conv kernel's q | k | v channel units, tp.md 4.2): rank r's v heads `[32r, 32r+32)` read k heads `[8r, 8r+8)`, which is what the three-segment `in_proj_qkv` / `conv1d_weight`
-split produces. `Qwen4ExpGdn` only checks `K == V == 128`, conv width 4, `H % Hg == 0`, `hidden % 64 == 0` (`qwen4exp_gdn.cpp:73-85`): 32 / 8 passes.
-Chunked scan (`Qwen4ExpGdn` prefill, `r4d_gdn_chunk_scan_stable`, `kkt_solve`, `conv_prep2`): grids are per head and per 64-row slice, so the work halves with no change.
+split produces. `Qwen4MoeGdn` only checks `K == V == 128`, conv width 4, `H % Hg == 0`, `hidden % 64 == 0` (`qwen4moe_gdn.cpp:73-85`): 32 / 8 passes.
+Chunked scan (`Qwen4MoeGdn` prefill, `r4d_gdn_chunk_scan_stable`, `kkt_solve`, `conv_prep2`): grids are per head and per 64-row slice, so the work halves with no change.
 Recurrent decode: **the fused-norm kernel launches `(1, H)` workgroups** (`...recurrent_update...hip:195-203`: the row split `vs` is only used without the fused norm), i.e. **64 on one card, 32 per rank at TP=2**: each workgroup does
 the same work, so this kernel does **not** speed up (the same observation as the 27B's "24 workgroups per rank", tp.md 1.4). 36 layers x ~10-12 us ~ 0.4 ms per token that stays; an unfused norm with `vs = 2` is a later tuning item (P4).
 
@@ -298,7 +298,7 @@ de-risks the format question for good; do it first.
 ### 6.4 Expected gain and why
 
 **Plain decode.** Baseline (measured, plan 9): **56-70 tok/s, planning 62 = 16.1 ms/token** on the layer split. That step is the two stage spans (host-enqueued, GPU-bound) plus ~3-4 ms outside the spans
-(host syncs, D2H / H2D hand-off, idle wake-up), a figure *measured* on the sister model with the same structure (`docs/qwen4exp.md` "Decode performance": 18.1 ms of which ~4.1 outside the spans, ~3 ms later) and *assumed* here.
+(host syncs, D2H / H2D hand-off, idle wake-up), a figure *measured* on the sister model with the same structure (`docs/qwen4moe.md` "Decode performance": 18.1 ms of which ~4.1 outside the spans, ~3 ms later) and *assumed* here.
 Its bandwidth floor is 12.6 ms (5.5 GB at 435 GB/s), so the kernels are near the floor and the hand-off is the largest non-bandwidth term. TP replaces the hand-off with 96 x ~7 us all-reduces (0.7 ms) and a host merge (~0.3-0.5 ms) and halves each rank's bytes (2.78 GB, 6.4 ms floor).
 
 | bottom-up estimate (ms per token) | bottom-up | pessimistic |

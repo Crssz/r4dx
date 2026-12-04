@@ -27,9 +27,9 @@
 #include "r4dx/kernels/kernels.h"
 #include "r4dx/model/attention/attention_layer.hpp"
 #include "r4dx/model/attention/paged_kv_cache.hpp"
-#include "r4dx/model/qwen4exp/common.h"
-#include "r4dx/model/qwen4exp/hc_bf16_gemm.h"
-#include "r4dx/model/qwen4exp/moe_block.h"
+#include "r4dx/model/qwen4moe/common.h"
+#include "r4dx/model/qwen4moe/hc_bf16_gemm.h"
+#include "r4dx/model/qwen4moe/moe_block.h"
 #include "tp/tp_vocab.h"
 
 namespace r4dx::model {
@@ -44,9 +44,9 @@ double MsSince(Clock::time_point t0) {
 
 constexpr const char* kCtx = "Qwen35MoeStage";
 
-[[noreturn]] void Fail(const std::string& msg) { qwen4exp::Fail(kCtx, msg); }
+[[noreturn]] void Fail(const std::string& msg) { qwen4moe::Fail(kCtx, msg); }
 
-using qwen4exp::Padded;
+using qwen4moe::Padded;
 
 // A non-owning bf16 linear over a container tensor (ApplyLinear reads .data() / .size() only).
 QuantLinear BorrowedBf16Linear(const uint16_t* w, int64_t N, int64_t K, const char* what) {
@@ -85,7 +85,7 @@ struct LayerRt {
 
   // GDN
   std::unique_ptr<GdnStateManager> gdn_states;
-  std::unique_ptr<Qwen4ExpGdn> gdn;
+  std::unique_ptr<Qwen4MoeGdn> gdn;
 
   // full attention
   std::unique_ptr<attention::AttentionLayer> attn;
@@ -93,7 +93,7 @@ struct LayerRt {
   attention::AttnWeights attn_w;
 
   // MoE
-  qwen4exp::MoeWeights moe_w;
+  qwen4moe::MoeWeights moe_w;
   Qwen35GroupedMoeWeights gmoe_w;              // the same router / shared-expert pointers for the grouped decode MoE
   const Qwen35MoeMoeRefs* moe_refs = nullptr;  // points into Impl::layer_refs
   bool grouped = false;                        // decode MoE takes Qwen35GroupedMoeDecode (geometry + trellis experts qualify)
@@ -134,7 +134,7 @@ struct Qwen35MoeStage::Impl {
   core::PinnedBuffer<int32_t> positions_host, seqused_host, slices_host, sub_host;
 
   GdnControlCache control;
-  std::unique_ptr<qwen4exp::MoeBlockBase> moe;
+  std::unique_ptr<qwen4moe::MoeBlockBase> moe;
   std::unique_ptr<Qwen35GroupedMoeDecode> gmoe;  // the M = 1 on-device MoE (null when no layer qualifies)
   bool grouped_on = false;                      // gmoe is used by the layers that qualify
   int gmoe_rows_cap = 1;                        // verify windows of 2..cap rows take Qwen35GroupedMoeDecode::RunRows
@@ -347,14 +347,14 @@ Qwen35MoeStage::Qwen35MoeStage(const Qwen35MoeStageOptions& options, std::vector
   m.layer_refs = std::move(layers);
   m.head_refs = std::move(head);
 
-  qwen4exp::MoeConfig moec;
+  qwen4moe::MoeConfig moec;
   moec.hidden = static_cast<int>(m.hidden);
   moec.experts = static_cast<int>(cfg.num_experts);
   moec.top_k = static_cast<int>(cfg.num_experts_per_tok);
   moec.inter = static_cast<int>(cfg.moe_intermediate_size);
   moec.shared_inter = static_cast<int>(cfg.shared_expert_intermediate_size);
   moec.norm_topk = cfg.norm_topk_prob;
-  m.moe = std::make_unique<qwen4exp::MoeBlockBase>(moec, R);
+  m.moe = std::make_unique<qwen4moe::MoeBlockBase>(moec, R);
 
   size_t block_arena = 0;  // the largest single block's arena demand at max_rows
   const auto bump = [&](size_t b) { block_arena = std::max(block_arena, b); };
@@ -397,7 +397,7 @@ Qwen35MoeStage::Qwen35MoeStage(const Qwen35MoeStageOptions& options, std::vector
     L->post_ln = r.post_attention_layernorm;
 
     if (!r.full_attention) {
-      L->gdn = std::make_unique<Qwen4ExpGdn>(geo, r.gdn);
+      L->gdn = std::make_unique<Qwen4MoeGdn>(geo, r.gdn);
       L->gdn_states = std::make_unique<GdnStateManager>(
           /*max_seqs=*/1, cfg.linear_num_value_heads, cfg.linear_value_head_dim, cfg.linear_key_head_dim,
           L->gdn->ConvDim(), cfg.linear_conv_kernel_dim, /*max_decode_window=*/options.spec_window,
@@ -655,7 +655,7 @@ void Qwen35MoeStage::Impl::RunGdn(LayerRt& L, const Qwen35MoeChunk& c) {
   Norm(Rows(h), L.input_ln, Rows(x), c.rows);
   if (PprofOn(c)) pprof.Mark(stream.get(), "gdn.norm");
   CapBf16(L.index, "attn_in", Rows(x), c.rows, hidden, c.first_pos);
-  Qwen4ExpGdnCall call;
+  Qwen4MoeGdnCall call;
   call.is_prefill = c.is_prefill;
   call.has_init = c.first_pos > 0;
   call.prefill_recurrent = c.gdn_prefill_recurrent;
@@ -785,10 +785,10 @@ void Qwen35MoeStage::Impl::RunMoe(LayerRt& L, const Qwen35MoeChunk& c) {
   // One expert GEMM's ApplyLinear scratch comes from its own small arena, reset before each call: the experts' calls (up to
   // 2 per expert, hundreds per prefill chunk) would otherwise pile their scratch up in the block arena. Stream order makes
   // the reuse safe (every GEMM of the layer runs on `stream`, one after another).
-  const qwen4exp::ExpertLinearFn fn = [&](int expert, qwen4exp::ExpertLinear which, const uint16_t* xin, int64_t rows,
+  const qwen4moe::ExpertLinearFn fn = [&](int expert, qwen4moe::ExpertLinear which, const uint16_t* xin, int64_t rows,
                                           uint16_t* y, core::Arena& /*block_arena*/) {
     expert_arena.Reset();
-    const QuantLinear* w = which == qwen4exp::ExpertLinear::kGateUp ? e.expert_gate_up[static_cast<size_t>(expert)]
+    const QuantLinear* w = which == qwen4moe::ExpertLinear::kGateUp ? e.expert_gate_up[static_cast<size_t>(expert)]
                                                                      : e.expert_down[static_cast<size_t>(expert)];
     ApplyLinear(s, expert_arena, *w, xin, y, rows);
   };

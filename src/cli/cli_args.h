@@ -30,7 +30,7 @@ inline constexpr int64_t kMaxMtpDraftKTp = 7;
 struct CliArgs {
   std::string model_path;
   std::string layout = "bf16";
-  // --layout given on the command line (a qwen4_exp trellis container otherwise defaults to trellis, docs/qwen4exp.md).
+  // --layout given on the command line (a qwen4_moe trellis container otherwise defaults to trellis, docs/qwen4moe.md).
   bool layout_given = false;
   // The Huihui abliterated checkpoint dir: its tokenizer.json / tokenizer_config.json /
   // chat_template.jinja / generation_config.json (the four files r4dx reads) are byte-identical to the
@@ -40,7 +40,7 @@ struct CliArgs {
   // True iff --tokenizer-dir was given. When it was not, main.cpp resolves the default from the dialect
   // (docs/gemma4-plan.md 5.3, task M1-14): Gemma's assembled tokenizer dir, or the Qwen one above.
   bool tokenizer_dir_given = false;
-  // --dialect {auto|qwen35|gemma4|lfm2|qwen4_exp}: same meaning as r4dx-server's (src/server/dialect.h).
+  // --dialect {auto|qwen35|gemma4|lfm2|qwen4_moe}: same meaning as r4dx-server's (src/server/dialect.h).
   std::string dialect = "auto";
   std::string prompt;
   // --prompt-file <path>: the one-shot prompt read verbatim (UTF-8) from a file instead of the command
@@ -276,7 +276,7 @@ struct CliUsageError : std::runtime_error {
 inline std::string CliUsageText(const char* argv0) {
   return std::string("usage: ") + argv0 +
          " --model <container.r4dx> [--layout {auto|bf16|w4a16|trellis|w8a16|mxfp8|nvfp4}] "
-         "(--prompt \"...\" | --prompt-file <path> | --chat) [--tokenizer-dir <dir>] [--dialect {auto|qwen35|gemma4|lfm2|qwen4_exp|nanbeige|inkling2}] [--system \"...\"] "
+         "(--prompt \"...\" | --prompt-file <path> | --chat) [--tokenizer-dir <dir>] [--dialect {auto|qwen35|gemma4|lfm2|qwen4_moe|nanbeige|inkling2}] [--system \"...\"] "
          "[--think {on|off}] [--max-tokens N] [--temperature F] [--top-k N] [--top-p F] "
          "[--min-p F] [--seed N] [--max-ctx N] [--extended-ctx] [--stats] [--profile] [--profile-token N] "
          "[--profile-prefill] [--mtp N] [--mtp-head-layout {bf16|layout}] "
@@ -484,8 +484,10 @@ inline CliArgs ParseArgs(int argc, char** argv) {
   if (a.min_p < 0.0f || a.min_p > 1.0f) throw CliUsageError("--min-p must be in [0, 1]");
   if (a.max_ctx <= 0) throw CliUsageError("--max-ctx must be > 0");
   if (a.dialect != "auto" && a.dialect != "qwen35" && a.dialect != "gemma4" && a.dialect != "lfm2" &&
-      a.dialect != "qwen4_exp" && a.dialect != "nanbeige" && a.dialect != "inkling2") {
-    throw CliUsageError("--dialect must be 'auto', 'qwen35', 'gemma4', 'lfm2', 'qwen4_exp', 'nanbeige' or 'inkling2'");
+      a.dialect != "qwen4_moe" && a.dialect != "nanbeige" &&
+      a.dialect != "inkling2") {
+    throw CliUsageError(
+        "--dialect must be 'auto', 'qwen35', 'gemma4', 'lfm2', 'qwen4_moe', 'nanbeige' or 'inkling2'");
   }
   // --layout: auto/five current layouts/nvfp4 alias; the retired mxfp4 / w4a8 names reach LayoutFromName for its own message.
   if (a.layout != "auto" && a.layout != "bf16" && a.layout != "w4a16" && a.layout != "trellis" && a.layout != "w8a16" &&

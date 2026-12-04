@@ -215,6 +215,20 @@ struct TrellisM256Plan {
 };
 TrellisM256Plan PlanTrellisM256(int64_t N, int64_t K, int kb, int parts, int64_t part_n0);
 
+// RAII: while alive on this thread, ApplyLinear of a w4a16 linear launches up to `rows` rows per GEMM (64 < rows <= 1024)
+// instead of 64: one bf16 -> f16 cast and one launch per `rows`, the tuning the M = 64 band's pick (two row tiles per block
+// when that pick is MB 1). The kernel is row-independent (SK alone sets a sum order), so the bytes equal the 64-row loop's.
+// Off by default; only qwen4_moe's GDN prefill turns it on (R4DX_Q4_GDN_LEGACY=1 keeps it off).
+class ScopedW4a16WideRows {
+ public:
+  explicit ScopedW4a16WideRows(int64_t rows);
+  ~ScopedW4a16WideRows();
+  ScopedW4a16WideRows(const ScopedW4a16WideRows&) = delete;
+  ScopedW4a16WideRows& operator=(const ScopedW4a16WideRows&) = delete;
+
+ private:
+  int64_t prev_;
+};
 // RAII: while alive on this thread, a 256-row ApplyLinear of a trellis linear with a plan takes the
 // M = 256 kernel. Off by default: Model turns it on around the layers of a 256-row prefill
 // super-chunk only, so no other caller of ApplyLinear (decode, verify windows, MTP, the drafter,

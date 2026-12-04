@@ -28,9 +28,9 @@ namespace r4dx::model {
 namespace q35tp = qwen35moe_tp;
 
 using namespace container_util;
-using qwen4exp::ExpertClassStorage;
-using qwen4exp::ExpertLinears;
-using qwen4exp::MoeWeights;
+using qwen4moe::ExpertClassStorage;
+using qwen4moe::ExpertLinears;
+using qwen4moe::MoeWeights;
 
 namespace {
 
@@ -324,7 +324,7 @@ Qwen35MoeContainer Qwen35MoeContainer::LoadShard(const std::string& path, const 
       a.v_descale = L.Raw<float>(b + "attn.v_descale");
       lw.attn = std::move(a);
     } else {
-      qwen4exp::GdnWeights g;
+      qwen4moe::GdnWeights g;
       g.in_proj_qkv = L.Linear(b + "gdn.in_proj_qkv", body, conv_dim, H, &fallbacks);
       g.in_proj_z = L.Linear(b + "gdn.in_proj_z", body, value_dim, H, &fallbacks);
       g.in_proj_a = L.Raw<uint16_t>(b + "gdn.in_proj_a");

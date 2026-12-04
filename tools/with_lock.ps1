@@ -14,7 +14,7 @@
 
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File tools\with_lock.ps1 -Name build -Run "powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1"
-  powershell -NoProfile -ExecutionPolicy Bypass -File tools\with_lock.ps1 -Name gpu -Run "build\win-hip\tests\model\qwen4exp\test_gpu_qsa.exe"
+  powershell -NoProfile -ExecutionPolicy Bypass -File tools\with_lock.ps1 -Name gpu -Run "build\win-hip\tests\model\qwen4moe\test_gpu_qsa.exe"
 #>
 param(
     [Parameter(Mandatory = $true)][ValidateSet("gpu", "gpu-dev0", "gpu-test", "build")][string]$Name,

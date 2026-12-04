@@ -26,6 +26,85 @@ bool Check(const char* label, bool cond) {
 
 bool NearlyEqual(float a, float b, float tol) { return std::fabs(a - b) <= tol; }
 
+void PutF16(uint8_t* p, float v) {
+  const uint16_t h = r4dx::core::FloatToF16(v);
+  std::memcpy(p, &h, 2);
+}
+
+// Q4_K, Q6_K and IQ4_NL (the Qwen4-35B-A3B GGUF's types the HF path never needed): hand-built blocks from
+// ggml-common.h's struct layouts with chosen codes / scales, so every element's expected value is
+// d * scale * code (- dmin * min) with exact f16 constants. Catches a swapped nibble, a wrong sub-block or
+// scale index and a misplaced d.
+void CheckKQuantBlocks() {
+  using r4dx_convert::GgufReader;
+  {
+    // block_q4_K: half d, half dmin, uint8 scales[12], uint8 qs[128].
+    std::vector<uint8_t> blk(144, 0);
+    PutF16(blk.data(), 0.5f);
+    PutF16(blk.data() + 2, 0.25f);
+    const uint8_t sc[8] = {1, 7, 13, 63, 17, 33, 48, 60};
+    const uint8_t mn[8] = {0, 5, 62, 9, 21, 40, 3, 55};
+    uint8_t* s = blk.data() + 4;
+    for (int j = 0; j < 4; ++j) {
+      s[j] = static_cast<uint8_t>((sc[j] & 63) | ((sc[j + 4] >> 4) << 6));
+      s[j + 4] = static_cast<uint8_t>((mn[j] & 63) | ((mn[j + 4] >> 4) << 6));
+      s[j + 8] = static_cast<uint8_t>((sc[j + 4] & 0xF) | ((mn[j + 4] & 0xF) << 4));
+    }
+    std::vector<float> want(256);
+    uint8_t* qs = blk.data() + 16;
+    for (int i = 0; i < 256; ++i) {
+      const int j = i / 32, l = i % 32;
+      const int code = (i * 7 + 3) % 16;
+      uint8_t& byte = qs[(j / 2) * 32 + l];
+      byte = static_cast<uint8_t>((j % 2) == 0 ? (byte & 0xF0) | code : (byte & 0x0F) | (code << 4));
+      want[i] = 0.5f * sc[j] * code - 0.25f * mn[j];
+    }
+    std::vector<float> got(256);
+    GgufReader::DequantRawToF32(r4dx_convert::GgmlType::kQ4_K, blk.data(), 256, got.data());
+    Check("Q4_K hand-built block (block 144 B)", got == want && r4dx_convert::GgmlTypeSize(r4dx_convert::GgmlType::kQ4_K) == 144);
+  }
+  {
+    // block_q6_K: uint8 ql[128], uint8 qh[64], int8 scales[16], half d (at byte 208).
+    std::vector<uint8_t> blk(210, 0);
+    PutF16(blk.data() + 208, 0.125f);
+    int8_t* sc = reinterpret_cast<int8_t*>(blk.data() + 192);
+    for (int k = 0; k < 16; ++k) sc[k] = static_cast<int8_t>(k % 2 == 0 ? -(k + 3) : 5 * k);
+    std::vector<float> want(256);
+    for (int i = 0; i < 256; ++i) {
+      const int half = i / 128, r = i % 128, g = r / 32, l = r % 32;
+      const int code = (i * 11 + 5) % 64;  // 6 bits, value = code - 32
+      uint8_t& lo = blk[static_cast<size_t>(half * 64 + l + (g & 1) * 32)];
+      lo = static_cast<uint8_t>(g < 2 ? (lo & 0xF0) | (code & 0xF) : (lo & 0x0F) | ((code & 0xF) << 4));
+      uint8_t& hi = blk[static_cast<size_t>(128 + half * 32 + l)];
+      hi = static_cast<uint8_t>(hi | ((code >> 4) << (2 * g)));
+      want[i] = 0.125f * static_cast<float>(sc[half * 8 + l / 16 + 2 * g]) * static_cast<float>(code - 32);
+    }
+    std::vector<float> got(256);
+    GgufReader::DequantRawToF32(r4dx_convert::GgmlType::kQ6_K, blk.data(), 256, got.data());
+    Check("Q6_K hand-built block (block 210 B)", got == want && r4dx_convert::GgmlTypeSize(r4dx_convert::GgmlType::kQ6_K) == 210);
+  }
+  {
+    // block_iq4_nl: half d, uint8 qs[16]; two blocks to check the 18-byte stride.
+    static const int8_t kv[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+    std::vector<uint8_t> blk(36, 0);
+    std::vector<float> want(64);
+    for (int b = 0; b < 2; ++b) {
+      const float d = b == 0 ? 0.0625f : -2.0f;
+      PutF16(blk.data() + 18 * b, d);
+      for (int j = 0; j < 32; ++j) {
+        const int code = (j * 5 + b * 3) % 16;
+        uint8_t& byte = blk[static_cast<size_t>(18 * b + 2 + (j % 16))];
+        byte = static_cast<uint8_t>(j < 16 ? (byte & 0xF0) | code : (byte & 0x0F) | (code << 4));
+        want[static_cast<size_t>(32 * b + j)] = d * static_cast<float>(kv[code]);
+      }
+    }
+    std::vector<float> got(64);
+    GgufReader::DequantRawToF32(r4dx_convert::GgmlType::kIQ4_NL, blk.data(), 64, got.data());
+    Check("IQ4_NL hand-built blocks (block 18 B, 32 elems)",
+          got == want && r4dx_convert::GgmlBlockSize(r4dx_convert::GgmlType::kIQ4_NL) == 32);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -158,6 +237,8 @@ int main() {
     Check("DequantToBf16 round-trips exactly (integers are bf16-exact)",
           r4dx::core::Bf16ToFloat(bf16[0]) == -6.0f);
   }
+
+  CheckKQuantBlocks();
 
   if (!g_ok) return 1;
   std::printf("PASS\n");

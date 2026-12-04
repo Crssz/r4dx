@@ -1,4 +1,4 @@
-# Megakernels for LLM decode: do they apply to r4dx qwen4_exp on 2x R9700 (gfx1201, Windows)?
+# Megakernels for LLM decode: do they apply to r4dx qwen4_moe on 2x R9700 (gfx1201, Windows)?
 
 Scope: literature + source review (primary sources only: arXiv papers, the authors' own blog posts and
 repos, AMD/ROCm/LLVM docs, the local ROCm 7.15 SDK headers), then a read of this repo's own decode
@@ -94,7 +94,7 @@ library-kernel engines with 280-448 launches/token, not custom-fused decode.
 
 ### 3.1 What is already measured here
 
-- 61.0 tok/s = 16.39 ms/token after the HC + QSA fusions (`docs/qwen4exp.md:336`). Decode is GPU-bound:
+- 61.0 tok/s = 16.39 ms/token after the HC + QSA fusions (`docs/qwen4moe.md:336`). Decode is GPU-bound:
   host enqueues a stage in 1-1.3 ms vs 6-8 ms GPU; ~0.25 ms/layer, ~39 small dependent kernels at
   ~6-7 us; ~4 GB weights/token; big kernels at 345-485 GB/s = 65-75% of 640 GB/s (`:256-258,323`).
   Achievable on this card is 550-604 GB/s (`docs/trellis-kernel.md:738-739`, C5/C8), so those kernels
@@ -139,13 +139,13 @@ library-kernel engines with 280-448 launches/token, not custom-fused decode.
    small part of A's remaining gap, i.e. **~0.5-2 ms = 3-12% (61 -> ~63-69 tok/s)** [INFERENCE; the
    route+sort result in 3.1 shows small-kernel latency is partly hidden already].
 5. **Not removable by a per-stage megakernel:** the ~2.5-4 ms outside the GPU spans (token readback,
-   PLE host rows, host sync) and the stage hand-off; no P2P (`docs/qwen4exp.md:271-272`).
+   PLE host rows, host sync) and the stage hand-off; no P2P (`docs/qwen4moe.md:271-272`).
 
 ### 3.4 Hard parts specific to this model
 
 | Item | Problem | Note |
 |---|---|---|
-| MoE routing | Expert ids, counts and weight addresses are known only after route+sort, so the cross-op weight prefetch that makes megakernels pay cannot start for gate_up/down; MPK needs a hybrid static/dynamic balancer and a fused gather-GEMM for it (gather was up to 11% of SGLang MoE time at bs1 on Qwen3-30B-A3B) [2, 6.4]. r4dx already has on-GPU sort + grouped GEMV with shapes baked in (hidden 2560, expert 640, <=16 experts; `qwen4exp.md:113-117`) | prefetch benefit does not apply to ~2.3 ms of group A [INFERENCE] |
+| MoE routing | Expert ids, counts and weight addresses are known only after route+sort, so the cross-op weight prefetch that makes megakernels pay cannot start for gate_up/down; MPK needs a hybrid static/dynamic balancer and a fused gather-GEMM for it (gather was up to 11% of SGLang MoE time at bs1 on Qwen3-30B-A3B) [2, 6.4]. r4dx already has on-GPU sort + grouped GEMV with shapes baked in (hidden 2560, expert 640, <=16 experts; `qwen4moe.md:113-117`) | prefetch benefit does not apply to ~2.3 ms of group A [INFERENCE] |
 | GDN decode | `gdn.core` runs 48 workgroups and a head cannot be split because of the fused gated norm (`:365`) -> up to 16 of 64 CUs idle for 0.87 ms if one WG per CU; the one place a persistent design could genuinely help is using idle CUs to prefetch out_proj weights | [INFERENCE] |
 | QSA | partial attention is 2 kv heads x 4 WGs at short context (`:350-354`); the reverted graph experiment already had to make its geometry position-independent (`:261-263`) | tiny parallelism, same overlap opportunity as GDN |
 | Trellis decode ALU | ALU need/budget is 0.62-0.90 of the memory time per fragment (`trellis-kernel.md:741`); extra live registers for prefetch or spin state eat into an already ALU-co-limited kernel | prefetch into VGPRs competes with decode state |
@@ -157,7 +157,7 @@ library-kernel engines with 280-448 launches/token, not custom-fused decode.
 ## 4. Cheaper alternatives (ordered by evidence, not by glamour)
 
 1. **Raise group A streaming rate per kernel** (no megakernel). 395 -> 480 GB/s is ~1.8 ms (11%);
-   `qwen4exp.md:365` calls ~450 GB/s "near the floor" while `trellis-kernel.md:738-739` budgets 550-604
+   `qwen4moe.md:365` calls ~450 GB/s "near the floor" while `trellis-kernel.md:738-739` budgets 550-604
    GB/s as the achievable rate -- reconcile that first. Candidates already named in-repo: bf16 HC
    matrices (1.25 GB, `:324`), k/v at 335-406 GB/s vs 465-478 (`trellis-kernel.md:1344`).
 2. **Horizontal/vertical fusion with the existing last-arriver ticket scheme** inside the MoE block
@@ -167,7 +167,7 @@ library-kernel engines with 280-448 launches/token, not custom-fused decode.
    +2.4%.
 3. **Device-side stage hand-off** using the existing flag kernels (pinned-host mailbox, 4.5-5.6 us)
    instead of D2H + host sync + H2D (0.3-0.66 ms). Saves <=0.3-0.6 ms (2-4%) [INFERENCE]; PLE rows and
-   the sampled-token readback still need the host each step (`qwen4exp.md:273-274`), so the remaining
+   the sampled-token readback still need the host each step (`qwen4moe.md:273-274`), so the remaining
    ~2 ms outside spans is untouched.
 4. **Persistent kernel for the MoE block only** (7 launches, ~3.1 ms/token = ~64 us/layer, plus the 4
    shared-expert GEMVs if co-scheduled): the one sub-graph with many short dependent stages. Build only
@@ -194,7 +194,7 @@ cells by an independent group [4]. **GO only for a one-day measurement (no model
   down GEMV, combine) over 48 distinct layers' weights (cycle weights > 64 MiB so Infinity Cache cannot
   flatter it, `r9700-kernel-lessons.md:229-231`). Measure us/layer for: (a) today's 7-launch graph;
   (b) one persistent 64-WG launch that calls the existing device bodies with **no inter-stage waits**
-  (wrong results, the same ablation trick the repo already uses, `qwen4exp.md:293-296`) -- this is the
+  (wrong results, the same ablation trick the repo already uses, `qwen4moe.md:293-296`) -- this is the
   floor any megakernel/MoE-persistent design can reach; (c) the same with real counter edges.
   **Expected and decision rule:** if (b) is not >=15% below (a) (>=0.45 ms/token, ~3% tok/s, which
   would extrapolate to ~1.5 ms across GDN/HC/QSA layers [INFERENCE]), the bubble term is too small: stop, pursue
@@ -218,7 +218,7 @@ cells by an independent group [4]. **GO only for a one-day measurement (no model
 [11] LLVM "User Guide for AMDGPU Backend" (gfx12 memory-model scope table, `llvm.prefetch`) -- https://llvm.org/docs/AMDGPUUsage.html
 Also read (kernel-level only, not megakernels): HipKittens, arXiv:2511.08083 -- https://arxiv.org/abs/2511.08083
 
-Repo references: `docs/qwen4exp.md` (Decode performance, Decode kernel inventory and fusions),
+Repo references: `docs/qwen4moe.md` (Decode performance, Decode kernel inventory and fusions),
 `docs/r9700.md`, `docs/research/r9700-arch.md`, `docs/research/r9700-kernel-lessons.md`,
 `docs/trellis-kernel.md`, `docs/tp.md`. Local SDK: `C:\opt\rocm\include\hip\{hip_runtime_api.h,
 amd_detail\hip_cooperative_groups_helper.h, amd_detail\device_library_decls.h}`.

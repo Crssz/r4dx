@@ -221,102 +221,71 @@ void TestLfm2ArchCheck() {
   CHECK(!CheckDialectAgainstArch(Qwen35Dialect(), "lfm2_moe").empty());
   CHECK(!CheckDialectAgainstArch(Gemma4Dialect(), "lfm2_moe").empty());
   CHECK(CheckDialectAgainstArch(Qwen35Dialect(), "qwen3_5").empty());  // unchanged
-  // next to qwen4_exp (merge of origin/main): the LFM2 and qwen4_exp dialects refuse each other's containers
-  CHECK(!CheckDialectAgainstArch(Lfm2Dialect(), "qwen4_exp").empty());
-  CHECK(CheckDialectAgainstArch(Qwen4ExpDialect(), "lfm2_moe").find("--dialect lfm2") != std::string::npos);
+  // next to qwen4_moe (merge of origin/main): the LFM2 and qwen4_moe dialects refuse each other's containers
+  CHECK(!CheckDialectAgainstArch(Lfm2Dialect(), "qwen4_moe").empty());
+  CHECK(CheckDialectAgainstArch(Qwen4MoeDialect(), "lfm2_moe").find("--dialect lfm2") != std::string::npos);
   CHECK(ResolveDialectKindForArch(std::nullopt, "", "lfm2_moe") == DialectKind::kLfm2);
   CHECK(ResolveDialectKindForArch(DialectKind::kQwen35, "", "lfm2_moe") == DialectKind::kQwen35);  // explicit wins
 }
 
-// qwen4_exp (docs/qwen4exp.md): the Qwen3.5 text surface under its own name. The container-header half (arch string,
-// synthetic safetensors shell) is tests/server/test_q4exp_dialect.cpp, which links the arch library.
-void TestQwen4Exp() {
+// qwen4_moe: the flag refusals and the default-tokenizer-dir check (the dialect table itself is TestQwen4Moe below).
+void TestQwen4MoeFlags() {
   const auto& q = Qwen35Dialect();
-  const auto& e = Qwen4ExpDialect();
-  CHECK(e.kind == DialectKind::kQwen4Exp);
-  CHECK(std::string(e.name) == "qwen4_exp");
-  CHECK(&DialectFor(DialectKind::kQwen4Exp) == &e && &e != &q);
-  // everything except kind/name is the Qwen3.5 table
-  CHECK(e.reasoning.open == q.reasoning.open && e.reasoning.close == q.reasoning.close &&
-        e.reasoning.skip_blank_after_close == q.reasoning.skip_blank_after_close);
-  CHECK(e.prompt_reasoning_open == "<think>\n" && e.prompt_reasoning_closed.empty());
-  CHECK(e.tool_open == "<tool_call>" && e.tool_close == "</tool_call>");
-  CHECK(e.keep_special_on_decode.empty());
-  CHECK(e.chat_template_polyfills && !e.bos_on_raw_prompt && e.has_reasoning_effort);
-  // EOS and tokenizer directory come from the tokenizer directory / the Qwen default, as for qwen35
-  CHECK(e.eos_ids.empty() && e.default_tokenizer_dir.empty());
-  CHECK(ResolveTokenizerDir(e, "") == QwenDefaultTokenizerDir());
-  CHECK(ResolveTokenizerDir(e, "X:/tok") == "X:/tok");
-
-  const std::string qthink = "<|im_start|>assistant\n<think>\n";
-  CHECK(e.ReasoningStart(true, qthink) == Start::kInReasoning);
-  CHECK(e.ReasoningStart(false, "<|im_start|>assistant\n<think>\n\n</think>\n\n") == Start::kAnswer);
-  CHECK(e.ReasoningOpenInPrompt(true, qthink) && !e.ReasoningOpenInPrompt(false, qthink));
-  CHECK(e.CheckpointSuffix(true, qthink) == q.CheckpointSuffix(true, qthink));
-
+  const auto& e = Qwen4MoeDialect();
   DialectKind k;
-  CHECK(ParseDialectName("qwen4_exp", &k) && k == DialectKind::kQwen4Exp);
-  CHECK(!ParseDialectName("Qwen4_exp", &k) && !ParseDialectName("qwen4exp", &k));
-
-  // arch cross-check: a gemma container is refused (and told what to pass), everything else passes
-  CHECK(CheckDialectAgainstArch(e, "qwen4_exp").empty());
-  CHECK(CheckDialectAgainstArch(e, "").empty());
-  CHECK(CheckDialectAgainstArch(e, "qwen3_5").empty());
-  CHECK(CheckDialectAgainstArch(q, "qwen4_exp").empty());
-  const std::string err = CheckDialectAgainstArch(e, "gemma4_unified");
-  CHECK(err.find("qwen4_exp") != std::string::npos && err.find("--dialect gemma4") != std::string::npos);
-  const std::string err2 = CheckDialectAgainstArch(Gemma4Dialect(), "qwen4_exp");
-  CHECK(err2.find("gemma4") != std::string::npos && err2.find("qwen4_exp") != std::string::npos);
-
-  // ResolveDialectKindForArch: no tokenizer dir -> the container's arch decides; an explicit request wins
-  CHECK(ResolveDialectKindForArch(std::nullopt, "", "qwen4_exp") == DialectKind::kQwen4Exp);
-  CHECK(ResolveDialectKindForArch(std::nullopt, "", "qwen3_5") == DialectKind::kQwen35);
-  CHECK(ResolveDialectKindForArch(std::nullopt, "", "") == DialectKind::kQwen35);
-  CHECK(ResolveDialectKindForArch(std::nullopt, "", "gemma4_unified") == DialectKind::kGemma4);
-  CHECK(ResolveDialectKindForArch(DialectKind::kQwen35, "", "qwen4_exp") == DialectKind::kQwen35);
-  CHECK(ResolveDialectKindForArch(DialectKind::kQwen4Exp, "", "gemma4_unified") == DialectKind::kQwen4Exp);
-  // the bool overload is unchanged
+  CHECK(!ParseDialectName("qwen4_exp", &k));  // the qwen4_exp dialect is gone
+  CHECK(CheckDialectAgainstArch(e, "qwen4_moe").empty());
+  CHECK(CheckDialectAgainstArch(q, "qwen4_moe").empty());
+  CHECK(ResolveDialectKindForArch(std::nullopt, "", "qwen4_moe") == DialectKind::kQwen4Moe);
+  CHECK(ResolveDialectKindForArch(DialectKind::kQwen35, "", "qwen4_moe") == DialectKind::kQwen35);
   CHECK(ResolveDialectKind(std::nullopt, "", false) == DialectKind::kQwen35);
   CHECK(ResolveDialectKind(std::nullopt, "", true) == DialectKind::kGemma4);
 
-  // flags a qwen4_exp container refuses
-  Qwen4ExpFlags f;
-  CHECK(CheckQwen4ExpFlags(f).empty());
+  // flags a qwen4_moe container refuses
+  Qwen4MoeFlags f;
+  CHECK(CheckQwen4MoeFlags(f).empty());
   f.tp = 2;
-  CHECK(CheckQwen4ExpFlags(f).find("--tp 2") != std::string::npos);
-  f = Qwen4ExpFlags{};
+  CHECK(CheckQwen4MoeFlags(f).empty());
+  f.tp = 4;
+  CHECK(CheckQwen4MoeFlags(f).find("--tp 4") != std::string::npos);
+  f = Qwen4MoeFlags{};
   f.pp = 2;
-  CHECK(CheckQwen4ExpFlags(f).find("--pp 2") != std::string::npos);
+  CHECK(CheckQwen4MoeFlags(f).find("--pp 2") != std::string::npos);
   f.pp = 1;
-  CHECK(CheckQwen4ExpFlags(f).empty());
+  CHECK(CheckQwen4MoeFlags(f).empty());
   f.pp = -1;
-  CHECK(CheckQwen4ExpFlags(f).empty());
-  f = Qwen4ExpFlags{};
+  CHECK(CheckQwen4MoeFlags(f).empty());
+  f = Qwen4MoeFlags{};
   f.mtp = 3;
-  CHECK(CheckQwen4ExpFlags(f).find("--mtp 3") != std::string::npos);
-  f = Qwen4ExpFlags{};
-  f.dflash = true;
-  CHECK(CheckQwen4ExpFlags(f).find("--dflash") != std::string::npos);
-  f = Qwen4ExpFlags{};
-  f.images = true;
-  CHECK(CheckQwen4ExpFlags(f).find("--image") != std::string::npos);
-  f = Qwen4ExpFlags{};
-  f.vision_on = true;
-  CHECK(CheckQwen4ExpFlags(f).find("--vision on") != std::string::npos);
-  // every refused flag is named in the one message
+  CHECK(CheckQwen4MoeFlags(f).empty());
+  f.mtp = 16;
+  CHECK(CheckQwen4MoeFlags(f).find("--mtp 16") != std::string::npos);
   f.tp = 2;
+  f.mtp = 8;
+  CHECK(CheckQwen4MoeFlags(f).find("--mtp 8") != std::string::npos);
+  f = Qwen4MoeFlags{};
+  f.dflash = true;
+  CHECK(CheckQwen4MoeFlags(f).find("--dflash") != std::string::npos);
+  f = Qwen4MoeFlags{};
+  f.images = true;
+  CHECK(CheckQwen4MoeFlags(f).find("--image") != std::string::npos);
+  f = Qwen4MoeFlags{};
+  f.vision_on = true;
+  CHECK(CheckQwen4MoeFlags(f).find("--vision on") != std::string::npos);
+  // every refused flag is named in the one message
+  f.tp = 4;
   f.pp = 2;
-  f.mtp = 1;
+  f.mtp = 16;
   f.dflash = true;
   f.images = true;
-  const std::string all = CheckQwen4ExpFlags(f);
-  for (const char* want : {"--tp 2", "--pp 2", "--mtp 1", "--dflash", "--vision on", "--image"}) {
+  const std::string all = CheckQwen4MoeFlags(f);
+  for (const char* want : {"--tp 4", "--pp 2", "--mtp 16", "--dflash", "--vision on", "--image"}) {
     CHECK(all.find(want) != std::string::npos);
   }
 
-  // the default tokenizer directory must exist for qwen4_exp, with an actionable message when it does not
+  // the default tokenizer directory must exist for qwen4_moe, with an actionable message when it does not
   namespace fs = std::filesystem;
-  const fs::path root = fs::temp_directory_path() / "r4dx_test_dialect_q4exp_tok";
+  const fs::path root = fs::temp_directory_path() / "r4dx_test_dialect_q4moe_tok";
   fs::remove_all(root);
   fs::create_directories(root / "has");
   std::ofstream(root / "has" / "tokenizer.json") << "{}";
@@ -366,6 +335,52 @@ void TestNanbeige() {
   CHECK(CheckDialectAgainstArch(q, "qwen3_5").empty() && CheckDialectAgainstArch(Lfm2Dialect(), "lfm2_moe").empty());
 }
 
+void TestQwen4Moe() {
+  const auto& m = Qwen4MoeDialect();
+  CHECK(m.kind == DialectKind::kQwen4Moe);
+  CHECK(std::string(m.name) == "qwen4_moe");
+  CHECK(&DialectFor(DialectKind::kQwen4Moe) == &m);
+  CHECK(m.prompt_reasoning_open == "<think>");
+  CHECK(m.prompt_reasoning_closed == "<think></think>");
+  CHECK(m.keep_special_on_decode ==
+        std::vector<std::string>({"<think>", "</think>", "<tool_call>", "</tool_call>"}));
+  CHECK(!m.chat_template_polyfills && !m.bos_on_raw_prompt && m.has_reasoning_effort);
+  CHECK(m.eos_ids == std::vector<int32_t>({248046, 248044}));
+
+  CHECK(DetectDialect(R"({"tokenizer_class":"TokenizersBackend","response_template":{"fields":{"reasoning_content":{"open":"<think>","close":"</think>"}}}})", false) ==
+        DialectKind::kQwen4Moe);
+
+  DialectKind k = DialectKind::kQwen35;
+  CHECK(ParseDialectName("qwen4_moe", &k) && k == DialectKind::kQwen4Moe);
+  CHECK(ResolveDialectKindForArch(std::nullopt, "", "qwen4_moe") == DialectKind::kQwen4Moe);
+  CHECK(CheckDialectAgainstArch(m, "qwen4_moe").empty());
+  CHECK(CheckDialectAgainstArch(m, "qwen3_5").empty());
+  CHECK(!CheckDialectAgainstArch(m, "gemma4_unified").empty());
+  CHECK(!CheckDialectAgainstArch(m, "lfm2_moe").empty());
+
+  const std::string pthink = "<|im_start|>assistant\n<think>";
+  CHECK(m.ReasoningStart(true, pthink) == Start::kInReasoning);
+  CHECK(m.ReasoningStart(false, "<|im_start|>assistant\n<think></think>") == Start::kAnswer);
+  CHECK(m.ReasoningOpenInPrompt(true, pthink));
+  CHECK(m.CheckpointSuffix(true, pthink) == "<think>");
+
+  namespace fs = std::filesystem;
+  const fs::path root = fs::temp_directory_path() / "r4dx_test_dialect_q4moe_tok";
+  fs::remove_all(root);
+  fs::create_directories(root / "compat_only" / "tokenizer-compat");
+  std::ofstream(root / "compat_only" / "tokenizer-compat" / "tokenizer.json") << "{}";
+  std::ofstream(root / "compat_only" / "tokenizer-compat" / "tokenizer_config.json")
+      << R"({"tokenizer_class":"TokenizersBackend","response_template":{"fields":{"reasoning_content":{"open":"<think>"}}}})";
+  const std::string resolved = ResolveTokenizerDir(m, (root / "compat_only").string());
+  CHECK(resolved == (root / "compat_only" / "tokenizer-compat").string() ||
+        resolved == (root / "compat_only").string() + "/tokenizer-compat");
+  CHECK(ResolveDialectKindForArch(std::nullopt, (root / "compat_only").string(), "qwen3_5") == DialectKind::kQwen4Moe);
+  CHECK(ResolveDialectKindForArch(std::nullopt, (root / "compat_only").string(), "qwen4_moe") == DialectKind::kQwen4Moe);
+  const std::string miss_err = CheckDefaultTokenizerDir(m, (root / "missing").string(), /*user_given=*/false);
+  CHECK(miss_err.find("tokenizer-compat") != std::string::npos);
+  fs::remove_all(root);
+}
+
 }  // namespace
 
 int main() {
@@ -379,7 +394,8 @@ int main() {
   TestDetect();
   TestArchCheck();
   TestPromptState();
-  TestQwen4Exp();
+  TestQwen4MoeFlags();
+  TestQwen4Moe();
   TestNanbeige();
   if (g_failures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);

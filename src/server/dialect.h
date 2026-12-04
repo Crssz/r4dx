@@ -4,10 +4,8 @@
 // section 5.3's table). Pure data plus a few CPU-only helpers: no HIP, no r4dx::model dependency, so
 // it is unit-testable alone (tests/server/test_dialect.cpp) like reasoning_splitter.h.
 //
-// Selected once (Engine::LoadAndStart, task M1-14) from `--dialect {auto|qwen35|gemma4|lfm2|qwen4_exp}`. Qwen3.5
-// is the default and its entries reproduce today's hard-coded server behavior byte for byte. qwen4_exp
-// (Qwen3.8-Flash-Next, docs/qwen4exp.md) has the Qwen3.5 text surface -- its chat_template.jinja is byte-identical
-// to the 27B's -- and a dialect of its own only so a log line, `--dialect` and the arch cross-check can name it.
+// Selected once (Engine::LoadAndStart, task M1-14) from `--dialect {auto|qwen35|gemma4|lfm2|qwen4_moe|...}`. Qwen3.5
+// is the default and its entries reproduce today's hard-coded server behavior byte for byte.
 #pragma once
 
 #include <cstdint>
@@ -21,7 +19,7 @@
 
 namespace r4dx::server {
 
-enum class DialectKind { kQwen35, kGemma4, kLfm2, kQwen4Exp, kNanbeige, kInkling2, kHyV3 };
+enum class DialectKind { kQwen35, kGemma4, kLfm2, kQwen4Moe, kNanbeige, kInkling2, kHyV3 };
 
 // The historical tokenizer directory (server_args.h / src/cli/cli_args.h defaults), <R4DX_MODELS_ROOT>\Huihui-Qwen3.8-27B-abliterated (root default E:\models): what an empty
 // --tokenizer-dir resolves to for the Qwen dialect, whose ModelDialect::default_tokenizer_dir is empty.
@@ -98,10 +96,9 @@ struct ModelDialect {
 const ModelDialect& Qwen35Dialect();
 const ModelDialect& Gemma4Dialect();
 const ModelDialect& Lfm2Dialect();
-// Same data as Qwen35Dialect() except kind/name: reasoning "<think>\n" ... "</think>", "<tool_call>" with
-// <function=..><parameter=..> bodies, reasoning_effort, EOS = the tokenizer directory's generation_config.json
-// (the Swift checkpoint's is [248046, 248044], identical to the 27B's), default tokenizer directory = the 27B's.
-const ModelDialect& Qwen4ExpDialect();
+// Qwen4-35B-A3B (`qwen4_moe`): `<think>` opened in the prompt (no trailing newline), `</think>` closes;
+// `tokenizer-compat/` provides `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, EOS [248046, 248044].
+const ModelDialect& Qwen4MoeDialect();
 // Nanbeige4.3-33B (the dense `llama` arch, docs/nanbeige-plan.md 5.3): Qwen's text surface ("<think>\n" opened in the
 // prompt, "</think>" closes; "<tool_call>" with <function=..><parameter=..> bodies, the Qwen XML parser), EOS
 // <|im_end|> (166101), no reasoning_effort, no polyfills (the template is rendered as written: its golden passes
@@ -117,7 +114,7 @@ const ModelDialect& Inkling2Dialect();
 const ModelDialect& HyV3Dialect();
 const ModelDialect& DialectFor(DialectKind kind);
 
-// "qwen35" / "gemma4" / "lfm2" / "qwen4_exp" / "nanbeige" / "inkling2" (case-sensitive). Returns false for anything else (including "auto").
+// "qwen35" / "gemma4" / "lfm2" / "qwen4_moe" / "nanbeige" / "inkling2" (case-sensitive). Returns false for anything else (including "auto").
 bool ParseDialectName(std::string_view s, DialectKind* out);
 
 // `--dialect auto`: Gemma iff tokenizer_config.json says `tokenizer_class == "GemmaTokenizer"` or
@@ -141,24 +138,24 @@ DialectKind ResolveDialectKind(std::optional<DialectKind> requested, const std::
                                bool container_is_gemma, bool container_is_lfm2 = false);
 
 // ResolveDialectKind with the container's architecture string (ArchName(DetectArch(container)): "qwen3_5",
-// "gemma4_unified", "lfm2_moe", "qwen4_exp"; empty/unknown = Qwen3.5) instead of the bools ("lfm2*" is
-// container_is_lfm2, ArchNameIsLfm2). Same rules, plus: a "qwen4_exp"
-// container resolves to kQwen4Exp whenever the tokenizer (or its absence) does not say Gemma. A Gemma
-// tokenizer on a qwen4_exp container still resolves to kGemma4, which CheckDialectAgainstArch then refuses.
+// "gemma4_unified", "lfm2_moe", "qwen4_moe"; empty/unknown = Qwen3.5) instead of the bools ("lfm2*" is
+// container_is_lfm2, ArchNameIsLfm2). Same rules, plus: a "qwen4_moe"
+// container resolves to kQwen4Moe whenever the tokenizer (or its absence) does not say Gemma. A Gemma
+// tokenizer on a qwen4_moe container still resolves to kGemma4, which CheckDialectAgainstArch then refuses.
 // A "llama" container with no tokenizer dir resolves to kNanbeige (the only llama checkpoint r4dx serves); an "inkling2_loop"
 // container with no tokenizer dir resolves to kInkling2.
 DialectKind ResolveDialectKindForArch(std::optional<DialectKind> requested, const std::string& tokenizer_dir,
                                       std::string_view container_arch);
 
-// The fail-fast message for the qwen4_exp dialect when no --tokenizer-dir was given and the default (the 27B's)
+// The fail-fast message for the qwen4_moe dialect when no --tokenizer-dir was given and the default
 // tokenizer directory has no tokenizer.json: `resolved_dir` is ResolveTokenizerDir's answer, `user_given` whether
 // --tokenizer-dir named it. "" in every other case (other dialects, an explicit directory -- the tokenizer
 // loader's own error names that one -- or a directory that is there), so Qwen3.5 and Gemma behave as before.
 std::string CheckDefaultTokenizerDir(const ModelDialect& d, const std::string& resolved_dir, bool user_given);
 
-// What r4dx-cli / r4dx-server were asked for that a qwen4_exp container cannot do (docs/qwen4exp-plan.md 4.11 item 4:
+// What r4dx-cli / r4dx-server were asked for that a qwen4_moe container cannot do (
 // the model owns its two-card split, so no --tp/--pp; no MTP head or DFlash drafter is wired up and there is no vision tower).
-struct Qwen4ExpFlags {
+struct Qwen4MoeFlags {
   int64_t tp = 1;           // --tp
   int64_t pp = -1;          // --pp (-1: not given, follows R4DX_PP, which the loader refuses on its own)
   int64_t mtp = 0;          // --mtp K
@@ -166,15 +163,15 @@ struct Qwen4ExpFlags {
   bool vision_on = false;   // --vision on
   bool images = false;      // --image given (CLI only)
 };
-// The one place the CLI and the server's engine turn their parsed arguments into Qwen4ExpFlags (plain values, so
+// The one place the CLI and the server's engine turn their parsed arguments into Qwen4MoeFlags (plain values, so
 // neither caller's arg struct leaks in here). `images` is only meaningful for the CLI (--image).
-Qwen4ExpFlags MakeQwen4ExpFlags(int64_t tp, int64_t pp, int64_t mtp, bool dflash_given, bool vision_on, bool images);
+Qwen4MoeFlags MakeQwen4MoeFlags(int64_t tp, int64_t pp, int64_t mtp, bool dflash_given, bool vision_on, bool images);
 // "" when every flag is acceptable, otherwise one fail-fast message naming every refused flag. Run before the model
 // load (the loader throws too, later and less precisely).
-std::string CheckQwen4ExpFlags(const Qwen4ExpFlags& f);
+std::string CheckQwen4MoeFlags(const Qwen4MoeFlags& f);
 
 // `requested` when non-empty; else the dialect's default_tokenizer_dir, else (Qwen) the historical
-// QwenDefaultTokenizerDir().
+// QwenDefaultTokenizerDir(). Resolves `<dir>/tokenizer-compat` when `<dir>/tokenizer.json` is absent.
 std::string ResolveTokenizerDir(const ModelDialect& d, const std::string& requested);
 
 // Cross-check a chosen dialect against the loaded model's architecture string (TextModel::Config(),

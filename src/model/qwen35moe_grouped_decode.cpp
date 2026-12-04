@@ -6,10 +6,10 @@
 #include <stdexcept>
 
 #include "r4dx/core/error.hpp"
-#include "r4dx/model/qwen4exp/common.h"
-#include "r4dx/model/qwen4exp/hc_bf16_gemm.h"
-#include "r4dx/model/qwen4exp/moe_kernels.h"
-#include "r4dx/model/qwen4exp/moe_trellis_grouped.h"
+#include "r4dx/model/qwen4moe/common.h"
+#include "r4dx/model/qwen4moe/hc_bf16_gemm.h"
+#include "r4dx/model/qwen4moe/moe_kernels.h"
+#include "r4dx/model/qwen4moe/moe_trellis_grouped.h"
 
 namespace r4dx::model {
 
@@ -17,7 +17,7 @@ namespace {
 
 constexpr const char* kCtx = "Qwen35GroupedMoeDecode";
 
-void Check(int code, const char* what) { qwen4exp::Check(kCtx, code, what); }
+void Check(int code, const char* what) { qwen4moe::Check(kCtx, code, what); }
 
 }  // namespace
 
@@ -33,7 +33,7 @@ bool Qwen35GroupedMoeDecode::Supported(int64_t hidden, int64_t inter, int64_t sh
 Qwen35GroupedMoeDecode::Qwen35GroupedMoeDecode(int experts, int top_k, bool norm_topk, int max_rows, int inter)
     : experts_(experts), top_k_(top_k), norm_topk_(norm_topk), inter_(inter), max_rows_(max_rows) {
   if (inter != kInter && inter != kTp2Inter) throw std::invalid_argument("Qwen35GroupedMoeDecode: inter must be 1024 (TP=1) or 512 (a --tp 2 rank)");
-  if (max_rows < 1 || max_rows > kMaxRows || max_rows * top_k > qwen4exp::kMoePlanDecodePairs) {
+  if (max_rows < 1 || max_rows > kMaxRows || max_rows * top_k > qwen4moe::kMoePlanDecodePairs) {
     throw std::invalid_argument("Qwen35GroupedMoeDecode: max_rows must be in [1, 16] with max_rows * top_k <= 256");
   }
   const size_t k = static_cast<size_t>(top_k), E = static_cast<size_t>(experts);
@@ -46,18 +46,18 @@ Qwen35GroupedMoeDecode::Qwen35GroupedMoeDecode(int experts, int top_k, bool norm
   a1_gu_ = core::DeviceBuffer<uint16_t>(k * kHidden);
   const bool tp2 = inter == kTp2Inter;
   gu_ = core::DeviceBuffer<uint16_t>(k * 2 * inter);
-  ws_gu_ = core::DeviceBuffer<float>(k * (tp2 ? qwen4exp::kGroupedQ35Tp2GuWsPerSlot : qwen4exp::kGroupedQ35GuWsPerSlot));
+  ws_gu_ = core::DeviceBuffer<float>(k * (tp2 ? qwen4moe::kGroupedQ35Tp2GuWsPerSlot : qwen4moe::kGroupedQ35GuWsPerSlot));
   a0_down_ = core::DeviceBuffer<uint16_t>(k * inter);
   yp_ = core::DeviceBuffer<uint16_t>(k * kHidden);
-  ws_down_ = core::DeviceBuffer<float>(k * (tp2 ? qwen4exp::kGroupedQ35Tp2DownWsPerSlot : qwen4exp::kGroupedQ35DownWsPerSlot));
+  ws_down_ = core::DeviceBuffer<float>(k * (tp2 ? qwen4moe::kGroupedQ35Tp2DownWsPerSlot : qwen4moe::kGroupedQ35DownWsPerSlot));
   shared_g_ = core::DeviceBuffer<uint16_t>(inter);
   shared_u_ = core::DeviceBuffer<uint16_t>(inter);
   shared_h_ = core::DeviceBuffer<uint16_t>(inter);
   shared_y_ = core::DeviceBuffer<uint16_t>(kHidden);
   shared_gate_logit_ = core::DeviceBuffer<uint16_t>(1);
   // The GEMV kernels index the split-group tickets at expert * (N / 128): dedicated zeroed arrays.
-  tickets_gu_ = core::DeviceBuffer<uint32_t>(E * (tp2 ? qwen4exp::kGroupedQ35Tp2GuTickets : qwen4exp::kGroupedQ35GuTickets));
-  tickets_down_ = core::DeviceBuffer<uint32_t>(E * qwen4exp::kGroupedQ35DownTickets);
+  tickets_gu_ = core::DeviceBuffer<uint32_t>(E * (tp2 ? qwen4moe::kGroupedQ35Tp2GuTickets : qwen4moe::kGroupedQ35GuTickets));
+  tickets_down_ = core::DeviceBuffer<uint32_t>(E * qwen4moe::kGroupedQ35DownTickets);
   tickets_gu_.Zero();
   tickets_down_.Zero();
   if (max_rows > 1) {
@@ -66,15 +66,15 @@ Qwen35GroupedMoeDecode::Qwen35GroupedMoeDecode(int experts, int top_k, bool norm
     r_logits_ = core::DeviceBuffer<uint16_t>(R * E);
     r_ids_ = core::DeviceBuffer<int32_t>(P);
     r_weights_ = core::DeviceBuffer<float>(P);
-    r_plan_ = core::DeviceBuffer<int32_t>(qwen4exp::kMoePlanInts);
+    r_plan_ = core::DeviceBuffer<int32_t>(qwen4moe::kMoePlanInts);
     r_a0_gu_ = core::DeviceBuffer<uint16_t>(P * kHidden);
     r_a1_gu_ = core::DeviceBuffer<uint16_t>(P * kHidden);
     r_gu_ = core::DeviceBuffer<uint16_t>(P * 2 * static_cast<size_t>(inter));
-    r_ws_gu_ = core::DeviceBuffer<float>(G * qwen4exp::kMoeRowsMaxSkg * 16 * 2 * static_cast<size_t>(inter));
+    r_ws_gu_ = core::DeviceBuffer<float>(G * qwen4moe::kMoeRowsMaxSkg * 16 * 2 * static_cast<size_t>(inter));
     r_tickets_gu_ = core::DeviceBuffer<uint32_t>(G * (2 * static_cast<size_t>(inter) / 128));
     r_a0_down_ = core::DeviceBuffer<uint16_t>(P * static_cast<size_t>(inter));
     r_yp_ = core::DeviceBuffer<uint16_t>(P * kHidden);
-    r_ws_down_ = core::DeviceBuffer<float>(G * qwen4exp::kMoeRowsMaxSkg * 16 * kHidden);
+    r_ws_down_ = core::DeviceBuffer<float>(G * qwen4moe::kMoeRowsMaxSkg * 16 * kHidden);
     r_tickets_down_ = core::DeviceBuffer<uint32_t>(G * (kHidden / 128));
     r_shared_g_ = core::DeviceBuffer<uint16_t>(R * static_cast<size_t>(inter));
     r_shared_u_ = core::DeviceBuffer<uint16_t>(R * static_cast<size_t>(inter));
@@ -98,7 +98,7 @@ void Qwen35GroupedMoeDecode::SetRowSplits(int gate_up_skg, int down_skg) {
 }
 
 std::vector<int32_t> Qwen35GroupedMoeDecode::ReadPlan(hipStream_t stream) const {
-  std::vector<int32_t> plan(static_cast<size_t>(qwen4exp::kMoePlanInts));
+  std::vector<int32_t> plan(static_cast<size_t>(qwen4moe::kMoePlanInts));
   R4DX_HIP_CHECK(hipMemcpyAsync(plan.data(), r_plan_.data(), plan.size() * 4, hipMemcpyDeviceToHost, stream));
   R4DX_HIP_CHECK(hipStreamSynchronize(stream));
   return plan;
@@ -120,50 +120,50 @@ void Qwen35GroupedMoeDecode::RunRows(hipStream_t s, core::Arena& arena, const Qw
   const int max_groups = std::min(experts_, P);
   phase("start");
   // 1. router GEMM + route (one wave per row)
-  qwen4exp::ApplyBf16Linear(s, arena, *w.router, x, r_logits_.data(), rows);
+  qwen4moe::ApplyBf16Linear(s, arena, *w.router, x, r_logits_.data(), rows);
   Check(q4x_moe_route_bf16(r_logits_.data(), r_ids_.data(), r_weights_.data(), nullptr, rows, experts_, top_k_, norm_topk_ ? 1 : 0, s),
         "route");
   phase("router+route");
   // 2. shared expert, all rows
-  qwen4exp::ApplyBf16Linear(s, arena, *w.shared_gate_proj, x, r_shared_g_.data(), rows);
-  qwen4exp::ApplyBf16Linear(s, arena, *w.shared_up_proj, x, r_shared_u_.data(), rows);
+  qwen4moe::ApplyBf16Linear(s, arena, *w.shared_gate_proj, x, r_shared_g_.data(), rows);
+  qwen4moe::ApplyBf16Linear(s, arena, *w.shared_up_proj, x, r_shared_u_.data(), rows);
   Check(q4x_moe_silu_mul_bf16(r_shared_g_.data(), r_shared_u_.data(), r_shared_h_.data(), rows, inter_, inter_, inter_, s), "shared silu_mul");
-  qwen4exp::ApplyBf16Linear(s, arena, *w.shared_down_proj, r_shared_h_.data(), r_shared_y_.data(), rows);
-  qwen4exp::ApplyBf16Linear(s, arena, *w.shared_gate, x, r_shared_gate_logit_.data(), rows);
+  qwen4moe::ApplyBf16Linear(s, arena, *w.shared_down_proj, r_shared_h_.data(), r_shared_y_.data(), rows);
+  qwen4moe::ApplyBf16Linear(s, arena, *w.shared_gate, x, r_shared_gate_logit_.data(), rows);
   phase("shared expert");
   // 3. the routed experts, grouped by expert
-  Check(qwen4exp::GroupedMoePlanRows(r_ids_.data(), r_plan_.data(), R, top_k_, s), "plan");
+  Check(qwen4moe::GroupedMoePlanRows(r_ids_.data(), r_plan_.data(), R, top_k_, s), "plan");
   phase("plan");
-  Check(qwen4exp::GroupedTrellisInputGateUpQ35Rows(x, r_plan_.data(), p.gate_up_suh, r_a0_gu_.data(), r_a1_gu_.data(), P, s),
+  Check(qwen4moe::GroupedTrellisInputGateUpQ35Rows(x, r_plan_.data(), p.gate_up_suh, r_a0_gu_.data(), r_a1_gu_.data(), P, s),
         "gate_up input transform");
   phase("gate_up transform");
-  Check((tp2 ? qwen4exp::GroupedTrellisGemvGateUpQ35Tp2Rows : qwen4exp::GroupedTrellisGemvGateUpQ35Rows)(
+  Check((tp2 ? qwen4moe::GroupedTrellisGemvGateUpQ35Tp2Rows : qwen4moe::GroupedTrellisGemvGateUpQ35Rows)(
             p.gate_up_bits, r_a0_gu_.data(), r_a1_gu_.data(), r_plan_.data(), p.gate_up_w, p.gate_up_svh, r_gu_.data(), r_ws_gu_.data(),
             r_tickets_gu_.data(), max_groups, rows_gu_skg_, s),
         "gate_up GEMM");
   phase("gate_up GEMM");
-  Check((tp2 ? qwen4exp::GroupedSiluMulTrellisInputDownQ35Tp2Rows : qwen4exp::GroupedSiluMulTrellisInputDownQ35Rows)(
+  Check((tp2 ? qwen4moe::GroupedSiluMulTrellisInputDownQ35Tp2Rows : qwen4moe::GroupedSiluMulTrellisInputDownQ35Rows)(
             r_gu_.data(), r_plan_.data(), p.down_suh, r_a0_down_.data(), P, s),
         "silu_mul / down input transform");
   phase("silu+down transform");
-  Check((tp2 ? qwen4exp::GroupedTrellisGemvDownQ35Tp2Rows : qwen4exp::GroupedTrellisGemvDownQ35Rows)(
+  Check((tp2 ? qwen4moe::GroupedTrellisGemvDownQ35Tp2Rows : qwen4moe::GroupedTrellisGemvDownQ35Rows)(
             p.down_bits, r_a0_down_.data(), r_plan_.data(), p.down_w, p.down_svh, r_yp_.data(), r_ws_down_.data(), r_tickets_down_.data(),
             max_groups, rows_down_skg_, s),
         "down GEMM");
   phase("down GEMM");
   // 4. combine
-  Check(qwen4exp::GroupedMoeCombineRowsRouterOrder(r_yp_.data(), r_weights_.data(), r_plan_.data(), r_shared_y_.data(),
+  Check(qwen4moe::GroupedMoeCombineRowsRouterOrder(r_yp_.data(), r_weights_.data(), r_plan_.data(), r_shared_y_.data(),
                                                    r_shared_gate_logit_.data(), y, R, top_k_, kHidden, s),
         "combine");
   phase("combine");
 }
 
 void Qwen35GroupedMoeDecode::RunShared(hipStream_t s, core::Arena& arena, const Qwen35GroupedMoeWeights& w, const uint16_t* x) {
-  qwen4exp::ApplyBf16Linear(s, arena, *w.shared_gate_proj, x, shared_g_.data(), 1);
-  qwen4exp::ApplyBf16Linear(s, arena, *w.shared_up_proj, x, shared_u_.data(), 1);
+  qwen4moe::ApplyBf16Linear(s, arena, *w.shared_gate_proj, x, shared_g_.data(), 1);
+  qwen4moe::ApplyBf16Linear(s, arena, *w.shared_up_proj, x, shared_u_.data(), 1);
   Check(q4x_moe_silu_mul_bf16(shared_g_.data(), shared_u_.data(), shared_h_.data(), 1, inter_, inter_, inter_, s), "shared silu_mul");
-  qwen4exp::ApplyBf16Linear(s, arena, *w.shared_down_proj, shared_h_.data(), shared_y_.data(), 1);
-  qwen4exp::ApplyBf16Linear(s, arena, *w.shared_gate, x, shared_gate_logit_.data(), 1);
+  qwen4moe::ApplyBf16Linear(s, arena, *w.shared_down_proj, shared_h_.data(), shared_y_.data(), 1);
+  qwen4moe::ApplyBf16Linear(s, arena, *w.shared_gate, x, shared_gate_logit_.data(), 1);
 }
 
 void Qwen35GroupedMoeDecode::Run(hipStream_t s, core::Arena& arena, const Qwen35GroupedMoeWeights& w,
@@ -174,7 +174,7 @@ void Qwen35GroupedMoeDecode::Run(hipStream_t s, core::Arena& arena, const Qwen35
   };
   phase("start");
   // 1. router GEMM + route (softmax, top-k, norm)
-  qwen4exp::ApplyBf16Linear(s, arena, *w.router, x, logits_.data(), 1);
+  qwen4moe::ApplyBf16Linear(s, arena, *w.router, x, logits_.data(), 1);
   Check(q4x_moe_route_bf16(logits_.data(), ids_.data(), weights_.data(), nullptr, 1, experts_, top_k_, norm_topk_ ? 1 : 0, s),
         "route");
   phase("router+route");
@@ -185,29 +185,29 @@ void Qwen35GroupedMoeDecode::Run(hipStream_t s, core::Arena& arena, const Qwen35
   phase("shared expert");
 
   // 3. routed experts
-  Check(qwen4exp::GroupedMoeDecodeSortRanked(ids_.data(), ids_sorted_.data(), rank_.data(), top_k_, s), "sort");
+  Check(qwen4moe::GroupedMoeDecodeSortRanked(ids_.data(), ids_sorted_.data(), rank_.data(), top_k_, s), "sort");
   phase("sort");
-  Check(qwen4exp::GroupedTrellisInputGateUpQ35(x, ids_sorted_.data(), p.gate_up_suh, a0_gu_.data(), a1_gu_.data(), top_k_, s),
+  Check(qwen4moe::GroupedTrellisInputGateUpQ35(x, ids_sorted_.data(), p.gate_up_suh, a0_gu_.data(), a1_gu_.data(), top_k_, s),
         "gate_up input transform");
   phase("gate_up transform");
   const bool tp2 = inter_ == kTp2Inter;
-  Check((tp2 ? qwen4exp::GroupedTrellisGemvGateUpQ35Tp2 : qwen4exp::GroupedTrellisGemvGateUpQ35)(
+  Check((tp2 ? qwen4moe::GroupedTrellisGemvGateUpQ35Tp2 : qwen4moe::GroupedTrellisGemvGateUpQ35)(
             p.gate_up_bits, a0_gu_.data(), a1_gu_.data(), ids_sorted_.data(), p.gate_up_w, p.gate_up_svh, gu_.data(), ws_gu_.data(),
             tickets_gu_.data(), top_k_, s),
         "gate_up GEMV");
   phase("gate_up GEMV");
-  Check((tp2 ? qwen4exp::GroupedSiluMulTrellisInputDownQ35Tp2 : qwen4exp::GroupedSiluMulTrellisInputDownQ35)(
+  Check((tp2 ? qwen4moe::GroupedSiluMulTrellisInputDownQ35Tp2 : qwen4moe::GroupedSiluMulTrellisInputDownQ35)(
             gu_.data(), ids_sorted_.data(), p.down_suh, a0_down_.data(), top_k_, s),
         "silu_mul / down input transform");
   phase("silu+down transform");
-  Check((tp2 ? qwen4exp::GroupedTrellisGemvDownQ35Tp2 : qwen4exp::GroupedTrellisGemvDownQ35)(
+  Check((tp2 ? qwen4moe::GroupedTrellisGemvDownQ35Tp2 : qwen4moe::GroupedTrellisGemvDownQ35)(
             p.down_bits, a0_down_.data(), ids_sorted_.data(), p.down_w, p.down_svh, yp_.data(), ws_down_.data(), tickets_down_.data(),
             top_k_, s),
         "down GEMV");
   phase("down GEMV");
 
   // 4. combine
-  Check(qwen4exp::GroupedMoeDecodeCombineRouterOrder(yp_.data(), weights_.data(), rank_.data(), shared_y_.data(),
+  Check(qwen4moe::GroupedMoeDecodeCombineRouterOrder(yp_.data(), weights_.data(), rank_.data(), shared_y_.data(),
                                                      shared_gate_logit_.data(), y, top_k_, kHidden, s),
         "combine");
   phase("combine");

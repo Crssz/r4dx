@@ -173,20 +173,22 @@ set(R4DX_MODEL_SOURCES
   # The hybrid serving mode inside TpModel (docs/pp-tp2-hybrid.md, P3 step 2): the stage Models next to the ranks, the pipelined prefill
   # command, the reshard over the pinned host ring, the dispatch -- TpModel members, split out of tp_model.cpp.
   tp_model_hybrid.cpp
-  # qwen4_exp (docs/qwen4exp-plan.md 4.11, M1-3): the layer-range weight loader (a separate type from Container).
-  qwen4exp_container.cpp
-  # qwen4_exp runtime (docs/qwen4exp-plan.md 4.11, M1-16..18): the GDN mixer, the per-device stage (kernel side: it must not see
-  # qwen4exp_weights.h), the two-stage model (container side) and the TextModel wrapper + LoadQwen4ExpTextModel.
-  qwen4exp_gdn.cpp
-  qwen4exp_stage.cpp
-  qwen4exp_model.cpp
-  qwen4exp_local_text_model.cpp
+  # qwen4_moe (docs/qwen4moe-plan.md 4.11, M1-3): the layer-range weight loader (a separate type from Container).
+  qwen4moe_container.cpp
+  qwen4moe_container_tp.cpp
+  # qwen4_moe runtime (docs/qwen4moe-plan.md 4.11, M1-16..18): the GDN mixer, the per-device stage (kernel side: it must not see
+  # qwen4moe_weights.h), the two-stage model (container side) and the TextModel wrapper + LoadQwen4MoeTextModel.
+  qwen4moe_gdn.cpp
+  qwen4moe_stage.cpp
+  qwen4moe_model.cpp
+  qwen4moe_tp_model.cpp
+  qwen4moe_local_text_model.cpp
   # qwen3_5_moe (Ornith-1.5-122B, docs/qwen35moe-plan.md M3): the layer-range weight loader.
   qwen35moe_container.cpp
   # --tp 2 (docs/qwen35moe-tp-design.md): the sharded loader, kept out of the TP=1 file.
   qwen35moe_container_tp.cpp
   qwen35moe_tp_model.cpp
-  # ... and its per-device stage (kernel side: it must not see qwen4exp_weights.h), the two-stage model (container side) and
+  # ... and its per-device stage (kernel side: it must not see qwen4moe_weights.h), the two-stage model (container side) and
   # the TextModel wrapper + LoadQwen35MoeTextModel.
   qwen35moe_stage.cpp
   qwen35moe_grouped_decode.cpp
@@ -235,8 +237,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/attention/CMakeLists.txt")
   endif()
 endif()
 
-# src/model/qwen4exp: kernels + host helpers of the qwen4_exp arch (docs/qwen4exp-plan.md). Linked into
+# src/model/qwen4moe: kernels + host helpers of the qwen4_moe arch (docs/qwen4moe-plan.md). Linked into
 # r4dx_model (never the other way round); the arch's Container/Model files are listed in r4dx_model above.
-add_subdirectory(qwen4exp)
-target_link_libraries(r4dx_model PUBLIC r4dx_model_qwen4exp_kernels)
-target_link_libraries(r4dx_model_tptest PUBLIC r4dx_model_qwen4exp_kernels)
+add_subdirectory(qwen4moe)
+target_link_libraries(r4dx_model PUBLIC r4dx_model_qwen4moe_kernels)
+target_link_libraries(r4dx_model_tptest PUBLIC r4dx_model_qwen4moe_kernels)

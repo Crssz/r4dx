@@ -7,7 +7,7 @@ from the HF `config.json` / model card and must be checked against the downloade
 
 Source: `ornith-ai/Ornith-1.5-122B` (MIT, 62 BF16 shards, ~250 GB), `model_type: qwen3_5_moe`,
 `Qwen3_5MoeForConditionalGeneration`. It is the **Qwen3.5 hybrid** (the family `Arch::kQwen35` already runs for the
-27B) with the dense MLP replaced by a sparse MoE. It is NOT `qwen4_exp`: no hyper-connections, no PLE n-gram table,
+27B) with the dense MLP replaced by a sparse MoE. It is NOT `qwen4_moe`: no hyper-connections, no PLE n-gram table,
 no QSA, plain residual stream with `input_layernorm` / `post_attention_layernorm`.
 
 | Item | Value |
@@ -38,8 +38,8 @@ Prefix `model.language_model.` for the text tower, `model.visual.` for vision, `
 
 ## 2. Fit on two R9700 (32 GB each)
 
-BF16 is 250 GB, so the weights must be trellis-quantized (as the 27B and qwen4_exp are). Experts at KB 3 are ~43.5 GB,
-at KB 4 ~58 GB; the non-expert part at ~4.5 bits is ~5 GB. With the qwen4_exp budget of at most 26 GiB of weights
+BF16 is 250 GB, so the weights must be trellis-quantized (as the 27B and qwen4_moe are). Experts at KB 3 are ~43.5 GB,
+at KB 4 ~58 GB; the non-expert part at ~4.5 bits is ~5 GB. With the qwen4_moe budget of at most 26 GiB of weights
 per card plus KV, the target is a **KB 3 / KB 4 mix by (layer, class)** of about 3.3-3.6 bits for experts, split by
 layer over both cards. Expect ~50-52 GiB total. One card cannot hold it.
 
@@ -66,13 +66,13 @@ Reuse, do not copy:
 
 | Piece | From | Change needed |
 |---|---|---|
-| GDN mixer | `Qwen4ExpGdn` (`qwen4exp_gdn.h`, silu gate selectable) or `GdnLayer` | config adapter; check libr4d GDN kernels accept 16 key / 64 value heads (ratio 4) **VERIFY** |
+| GDN mixer | `Qwen4MoeGdn` (`qwen4moe_gdn.h`, silu gate selectable) or `GdnLayer` | config adapter; check libr4d GDN kernels accept 16 key / 64 value heads (ratio 4) **VERIFY** |
 | full attention + paged fp8 KV | `Model` path in `model.cpp`, `attention/` | none expected; head_dim 256, 32/2 heads like the 27B's 24/4 -> check GQA 16 **VERIFY** |
-| MoE block | `qwen4exp::MoeBlockBase` (host-routed, `MoeConfig` already parametric) | instantiate for hidden 3072, inter 1024, k 8, E 256 |
+| MoE block | `qwen4moe::MoeBlockBase` (host-routed, `MoeConfig` already parametric) | instantiate for hidden 3072, inter 1024, k 8, E 256 |
 | grouped on-GPU decode MoE | `moe_trellis_decode.hip` | **done 2026-10-21 (section 7.1):** 3072 / 1024 / top-8 / any expert count <= 1024 / bits 3-4 instantiated, `Qwen35GroupedMoeDecode` (`src/model/qwen35moe_grouped_decode.*`) wired into `Qwen35MoeStage::RunMoe` for one-row steps; `R4DX_Q35_GROUPED=0` keeps the host-routed MoE |
-| layer-split pipeline | `Qwen4ExpModel` / `Qwen4ExpStage` pattern, `ChooseSplit` | new `Qwen35MoeStage` without HC/PLE/QSA; no sidecar |
+| layer-split pipeline | `Qwen4MoeModel` / `Qwen4MoeStage` pattern, `ChooseSplit` | new `Qwen35MoeStage` without HC/PLE/QSA; no sidecar |
 | container, trellis GEMM, tokenizer, server | shared | dialect `qwen3_5` (same Qwen3.5 template family) **VERIFY** the chat template hash against the 27B's |
-| converter | `r4dx-convert` qwen4_exp branch | new branch for `model_type: qwen3_5_moe`; checkpoint has per-expert or fused 3D expert tensors **VERIFY** from `model.safetensors.index.json` |
+| converter | `r4dx-convert` qwen4_moe branch | new branch for `model_type: qwen3_5_moe`; checkpoint has per-expert or fused 3D expert tensors **VERIFY** from `model.safetensors.index.json` |
 
 ## 4. Milestones
 
@@ -80,8 +80,8 @@ Reuse, do not copy:
 - **M1 config + arch (done 2026-10-20, CPU only)** `Qwen35MoeConfig` (`src/model/qwen35moe_config.h`), `Arch::kQwen35Moe`, `LoadTextModel` refuses it with a clear message until M3, `tests/model/test_qwen35moe_config.cpp` passes. The existing test that expected a Qwen3.5-MoE `model_config` to be `kQwen35` was updated. No dialect change needed: the arch name `qwen3_5_moe` already resolves to the Qwen3.5 dialect.
 - **M2 tiny golden (done 2026-10-21)** `tools/reference/qwen35moe/tiny.py` builds the real geometry at 4 layers / 16 experts in the real (fused-expert) checkpoint format; `tiny_golden.py` records per-layer HF activations for T = 1/7/70/300 and 24-token free runs, in three flavours: bf16, `--kv-fp8` (K/V rounded to fp8 e4m3 like r4dx's cache) and `--fp32 --kv-fp8` (the near-exact reference); `noise_floor.py` reports HF's own bf16-vs-fp32 noise. **Pitfall found:** building the HF model on the meta device and `to_empty()` leaves the rotary `inv_freq` buffer uninitialised, i.e. RoPE silently off; `load_hf_model` now builds the model for real and asserts `inv_freq`.
 - **M3 model (done on the tiny checkpoint, 2026-10-21)** `Qwen35MoeContainer` / `Qwen35MoeStage` / `Qwen35MoeModel` / `Qwen35MoeLocalTextModel` (two-device layer split, host-routed MoE, `R4DX_Q35_DEVICES` / `R4DX_Q35_SPLIT`), `r4dx-convert` branch, `LoadTextModel` dispatch, CLI/server trellis default. New libr4d unit `r4d_attn_paged_h256_gqa16.hip` (head_dim 256, 32 q / 2 kv heads, fp8 KV: prefill, split-KV prefill, decode), tested against the stage-0 reference attention (`tests/kernels/test_attn_h256_gqa16.cpp`, error ~2e-3 relative). `tests/model/qwen35moe/test_model_q35moe_tiny.cpp` PASSES against the HF golden (both GDN prefill paths): every layer in isolation from the golden's residual (GDN layers, attention layer, router, experts, shared expert), the whole model, and 24-token greedy free runs (24 of 24 agree at T = 70). **Real weights (2026-10-21):** the same test PASSES on a 4-layer prefix of the real checkpoint (`tools/reference/qwen35moe/real_prefix.py subset` + `r4dx-convert`, 21.6 GiB bf16, three GDN layers and the first attention layer; `R4DX_Q35MOE_TINY_DIR=E:\models\r4dx\q35moe-real4`), whole model and layer by layer, against HF bf16 and against the fp32 layer-isolated reference (`iso_golden.py`): GDN and attention outputs at mean/rms 0.001-0.004 of the fp32 value; the MoE output at 0.014-0.027, i.e. at parity with HF's own bf16 layer (0.008-0.034, same method); 24 of 24 greedy tokens agree at T = 70. `r4dx-cli` runs the prefix end to end (load, chat template, prefill, decode). Lessons: real activations carry outlier channels ~100x the rms, so the test judges the fraction of elements outside an absolute + relative band, not max/rms; HF's bf16 MoE is a noisy reference. Not done: the two-device split test (physical GPU 1 is faulted, see below), trellis/w4a16 containers (needs M4), long-context behaviour, speed (the MoE is host-routed: one sync per layer, one GEMM per expert).
-- **M4 converter + quantization** Hessians per layer from an HF reference forward (layer-streaming, 250 GB does not fit RAM), trellis oracle at KB 3 and KB 4, allocation, `r4dx-convert` branch. This is the long, GPU-hours stage; reuse `tools/quant2/qwen4exp/` scripts with the Qwen3.5 layer builder.
-- **M5 end to end** CLI/server chat on the real container, KL gate vs HF bf16 (mean KL <= 0.02, top-1 >= 93%, the qwen4_exp bar), thinking + tool calls through the Qwen3.5 template.
+- **M4 converter + quantization** Hessians per layer from an HF reference forward (layer-streaming, 250 GB does not fit RAM), trellis oracle at KB 3 and KB 4, allocation, `r4dx-convert` branch. This is the long, GPU-hours stage; reuse `tools/quant2/qwen4moe/` scripts with the Qwen3.5 layer builder.
+- **M5 end to end** CLI/server chat on the real container, KL gate vs HF bf16 (mean KL <= 0.02, top-1 >= 93%, the qwen4_moe bar), thinking + tool calls through the Qwen3.5 template.
 - **M6 parity features** vision tower (done 2026-10-23: `src/vision` reused unchanged, docs/qwen35moe-vision.md), `--tp 2` MoE sharding, MTP head, grouped GPU MoE decode, prefill int8 path, DFlash2 speculative decoding (section 6; after the quantized container and the grouped decode kernel), grouped MoE prefill speed (section 8). Performance estimates: section 7.
 
 ## 5. Out of scope / decisions
@@ -209,8 +209,8 @@ Three sessions of the same build (cells appearing in several runs show the last 
 ## 7. Performance expectations (estimates, NOT measured on Ornith; written 2026-10-21)
 
 Method: bytes read per token from the config (active ~9.0 B parameters, ~4.9 GB at ~3.5-bit experts / ~4.5-bit rest, shared experts assumed
-quantized) at the qwen4exp-measured ~290 GB/s kernel bandwidth, plus ~4 ms fixed host-sync / card hand-off per pipeline step
-(`docs/qwen4exp.md`, "Decode performance"); `--tp 2` factors from the 27B (`docs/tp.md`: 0.63-0.7x kernel time per rank, ~1.65x measured
+quantized) at the qwen4moe-measured ~290 GB/s kernel bandwidth, plus ~4 ms fixed host-sync / card hand-off per pipeline step
+(`docs/qwen4moe.md`, "Decode performance"); `--tp 2` factors from the 27B (`docs/tp.md`: 0.63-0.7x kernel time per rank, ~1.65x measured
 on plain decode, all-reduce 7.5 us / 10 KiB); fusion and tuning +5-15% (the doc's measured fusion gains were small, 2.4% for HC + QSA).
 P2P between the two R9700s is unavailable on Windows and would add only ~5%.
 
@@ -224,7 +224,7 @@ P2P between the two R9700s is unavailable on Windows and would add only ~5%.
 | `--tp 2` + MTP | 70-100 | 85 |
 | `--tp 2` + DFlash2: chat / code / math / MATH-500-like | 56-100 / 66-120 / 85-150 / 95-170 | 85 / 100 / 125 / 140 |
 
-Caveats: if the shared experts stay bf16 (as in qwen4exp) subtract ~8% from every row; run-to-run spread is ~10%; decode slows with context;
+Caveats: if the shared experts stay bf16 (as in qwen4moe) subtract ~8% from every row; run-to-run spread is ~10%; decode slows with context;
 DFlash2 and MTP gains are workload dependent. **Measured** DFlash2 (section 6.1, k=11 / p_min 0.8, w4a16 drafter): chat 1.3-1.4x, code 1.8-2.1x, math 2.3x, 4.4k-token prompt 1.3x, i.e. about 80 / 111-130 / 140 / 78 tok/s on the 61 tok/s pipeline-split decode.
 
 ### 7.1 Grouped on-device decode MoE (measured 2026-10-21)
@@ -251,7 +251,7 @@ Per layer-call at 256 experts, top-8 (synthetic weights, 6 layers cycled so the 
 | 3 / 3 | 0.120 ms | 0.43 ms | 49.2 MB | 410 GB/s |
 
 About 3.3x over the host-routed layer. Phases (event bracketed, so they sum to more than the wall time): shared expert 0.045 ms, gate_up GEMV 0.06,
-down GEMV 0.057, route 0.015-0.02, gate_up transform 0.025. The qwen4exp reference is 0.085 ms at 10 experts of 640 (less than half the bytes).
+down GEMV 0.057, route 0.015-0.02, gate_up transform 0.025. The qwen4moe reference is 0.085 ms at 10 experts of 640 (less than half the bytes).
 Split-group counts 2-12 (gate_up) and 1-8 (down) are within 3% of each other; 8 / 8 is 1-2% faster but rounds differently. The 20 MB of bf16
 router + shared expert is a third of the bytes; quantizing the shared expert would cut ~0.03 ms per layer.
 
@@ -296,7 +296,7 @@ row are meaningful; the first table is the cleaner one. Decode in the 60 cells: 
 96 tokens): plain 62.0 -> 65.3 tok/s, DFlash2 60.2 -> 64.0 tok/s, token streams identical to plain in both, verify-vs-decode noise 0.000, 0 flips. Layer-split decode:
 unchanged (the decode path is not touched; 57-65 tok/s in the cells above). Tiny gates after the merge: tiny, prefill, grouped, kernel, spec, dflash2 golden, tp_tiny, tp_container,
 tp_spec, tp_facade, tp_shard and vision all pass.
-**What was built** (all in `src/model`, kernels in `qwen4exp/kernels/moe_trellis_decode.hip`):
+**What was built** (all in `src/model`, kernels in `qwen4moe/kernels/moe_trellis_decode.hip`):
 
 * `R4DX_Q35_PROFILE=3` (`qwen35moe_prefill_profile.h`): per-phase GPU time of every prefill chunk, per stage, printed at exit (events between phases, no sync).
   The baseline profile (7436 tokens): the MoE was 77% (device 0) / 88% (device 1) of the GPU time: expert gate_up GEMMs 23-26%, the host round trip (router ids to
@@ -382,7 +382,7 @@ MTP is probably dropped in favour of DFlash2 (drafter downloaded to `E:\models\r
 
 **Open items, in priority order (estimates):** P1 accuracy benchmark + 32k needle test (3-4 h); P2 prefill speed, grouped prefill MoE GEMM (6-12 h); P3 vision tower (done 2026-10-23, docs/qwen35moe-vision.md);
 P4 w8a16 for class p (3-4 h, only if P1 shows a real loss); P5 DFlash2 (DONE 2026-10-23, section 6); P6 `--tp 2` (design done, `docs/qwen35moe-tp-design.md`: 70-95 h in seven phases, ~1.5x plain decode, trellis slices exactly, no re-quantization; IMPLEMENTED 2026-10-23 on branch `claude/q35moe-tp2-f5ebfb`, `docs/qwen35moe-tp.md`: decode 9.19 ms vs 14.67 ms per token = 1.60x, KL unchanged; DFlash2 under TP implemented, lossless, 116.7 vs 85.4 tok/s layer-split DFlash2 on the corpus mean = 1.37x, `--dflash-k` <= 7 under `--tp 2` in the shared parsers); P7 MTP (0.5-1.5 days, dropped in favour of DFlash2 unless asked); P8 K5 / host-RAM expert tier;
-P9 qwen4exp regression check with its real container (the shared kernel code was edited; only a synthetic test ran).
+P9 qwen4moe regression check with its real container (the shared kernel code was edited; only a synthetic test ran).
 
 **Operational notes.** The 48-layer quantization stalled three times (singular refit solve, a zero-Hessian expert, pruned-channel blow-up in `regularize`) and once more on an unexplained
 process kill; all fixes are in `tools/quant2/qwen35moe/`. `E:` is the tight resource (about 74 GiB free; `oracle-k3` + `oracle-k4` hold 99 GiB and are only needed for re-allocation).

@@ -1,8 +1,8 @@
 // r4dx-convert's qwen3_5_moe branch (docs/qwen35moe-plan.md M3): which HF tensors of an Ornith-1.5-122B checkpoint
 // become which container tensors, with the shape cross-checks and the coverage audit.
 //
-// Same construction as qwen4exp_layout.hpp -- AddTextStack drives a Kit of std::function handles onto RunConvert's closures --
-// and the same container tensor names, minus everything qwen4_exp-specific (hyper-connections, PLE, the QSA indexer) plus the
+// Same construction as qwen4moe_layout.hpp -- AddTextStack drives a Kit of std::function handles onto RunConvert's closures --
+// and the same container tensor names, minus everything qwen4_moe-specific (hyper-connections, PLE, the QSA indexer) plus the
 // plain residual stream's two norms per layer. The routed experts arrive as per-expert virtual tensors
 // (fused_experts_source.hpp turns HF's fused gate_up_proj / down_proj into `mlp.experts.{e}.{gate,up,down}_proj.weight`).
 //
@@ -30,15 +30,15 @@
 #include <vector>
 
 #include "nlohmann/json.hpp"
-#include "qwen4exp_layout.hpp"
+#include "qwen4moe_layout.hpp"
 
 namespace r4dx_convert::qwen35moe {
 
 constexpr const char* kModelArch = "qwen3_5_moe";
 
-// The Kit and LinearRole are qwen4_exp's: the closures RunConvert hands over do not depend on the architecture.
-using Kit = qwen4exp::Kit;
-using LinearRole = qwen4exp::LinearRole;
+// The Kit and LinearRole are qwen4_moe's: the closures RunConvert hands over do not depend on the architecture.
+using Kit = qwen4moe::Kit;
+using LinearRole = qwen4moe::LinearRole;
 
 struct TextShape {
   int hidden = 0;

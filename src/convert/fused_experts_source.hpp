@@ -5,9 +5,9 @@
 //   <p>.mlp.experts.gate_up_proj   bf16 [E, 2 * I, H]    expert e = rows [e * 2I, (e + 1) * 2I): gate rows [0, I), up rows [I, 2I)
 //   <p>.mlp.experts.down_proj      bf16 [E, H, I]
 //
-// (HF Qwen3_5MoeExperts: `gate, up = linear(x, gate_up_proj[e]).chunk(2, -1)`), while the converter's qwen4_exp-style layout
+// (HF Qwen3_5MoeExperts: `gate, up = linear(x, gate_up_proj[e]).chunk(2, -1)`), while the converter's qwen4_moe-style layout
 // registers one linear per expert and projection. This overlay (installed on the ShardedModel with SetOverlay) presents each
-// expert as three ordinary 2-D bf16 tensors with the per-expert names qwen4_exp's checkpoint uses
+// expert as three ordinary 2-D bf16 tensors with the per-expert names qwen4_moe's checkpoint uses
 //
 //   <p>.mlp.experts.{e}.gate_proj.weight  bf16 [I, H]     <p>.mlp.experts.{e}.up_proj.weight  bf16 [I, H]
 //   <p>.mlp.experts.{e}.down_proj.weight  bf16 [H, I]

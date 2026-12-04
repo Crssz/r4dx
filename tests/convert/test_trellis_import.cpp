@@ -269,7 +269,7 @@ void TestLayoutSet() {
   ExpectThrow("parts not summing to N are refused", "sum to 256",
               [&] { plan(384, 256, TrellisLayoutSet(4, {128, 128})); });
   ExpectThrow("KB = 2 is refused", "KB=2", [&] { plan(256, 256, TrellisLayoutSet(2)); });
-  plan(256, 256, TrellisLayoutSet(3));   // KB 3 is a rate (qwen4_exp's experts): no throw
+  plan(256, 256, TrellisLayoutSet(3));   // KB 3 is a rate (qwen4_moe's experts): no throw
   LayoutSet mixed = TrellisLayoutSet(4);
   mixed.bf16 = true;
   ExpectThrow("trellis next to bf16 is refused", "trellis layout only",

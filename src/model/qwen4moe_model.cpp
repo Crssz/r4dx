@@ -1,0 +1,1214 @@
+#include "qwen4moe_model.h"
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <future>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+#include "r4dx/core/device_buffer.hpp"
+#include "r4dx/core/error.hpp"
+#include "r4dx/kernels/summary_sampler.hpp"
+
+namespace r4dx::model {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double MsSince(Clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+[[noreturn]] void Fail(const std::string& msg) { throw std::runtime_error("Qwen4MoeModel: " + msg); }
+
+// Model::SummaryInvTemperature's rule (model.cpp): the device summary's measured tolerance band stops at ~0.01.
+constexpr float kMinSummaryTemperature = 0.01f;
+float SummaryInvTemperature(const kernels::SampleParams& params) {
+  if (!(params.temperature > 0.0f)) return 0.0f;
+  if (params.temperature < kMinSummaryTemperature) return 0.0f;
+  const float inv = 1.0f / params.temperature;
+  if (!(inv > 0.0f) || !(inv < std::numeric_limits<float>::infinity())) return 0.0f;
+  return inv;
+}
+
+std::string HexLower(const std::array<uint8_t, 32>& d) {
+  static const char* kHex = "0123456789abcdef";
+  std::string s;
+  for (uint8_t b : d) {
+    s.push_back(kHex[b >> 4]);
+    s.push_back(kHex[b & 15]);
+  }
+  return s;
+}
+
+std::string Lower(std::string s) {
+  for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+// "a,b" -> {a, b}
+std::vector<int> ParseDevices(const std::string& s, const char* what) {
+  std::vector<int> out;
+  std::stringstream ss(s);
+  std::string tok;
+  while (std::getline(ss, tok, ',')) {
+    size_t used = 0;
+    int v = -1;
+    try {
+      v = std::stoi(tok, &used);
+    } catch (const std::exception&) {
+      used = 0;
+    }
+    if (used == 0 || used != tok.size() || v < 0) {
+      throw std::invalid_argument(std::string(what) + "='" + s + "': '" + tok + "' is not a device ordinal");
+    }
+    out.push_back(v);
+  }
+  if (out.size() != 2) {
+    throw std::invalid_argument(std::string(what) + "='" + s + "': want two device ordinals \"a,b\" (stage 0, stage 1)");
+  }
+  return out;
+}
+
+Qwen4MoeHcRefs HcRefs(const qwen4moe::HcWeights& w) {
+  Qwen4MoeHcRefs r;
+  r.norm = w.norm.data();
+  r.down = w.down.data();
+  r.up = w.up.data();
+  r.inject = w.inject.empty() ? nullptr : w.inject.data();
+  return r;
+}
+
+// The borrowed pointers of one resident layer (the container outlives the stage that uses them).
+Qwen4MoeLayerRefs LayerRefsFromWeights(const qwen4moe::LayerWeights& lw, int64_t i) {
+  Qwen4MoeLayerRefs r;
+  r.index = i;
+  r.qsa = lw.qsa;
+  r.hc_attn = HcRefs(lw.hc_attn);
+  r.hc_mlp = HcRefs(lw.hc_mlp);
+  if (!lw.qsa) {
+    if (!lw.gdn) Fail("layer " + std::to_string(i) + " has no GDN weights");
+    const qwen4moe::GdnWeights& g = *lw.gdn;
+    r.gdn.in_proj_qkv = &g.in_proj_qkv;
+    r.gdn.in_proj_z = &g.in_proj_z;
+    r.gdn.in_proj_a = g.in_proj_a.data();
+    r.gdn.in_proj_b = g.in_proj_b.data();
+    r.gdn.conv1d_weight = g.conv1d_weight.data();
+    r.gdn.A_log = g.A_log.data();
+    r.gdn.dt_bias = g.dt_bias.data();
+    r.gdn.norm_weight = g.norm_weight.data();
+    r.gdn.out_proj = &g.out_proj;
+  } else {
+    if (!lw.attn) Fail("layer " + std::to_string(i) + " has no attention weights");
+    const qwen4moe::QsaWeights& a = *lw.attn;
+    r.attn.qg = &a.qg;
+    r.attn.k = &a.k;
+    r.attn.v = &a.v;
+    r.attn.o = &a.o;
+    r.attn.q_norm = a.q_norm.data();
+    r.attn.k_norm = a.k_norm.data();
+    r.attn.indexer_qk = a.indexer_qk.data();
+    r.attn.indexer_q_norm = a.indexer_q_norm.data();
+    r.attn.indexer_k_norm = a.indexer_k_norm.data();
+    r.attn.k_descale = a.k_descale.data();
+    r.attn.v_descale = a.v_descale.data();
+  }
+  const qwen4moe::MoeWeights& mw = lw.moe;
+  r.moe.router = mw.router.data();
+  r.moe.shared_gate_proj = &mw.shared.gate;
+  r.moe.shared_up_proj = &mw.shared.up;
+  r.moe.shared_down_proj = &mw.shared.down;
+  r.moe.shared_gate = mw.shared_gate.data();
+  r.moe.expert_gate_up.reserve(mw.experts.size());
+  r.moe.expert_down.reserve(mw.experts.size());
+  for (const qwen4moe::ExpertLinears& e : mw.experts) {
+    r.moe.expert_gate_up.push_back(&e.gate_up);
+    r.moe.expert_down.push_back(&e.down);
+  }
+  if (mw.gate_up_store.layout == Layout::kTrellis && mw.down_store.layout == Layout::kTrellis) {
+    r.moe.trellis_ptrs.gate_up_w = mw.gate_up_store.trellis_w.data();
+    r.moe.trellis_ptrs.gate_up_suh = mw.gate_up_store.trellis_suh.data();
+    r.moe.trellis_ptrs.gate_up_svh = mw.gate_up_store.trellis_svh.data();
+    r.moe.trellis_ptrs.gate_up_bits = mw.gate_up_store.bits;
+    r.moe.trellis_ptrs.down_w = mw.down_store.trellis_w.data();
+    r.moe.trellis_ptrs.down_suh = mw.down_store.trellis_suh.data();
+    r.moe.trellis_ptrs.down_svh = mw.down_store.trellis_svh.data();
+    r.moe.trellis_ptrs.down_bits = mw.down_store.bits;
+  } else if (mw.gate_up_store.layout == Layout::kW4a16 && mw.down_store.layout == Layout::kW4a16) {
+    r.moe.w4a16_ptrs.gate_up_wq = mw.gate_up_store.wq.data();
+    r.moe.w4a16_ptrs.gate_up_wsz = mw.gate_up_store.wsz.data();
+    r.moe.w4a16_ptrs.gate_up_group = mw.gate_up_store.w4a16_group;
+    r.moe.w4a16_ptrs.down_wq = mw.down_store.wq.data();
+    r.moe.w4a16_ptrs.down_wsz = mw.down_store.wsz.data();
+    r.moe.w4a16_ptrs.down_group = mw.down_store.w4a16_group;
+  }
+  if (lw.ple) {
+    const qwen4moe::PleWeights& p = *lw.ple;
+    Qwen4MoePleRefs pr;
+    pr.key_proj = p.key_proj.data();
+    pr.value_proj = p.value_proj.data();
+    pr.norm_key = p.norm_key.data();
+    pr.norm_query = p.norm_query.data();
+    pr.norm_conv = p.norm_conv.data();
+    pr.conv1d = p.conv1d.data();
+    r.ple = pr;
+  }
+  return r;
+}
+
+Qwen4MoeLayerRefs LayerRefs(const Qwen4MoeContainer& c, int64_t i) {
+  return LayerRefsFromWeights(c.Layer(i), i);
+}
+
+Qwen4MoeMtpRefs MtpRefs(const Qwen4MoeContainer& c) {
+  const qwen4moe::MtpWeights& mw = c.Mtp();
+  Qwen4MoeMtpRefs r;
+  r.pre_fc_norm_embedding = mw.pre_fc_norm_embedding.data();
+  r.pre_fc_norm_hidden = mw.pre_fc_norm_hidden.data();
+  r.fc_embedding = mw.fc_embedding.data();
+  r.fc_hidden = mw.fc_hidden.data();
+  r.layer = LayerRefsFromWeights(mw.layer, -1);
+  r.hc_final = HcRefs(mw.hc_final);
+  return r;
+}
+
+}  // namespace
+
+// ---- load -----------------------------------------------------------------------------------------------------------
+
+std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& options) {
+  std::unique_ptr<Qwen4MoeModel> mp(new Qwen4MoeModel());
+  Qwen4MoeModel& m = *mp;
+  m.opt_ = options;
+  m.prompt_checkpoint_ = options.prompt_checkpoint;
+
+  const Qwen4MoeContainerInfo info =
+      Qwen4MoeContainer::Inspect(options.container_path, options.layout, options.lm_head_layout);
+  if (options.mtp_draft_k < 0 || options.spec_window < 1) {
+    throw std::invalid_argument("Qwen4MoeModel::Load: mtp_draft_k >= 0 and spec_window >= 1 required");
+  }
+  if (options.mtp_draft_k > 0 && !info.has_mtp) {
+    throw std::runtime_error("Qwen4MoeModel::Load: --mtp " + std::to_string(options.mtp_draft_k) +
+                             " requested, but container has no mtp.* weights (convert with --mtp on)");
+  }
+  const int64_t eff_spec = std::max<int64_t>(options.spec_window, options.mtp_draft_k > 0 ? options.mtp_draft_k + 1 : 1);
+  m.mtp_draft_k_ = options.mtp_draft_k;
+  m.spec_window_ = eff_spec;
+  m.global_cfg_ = info.config;
+  const bool tp = options.tp_world > 1;
+  if (tp) {
+    if (options.tp_world != 2 || options.tp_rank < 0 || options.tp_rank >= options.tp_world ||
+        options.tp_device < 0 || options.tp_comm == nullptr) {
+      throw std::invalid_argument("Qwen4MoeModel::Load: TP rank needs tp_world == 2, valid tp_rank/tp_device and non-null tp_comm");
+    }
+    m.cfg_ = Qwen4MoeConfig::Shard(info.config, options.tp_world, options.tp_rank);
+  } else {
+    if (options.tp_world != 1 || options.tp_rank != 0 || options.tp_comm != nullptr) {
+      throw std::invalid_argument("Qwen4MoeModel::Load: tp_rank / tp_comm require tp_world > 1");
+    }
+    m.cfg_ = info.config;
+  }
+  m.generic_config_ = info.model_config;
+  m.model_id_ = info.model_id;
+  const Qwen4MoeConfig& cfg = m.cfg_;
+  const int64_t L = info.layers_present;  // == cfg.num_hidden_layers unless the container is a prefix (r4dx-convert --layers N)
+
+  if (options.max_ctx < 1) throw std::invalid_argument("Qwen4MoeModel::Load: max_ctx must be >= 1");
+  if (options.max_ctx > cfg.max_position_embeddings) {
+    throw std::invalid_argument("Qwen4MoeModel::Load: max_ctx " + std::to_string(options.max_ctx) +
+                                " exceeds the checkpoint's max_position_embeddings " +
+                                std::to_string(cfg.max_position_embeddings));
+  }
+  if (options.max_ctx > std::numeric_limits<int32_t>::max() / 2) {
+    throw std::invalid_argument("Qwen4MoeModel::Load: max_ctx is too large for the 32-bit position arrays");
+  }
+
+  // ---- devices and the split -----------------------------------------------------------------------------------
+  int visible = 0;
+  R4DX_HIP_CHECK(hipGetDeviceCount(&visible));
+  if (visible < 1) Fail("no HIP device");
+  std::vector<int> devices = options.devices;
+  if (tp) {
+    if (options.tp_device >= visible) {
+      throw std::invalid_argument("Qwen4MoeModel::Load: tp_device " + std::to_string(options.tp_device) + " is not visible");
+    }
+    devices = {options.tp_device, options.tp_device};
+  } else if (devices.empty()) {
+    if (const char* e = std::getenv("R4DX_Q4_DEVICES"); e != nullptr && *e != '\0') {
+      devices = ParseDevices(e, "R4DX_Q4_DEVICES");
+    } else {
+      devices = visible >= 2 ? std::vector<int>{0, 1} : std::vector<int>{0, 0};
+    }
+  }
+  if (devices.size() != 2) throw std::invalid_argument("Qwen4MoeModel::Load: devices must name two ordinals");
+  for (int d : devices) {
+    if (d < 0 || d >= visible) {
+      throw std::invalid_argument("Qwen4MoeModel::Load: device ordinal " + std::to_string(d) + " is not visible (" +
+                                  std::to_string(visible) + " HIP device(s))");
+    }
+  }
+  int64_t split = options.split;
+  if (split == 0) {
+    if (const char* e = std::getenv("R4DX_Q4_SPLIT"); e != nullptr && *e != '\0') {
+      char* end = nullptr;
+      const long long v = std::strtoll(e, &end, 10);
+      if (end == e || *end != '\0' || v < 0) {
+        throw std::invalid_argument(std::string("R4DX_Q4_SPLIT='") + e + "' is not a layer index");
+      }
+      split = v;
+    }
+  }
+  const bool two_stage = !tp && (devices[0] != devices[1] || split > 0);
+  if (two_stage) {
+    if (L < 2) Fail("a two-stage split needs at least two layers");
+    if (split == 0) {
+      split = ChooseSplit(info.PerLayerDeviceBytes(), /*head_bytes=*/0, info.TailDeviceBytes(), options.weight_cap_bytes).k;
+    }
+    if (split < 1 || split > L - 1) {
+      throw std::invalid_argument("Qwen4MoeModel::Load: split " + std::to_string(split) + " is outside [1, " +
+                                  std::to_string(L - 1) + "]");
+    }
+  } else {
+    split = L;
+  }
+  m.split_ = split;
+  m.gdn_recurrent_ = options.gdn_prefill_recurrent;
+  if (const char* e = std::getenv("R4DX_Q4_GDN_PREFILL"); e != nullptr && *e != '\0') {
+    const std::string v = Lower(e);
+    if (v == "recurrent") {
+      m.gdn_recurrent_ = true;
+    } else if (v != "chunked") {
+      throw std::invalid_argument(std::string("R4DX_Q4_GDN_PREFILL='") + e + "' (want chunked|recurrent)");
+    }
+  }
+  if (m.gdn_recurrent_) {
+    std::fprintf(stderr, "[r4dx::model::Qwen4MoeModel] GDN prefill through the recurrent decode kernels (reference path, slow)\n");
+  }
+  if (const char* e = std::getenv("R4DX_Q4_PREFILL_CHUNK"); e != nullptr && *e != '\0') {
+    const int64_t v = std::stoll(e);
+    if (v < 1 || v > kStageMaxRows) {
+      throw std::invalid_argument(std::string("R4DX_Q4_PREFILL_CHUNK='") + e + "' (want 1.." + std::to_string(kStageMaxRows) + ")");
+    }
+    m.chunk_rows_ = v;
+  }
+
+  // ---- containers and stages ------------------------------------------------------------------------------------
+  struct Range {
+    int device;
+    int64_t first, last;
+    bool embed, head;
+  };
+  std::vector<Range> ranges;
+  if (two_stage) {
+    ranges.push_back({devices[0], 0, split, true, false});
+    ranges.push_back({devices[1], split, L, false, true});
+  } else {
+    ranges.push_back({devices[0], 0, L, true, true});
+  }
+  for (const Range& r : ranges) {
+    Qwen4MoeLoadOptions lo;
+    lo.layout = options.layout;
+    lo.lm_head_layout = options.lm_head_layout;
+    lo.device = r.device;
+    lo.layer_first = r.first;
+    lo.layer_last = r.last;
+    lo.load_embed = r.embed;
+    lo.load_head = r.head;
+    lo.load_mtp = r.head && (options.mtp_draft_k > 0);
+    lo.tp_world = options.tp_world;
+    lo.tp_rank = options.tp_rank;
+    lo.shared_embed_host = options.shared_embed_host;
+    m.containers_.push_back(std::make_unique<Qwen4MoeContainer>(Qwen4MoeContainer::Load(options.container_path, lo)));
+  }
+  for (size_t s = 0; s < ranges.size(); ++s) {
+    const Range& r = ranges[s];
+    const Qwen4MoeContainer& c = *m.containers_[s];
+    std::vector<Qwen4MoeLayerRefs> layers;
+    for (int64_t i = r.first; i < r.last; ++i) layers.push_back(LayerRefs(c, i));
+    std::optional<Qwen4MoeHeadRefs> head;
+    if (r.head) {
+      Qwen4MoeHeadRefs h;
+      h.hc_final = HcRefs(c.HcFinal());
+      h.lm_head = &c.LmHead();
+      head = h;
+    }
+    Qwen4MoeStageOptions so;
+    so.device = r.device;
+    so.config = cfg;
+    so.max_ctx = options.max_ctx;
+    so.max_rows = m.chunk_rows_;
+    so.prompt_checkpoint = options.prompt_checkpoint;
+    so.spec_window = eff_spec;
+    so.tp_comm = options.tp_comm;
+    so.tp_submit_layers = options.tp_submit_layers;
+    so.tp_max_inflight_units = options.tp_max_inflight_units;
+    std::optional<Qwen4MoeMtpRefs> mtp =
+        (r.head && options.mtp_draft_k > 0) ? std::make_optional(MtpRefs(c)) : std::nullopt;
+    m.stages_.push_back(std::make_unique<Qwen4MoeStage>(so, std::move(layers), std::move(head), std::move(mtp)));
+    {
+      Qwen4MoeDeviceScope dev(r.device);
+      m.containers_[s]->ZeroTrellisTickets(m.stages_[s]->Stream());
+      R4DX_HIP_CHECK(hipStreamSynchronize(m.stages_[s]->Stream()));
+    }
+    std::fprintf(stderr, "[r4dx::model::Qwen4MoeModel] stage %zu: layers [%lld, %lld) on device %d, %.3f GiB weights%s%s\n", s,
+                 static_cast<long long>(r.first), static_cast<long long>(r.last), r.device,
+                 static_cast<double>(c.DeviceBytes()) / (1024.0 * 1024.0 * 1024.0), r.embed ? ", host embedding" : "",
+                 r.head ? ", final mixer + lm_head" : "");
+  }
+  if (const char* e = std::getenv("R4DX_Q4_PROFILE"); e != nullptr && *e != '\0' && std::string(e) != "0") {
+    m.profile_ = true;
+    for (auto& st : m.stages_) st->SetProfile(true);
+  }
+  if (const char* e = std::getenv("R4DX_Q4_PREFILL_PROFILE"); e != nullptr && *e != '\0' && std::string(e) != "0") {
+    m.pf_profile_ = true;
+  }
+
+  // ---- host buffers -----------------------------------------------------------------------------------------------
+  const size_t R = static_cast<size_t>(m.chunk_rows_);
+  for (int b = 0; b < 2; ++b) {
+    m.embed_rows_host_[b] = core::PinnedBuffer<uint16_t>(R * static_cast<size_t>(cfg.hidden_size));
+    if (m.stages_.size() > 1) {
+      m.handoff_host_[b] = core::PinnedBuffer<uint16_t>(R * static_cast<size_t>(cfg.hc_count * cfg.hidden_size));
+    }
+  }
+  if (const char* e = std::getenv("R4DX_Q4_PREFILL_PIPELINE"); e != nullptr && std::string(e) == "0") m.pipeline_on_ = false;
+  // ---- the n-gram table -------------------------------------------------------------------------------------------
+  m.ple_enabled_ = !cfg.ple_layer_indices.empty();
+  if (m.ple_enabled_) {
+    if (!info.ngram) {
+      Fail("the container has PLE layers but carries no __metadata__.ngram_sidecar record (" + options.container_path + ")");
+    }
+    const Qwen4MoeNgramRef& ref = *info.ngram;
+    // Open reads the 4 KiB header through the OS file cache and closes it again; the unbuffered reader starts after.
+    qwen4moe::NgramSidecar sidecar = qwen4moe::NgramSidecar::Open(ref.resolved_path);
+    const qwen4moe::NgramSidecarHeader& h = sidecar.header();
+    if (HexLower(h.body_sha256) != Lower(ref.sha256)) {
+      Fail("n-gram sidecar " + ref.resolved_path + " has body sha256 " + HexLower(h.body_sha256) +
+           " but the container records " + ref.sha256 + " (a different table)");
+    }
+    if (static_cast<int64_t>(h.rows) != ref.rows) {
+      Fail("n-gram sidecar " + ref.resolved_path + " has " + std::to_string(h.rows) + " rows, the container records " +
+           std::to_string(ref.rows));
+    }
+    if (ref.row_bytes != 0 && static_cast<int64_t>(h.row_bytes) != ref.row_bytes) {
+      Fail("n-gram sidecar " + ref.resolved_path + " has row_bytes " + std::to_string(h.row_bytes) +
+           ", the container records " + std::to_string(ref.row_bytes));
+    }
+    if (static_cast<int64_t>(h.heads) * h.head_dim != cfg.ple_embed_dim) {
+      Fail("n-gram sidecar rows are " + std::to_string(h.heads * h.head_dim) + " wide, the config's ple_embed_dim is " +
+           std::to_string(cfg.ple_embed_dim));
+    }
+    if (h.eos_token_id != cfg.eos_token_id) {
+      Fail("n-gram sidecar eos id " + std::to_string(h.eos_token_id) + " differs from the config's " +
+           std::to_string(cfg.eos_token_id));
+    }
+    m.ngram_header_ = h;
+    m.ngram_ids_ = std::make_unique<qwen4moe::NgramIds>(h);
+    // Random 4 KiB sector reads: NVMe needs a deep queue for its IOPS (R4DX_Q4_NGRAM_QD, R4DX_Q4_NGRAM_THREADS).
+    qwen4moe::NgramReader::Options ro;
+    ro.queue_depth = 256;
+    ro.completion_threads = 4;
+    if (const char* e = std::getenv("R4DX_Q4_NGRAM_QD"); e != nullptr && *e != '\0') ro.queue_depth = std::stoul(e);
+    if (const char* e = std::getenv("R4DX_Q4_NGRAM_THREADS"); e != nullptr && *e != '\0') ro.completion_threads = std::stoul(e);
+    m.ngram_share_ = options.ngram_share;
+    m.ngram_comm_ = options.tp_comm;
+    m.ngram_follower_ = m.ngram_share_ && options.tp_rank != 0;
+    size_t cache_mb = 0;  // R4DX_Q4_NGRAM_CACHE_MB: host-RAM row cache in front of the disk reader (default off: it costs ~3-5% of a cold TP1 prefill)
+    if (const char* e = std::getenv("R4DX_Q4_NGRAM_CACHE_MB"); e != nullptr && *e != '\0') cache_mb = std::stoul(e);
+    if (!m.ngram_follower_) {
+      m.ngram_reader_ = std::make_unique<qwen4moe::NgramCachedReader>(sidecar, ro, cache_mb << 20);
+    }
+    for (int b = 0; b < 2; ++b) {
+      m.ngram_ids_host_[b] = core::PinnedBuffer<int64_t>(R * qwen4moe::NgramIds::kHeads);
+      m.ngram_rows_host_[b] = core::PinnedBuffer<uint16_t>(R * static_cast<size_t>(cfg.ple_embed_dim));
+    }
+    if (const char* e = std::getenv("R4DX_Q4_NGRAM_PREFETCH"); e != nullptr && std::string(e) == "0") {
+      m.ngram_prefetch_on_ = false;
+    }
+  }
+  return mp;
+}
+
+Qwen4MoeModel::~Qwen4MoeModel() {
+  DrainNgram();  // reads in flight write into the pinned buffers below
+  ngram_next_ = nullptr;
+  DropNgramPrefetch();
+  if (ngram_reader_ && pf_profile_ && ngram_reader_->hits() + ngram_reader_->misses() > 0) {
+    const double n = static_cast<double>(ngram_reader_->hits() + ngram_reader_->misses());
+    std::fprintf(stderr, "[r4dx::model::Qwen4MoeModel] n-gram row cache: %llu hits, %llu misses (hit rate %.1f%%), %zu rows capacity\n",
+                 static_cast<unsigned long long>(ngram_reader_->hits()), static_cast<unsigned long long>(ngram_reader_->misses()),
+                 100.0 * static_cast<double>(ngram_reader_->hits()) / n, ngram_reader_->capacity_rows());
+  }
+  ReportDecodeProfile();
+  ReportPrefillProfile();
+}
+
+void Qwen4MoeModel::ReportPrefillProfile() noexcept {
+  if (!pf_profile_ || pf_rows_ == 0) return;
+  const Timings& s = pf_sum_;
+  std::fprintf(stderr,
+               "[r4dx::model::Qwen4MoeModel] prefill profile, %lld rows in %lld chunks (ms): total %.1f | embed+ngram %.1f | "
+               "stage0 %.1f | PLE wait %.1f | handoff %.1f | stage1 %.1f | head %.1f | %.1f tok/s\n",
+               static_cast<long long>(pf_rows_), static_cast<long long>(s.chunks), s.total_ms, s.embed_ms, s.stage_ms[0],
+               s.ple_wait_ms, s.handoff_ms, s.stage_ms[1], s.head_ms,
+               s.total_ms > 0 ? 1000.0 * static_cast<double>(pf_rows_) / s.total_ms : 0.0);
+  pf_sum_ = Timings{};
+  pf_rows_ = 0;
+}
+
+void Qwen4MoeModel::ProfileDecodeStep() {
+  if (!profile_) return;
+  // The stream-event reads wait for the events (one extra host call each) and run after total_ms was taken, so they do not
+  // count in it.
+  for (size_t s = 0; s < stages_.size(); ++s) last_.gpu_ms[std::min<size_t>(s, 1)] += stages_[s]->LastGpuMs();
+  last_.head_gpu_ms += stages_.back()->LastHeadGpuMs();
+  ++profile_steps_;
+  Timings& s = profile_sum_;
+  s.total_ms += last_.total_ms;
+  s.embed_ms += last_.embed_ms;
+  s.ple_wait_ms += last_.ple_wait_ms;
+  s.handoff_ms += last_.handoff_ms;
+  s.head_ms += last_.head_ms;
+  s.head_gpu_ms += last_.head_gpu_ms;
+  for (int i = 0; i < 2; ++i) {
+    s.stage_ms[i] += last_.stage_ms[i];
+    s.gpu_ms[i] += last_.gpu_ms[i];
+  }
+}
+
+void Qwen4MoeModel::ReportDecodeProfile() noexcept {
+  if (!profile_ || profile_steps_ == 0) return;
+  const double n = static_cast<double>(profile_steps_);
+  const Timings& s = profile_sum_;
+  const double spans = s.gpu_ms[0] + s.gpu_ms[1] + s.head_gpu_ms;
+  std::fprintf(stderr,
+               "[r4dx::model::Qwen4MoeModel] decode profile, mean of %lld steps (ms): total %.3f | embed %.3f | "
+               "stage0 host enqueue %.3f (GPU span %.3f) | PLE wait %.3f | handoff %.3f | stage1 host enqueue %.3f "
+               "(GPU span %.3f) | head %.3f (GPU span %.3f) | outside the GPU spans %.3f\n",
+               static_cast<long long>(profile_steps_), s.total_ms / n, s.embed_ms / n, s.stage_ms[0] / n, s.gpu_ms[0] / n,
+               s.ple_wait_ms / n, s.handoff_ms / n, s.stage_ms[1] / n, s.gpu_ms[1] / n, s.head_ms / n, s.head_gpu_ms / n,
+               (s.total_ms - spans) / n);
+  profile_steps_ = 0;
+  profile_sum_ = Timings{};
+}
+
+// ---- n-gram plumbing --------------------------------------------------------------------------------------------------
+
+const uint16_t* Qwen4MoeModel::WaitNgramRows() {
+  if (!ngram_reader_ && !ngram_follower_) Fail("a PLE layer asked for n-gram rows but the model has no n-gram reader");
+  if (ngram_follower_) {
+    // TP follower: the leader read this chunk's rows; copy them into our own pinned buffer (the leader may reuse its buffer
+    // as soon as we say so, and the GPU copy from ours is asynchronous).
+    const auto t0 = Clock::now();
+    const uint16_t* src = ngram_share_->WaitPublished(ngram_serial_, ngram_comm_);
+    std::copy_n(src, static_cast<size_t>(ngram_chunk_rows_ * cfg_.ple_embed_dim), ngram_rows_host_[ngram_cur_].data());
+    ngram_share_->Consumed(ngram_serial_);
+    ngram_wait_ms_ += MsSince(t0);
+  } else if (ngram_pending_) {
+    const auto t0 = Clock::now();
+    const qwen4moe::NgramCachedReader::Handle h = *ngram_pending_;
+    ngram_pending_.reset();  // Wait consumes the handle, also when it throws
+    try {
+      ngram_reader_->Wait(h);
+    } catch (...) {
+      if (ngram_share_) ngram_share_->Fail();
+      throw;
+    }
+    ngram_wait_ms_ += MsSince(t0);
+  }
+  if (ngram_share_ && !ngram_follower_) ngram_share_->Publish(ngram_serial_, ngram_rows_host_[ngram_cur_].data());
+  // this chunk's rows are here: start reading the next chunk's while the GPU works on this one
+  if (ngram_next_) {
+    const std::function<void()> next = std::move(ngram_next_);
+    ngram_next_ = nullptr;
+    next();
+  }
+  return ngram_rows_host_[ngram_cur_].data();
+}
+
+void Qwen4MoeModel::DrainNgram() noexcept {
+  if (!ngram_pending_ || !ngram_reader_) return;
+  const qwen4moe::NgramCachedReader::Handle h = *ngram_pending_;
+  ngram_pending_.reset();
+  try {
+    ngram_reader_->Wait(h);
+  } catch (...) {
+  }
+}
+
+void Qwen4MoeModel::PrefetchNgram(const int32_t* tokens, int64_t rows, int64_t pos) {
+  if (!ple_enabled_ || ngram_prefetch_) return;
+  for (int64_t t = 0; t < rows; ++t) {
+    if (tokens[t] < 0 || tokens[t] >= cfg_.vocab_size) return;  // RunChunk reports it
+  }
+  const int buf = 1 - ngram_cur_;
+  const qwen4moe::NgramIds::State pre = ngram_ids_->Snapshot();
+  try {
+    ngram_ids_->Generate(tokens, static_cast<size_t>(rows), ngram_ids_host_[buf].data());
+    const uint64_t serial = ngram_serial_ + 1;
+    qwen4moe::NgramCachedReader::Handle h = 0;
+    if (ngram_reader_) {
+      if (ngram_share_) ngram_share_->WaitConsumed(ngram_buf_serial_[buf], ngram_comm_);
+      h = ngram_reader_->Submit(ngram_ids_host_[buf].data(), static_cast<size_t>(rows) * qwen4moe::NgramIds::kHeads,
+                                ngram_rows_host_[buf].data());
+      ngram_buf_serial_[buf] = serial;
+    }
+    ngram_prefetch_ = NgramPrefetch{h, buf, pos, rows, pre, serial};
+  } catch (...) {
+    ngram_ids_->Restore(pre);  // no prefetch: RunChunk generates and submits as usual
+  }
+}
+
+void Qwen4MoeModel::DropNgramPrefetch() noexcept {
+  if (!ngram_prefetch_) return;
+  try {
+    if (ngram_reader_) ngram_reader_->Wait(ngram_prefetch_->handle);
+  } catch (...) {
+  }
+  ngram_ids_->Restore(ngram_prefetch_->pre);
+  ngram_prefetch_.reset();
+}
+
+// ---- one chunk -------------------------------------------------------------------------------------------------------
+
+void Qwen4MoeModel::RunChunk(const int32_t* tokens, int64_t rows, bool is_prefill, const Qwen4MoeHeadRequest* head,
+                             HeadOut* out, const IsolatedLayer* iso, bool verify) {
+  if (rows < 1 || rows > chunk_rows_) Fail("a chunk is 1.." + std::to_string(chunk_rows_) + " rows");
+  if (verify && is_prefill) Fail("verify chunk cannot be prefill");
+  if (pos_ + rows > opt_.max_ctx) {
+    Fail("position " + std::to_string(pos_ + rows) + " exceeds max_ctx " + std::to_string(opt_.max_ctx));
+  }
+  const auto t_start = Clock::now();
+  const int64_t hidden = cfg_.hidden_size;
+  PrepChunkHost(tokens, rows, iso == nullptr ? embed_rows_host_[0].data() : nullptr);
+  last_.embed_ms += MsSince(t_start);
+
+  Qwen4MoeChunk chunk;
+  chunk.rows = rows;
+  chunk.first_pos = pos_;
+  chunk.is_prefill = is_prefill;
+  chunk.verify = verify;
+  chunk.gdn_prefill_recurrent = gdn_recurrent_;
+  chunk.ple_rows = [this]() { return WaitNgramRows(); };
+  if (iso != nullptr) chunk.only_layer = iso->layer;
+
+  // Both stages are driven in sequence on this thread; each Qwen4MoeStage method sets its own device scope. Stage s > 0
+  // takes the residual stage s-1 left in pinned host memory.
+  if (iso == nullptr) {
+    const auto t_load = Clock::now();
+    stages_.front()->LoadEmbedding(embed_rows_host_[0].data(), rows);
+    last_.embed_ms += MsSince(t_load);
+  }
+  for (size_t s = 0; s < stages_.size(); ++s) {
+    Qwen4MoeStage& st = *stages_[s];
+    if (iso != nullptr) {
+      if (iso->layer < st.FirstLayer() || iso->layer >= st.EndLayer()) continue;
+      st.LoadResidual(iso->residual_in, rows);
+      st.RunLayers(chunk);
+      last_.stage_ms[std::min<size_t>(s, 1)] += st.LastRunMs();
+      last_.ple_wait_ms += st.LastPleWaitMs();
+      continue;
+    }
+    if (s > 0) {
+      const auto t0 = Clock::now();
+      st.LoadResidual(handoff_host_[0].data(), rows);
+      last_.handoff_ms += MsSince(t0);
+    }
+    st.RunLayers(chunk);
+    last_.stage_ms[std::min<size_t>(s, 1)] += st.LastRunMs();
+    last_.ple_wait_ms += st.LastPleWaitMs();
+    if (s + 1 < stages_.size()) {
+      const auto t0 = Clock::now();
+      st.StoreResidual(handoff_host_[0].data(), rows);
+      last_.handoff_ms += MsSince(t0);
+    }
+  }
+  // a stage without a PLE layer in range never consumed the rows: still settle the reads before the buffers are reused
+  DrainNgram();
+
+  if (iso == nullptr && !verify && MtpEnabled()) {
+    Qwen4MoeStage& last = *stages_.back();
+    if (pos_ > 0) {
+      last.MtpPrimeKv(pos_ - 1, 0, 1, embed_rows_host_[0].data(), /*from_seed=*/true, /*staging_offset=*/0);
+    }
+    if (rows > 1) {
+      last.MtpPrimeKv(pos_, 0, rows - 1, embed_rows_host_[0].data() + hidden, /*from_seed=*/false, /*staging_offset=*/1);
+    }
+    last.SaveMtpSeed(rows - 1);
+    if (head == nullptr) last.SyncStream();
+  }
+
+  if (verify) {
+    last_.rows = rows;
+    ++last_.chunks;
+    return;
+  }
+
+  if (head != nullptr) {
+    Qwen4MoeStage& last = *stages_.back();
+    Qwen4MoeHeadResult r = last.Head(rows, *head);
+    last_.head_ms += last.LastHeadMs();
+    if (out != nullptr) {
+      out->logits = std::move(r.logits);
+      out->token = r.token;
+      out->summary = r.summary;
+    }
+  }
+  pos_ += rows;
+  last_.rows = rows;
+  ++last_.chunks;
+}
+
+void Qwen4MoeModel::PrepChunkHost(const int32_t* tokens, int64_t rows, uint16_t* embed_dst) {
+  const int64_t hidden = cfg_.hidden_size;
+  // The embedding rows (host gather; a token outside the vocabulary throws here, before any state moves). A layer-isolated
+  // chunk starts from the caller's residual and needs no embedding (embed_dst null).
+  if (embed_dst != nullptr) {
+    const uint16_t* table = containers_.front()->EmbedTokensHost();
+    for (int64_t t = 0; t < rows; ++t) {
+      const int32_t id = tokens[t];
+      if (id < 0 || id >= cfg_.vocab_size) {
+        throw std::out_of_range("Qwen4MoeModel: token id " + std::to_string(id) + " is outside [0, " +
+                                std::to_string(cfg_.vocab_size) + ")");
+      }
+      std::copy_n(table + static_cast<int64_t>(id) * hidden, hidden, embed_dst + t * hidden);
+    }
+  }
+
+  // The n-gram rows of the chunk's tokens: ids on the host, reads submitted now, awaited at the PLE layer.
+  DrainNgram();
+  ngram_wait_ms_ = 0;
+  if (ple_enabled_) {
+    if (ngram_prefetch_ && ngram_prefetch_->pos == pos_ && ngram_prefetch_->rows == rows) {
+      // Prefill's look-ahead already generated this chunk's ids and has its reads in flight
+      if (ngram_reader_) ngram_pending_ = ngram_prefetch_->handle;
+      ngram_cur_ = ngram_prefetch_->buf;
+      ngram_prefetch_.reset();
+    } else {
+      DropNgramPrefetch();
+      const qwen4moe::NgramIds::State snapshot = ngram_ids_->Snapshot();
+      try {
+        ngram_ids_->Generate(tokens, static_cast<size_t>(rows), ngram_ids_host_[ngram_cur_].data());
+        if (ngram_reader_) {
+          if (ngram_share_) ngram_share_->WaitConsumed(ngram_buf_serial_[ngram_cur_], ngram_comm_);
+          ngram_pending_ = ngram_reader_->Submit(ngram_ids_host_[ngram_cur_].data(),
+                                                 static_cast<size_t>(rows) * qwen4moe::NgramIds::kHeads,
+                                                 ngram_rows_host_[ngram_cur_].data());
+          ngram_buf_serial_[ngram_cur_] = ngram_serial_ + 1;
+        }
+      } catch (...) {
+        ngram_ids_->Restore(snapshot);
+        throw;
+      }
+    }
+    ++ngram_serial_;
+    ngram_chunk_rows_ = rows;
+  }
+
+}
+
+void Qwen4MoeModel::RunLayerIsolated(const std::vector<int32_t>& token_ids, int64_t layer, const uint16_t* residual_in) {
+  if (token_ids.empty()) throw std::runtime_error("Qwen4MoeModel::RunLayerIsolated: token_ids is empty");
+  if (residual_in == nullptr) throw std::invalid_argument("Qwen4MoeModel::RunLayerIsolated: residual_in is null");
+  if (layer < 0 || layer >= cfg_.num_hidden_layers) {
+    throw std::out_of_range("Qwen4MoeModel::RunLayerIsolated: layer " + std::to_string(layer) + " is outside [0, " +
+                            std::to_string(cfg_.num_hidden_layers) + ")");
+  }
+  Reset();
+  last_ = Timings{};
+  const int64_t wide = cfg_.hc_count * cfg_.hidden_size;
+  for (size_t off = 0; off < token_ids.size();) {
+    const int64_t n = std::min<int64_t>(chunk_rows_, static_cast<int64_t>(token_ids.size() - off));
+    const IsolatedLayer iso{layer, residual_in + static_cast<int64_t>(off) * wide};
+    RunChunk(token_ids.data() + off, n, /*is_prefill=*/true, nullptr, nullptr, &iso);
+    off += static_cast<size_t>(n);
+  }
+}
+
+// ---- public forward ---------------------------------------------------------------------------------------------------
+
+std::vector<float> Qwen4MoeModel::Prefill(const std::vector<int32_t>& token_ids) {
+  if (token_ids.empty()) throw std::runtime_error("Qwen4MoeModel::Prefill: token_ids is empty");
+  const auto t0 = Clock::now();
+  last_ = Timings{};
+  at_prefill_end_ = false;
+  HeadOut out;
+  const Qwen4MoeHeadRequest req{Qwen4MoeHeadRequest::Kind::kLogits, 0.0f};
+  const bool pipelined = pipeline_on_ && stages_.size() == 2 && !capture_active_ &&
+                         static_cast<int64_t>(token_ids.size()) > chunk_rows_;
+  if (pipelined) out.logits = PrefillPipelined(token_ids);
+  for (size_t off = pipelined ? token_ids.size() : 0; off < token_ids.size();) {
+    const int64_t n = std::min<int64_t>(chunk_rows_, static_cast<int64_t>(token_ids.size() - off));
+    const bool last_chunk = off + static_cast<size_t>(n) == token_ids.size();
+    if (!last_chunk && ple_enabled_ && ngram_prefetch_on_) {
+      // once this chunk's n-gram rows arrive (its PLE layer), submit the next chunk's
+      const size_t next_off = off + static_cast<size_t>(n);
+      const int64_t next_n = std::min<int64_t>(chunk_rows_, static_cast<int64_t>(token_ids.size() - next_off));
+      const int32_t* next_tokens = token_ids.data() + next_off;
+      ngram_next_ = [this, next_tokens, next_n, n] { PrefetchNgram(next_tokens, next_n, pos_ + n); };
+    }
+    try {
+      RunChunk(token_ids.data() + off, n, /*is_prefill=*/true, (last_chunk || capture_active_) ? &req : nullptr,
+               last_chunk ? &out : nullptr);
+    } catch (...) {
+      ngram_next_ = nullptr;
+      DropNgramPrefetch();
+      throw;
+    }
+    ngram_next_ = nullptr;
+    off += static_cast<size_t>(n);
+  }
+  at_prefill_end_ = true;
+  last_.total_ms = MsSince(t0);
+  if (pf_profile_) {
+    Timings& p = pf_sum_;
+    p.total_ms += last_.total_ms;
+    p.embed_ms += last_.embed_ms;
+    p.ple_wait_ms += last_.ple_wait_ms;
+    p.handoff_ms += last_.handoff_ms;
+    p.head_ms += last_.head_ms;
+    p.stage_ms[0] += last_.stage_ms[0];
+    p.stage_ms[1] += last_.stage_ms[1];
+    p.chunks += last_.chunks;
+    pf_rows_ += static_cast<int64_t>(token_ids.size());
+  }
+  return std::move(out.logits);
+}
+
+// The two-stage prefill as a pipeline: this thread runs stage 0 of chunk k + 1 while a worker runs stage 1 of chunk k
+// (LoadResidual, RunLayers, the MTP KV priming, the head of the last chunk). At most one stage-1 job is in flight and
+// the jobs run in chunk order, so every stage sees exactly the calls RunChunk would make, in the same order: the bytes are
+// RunChunk's. Chunk k uses embed_rows_host_[k & 1] / handoff_host_[k & 1]; chunk k + 2 reuses them only after job k ended.
+std::vector<float> Qwen4MoeModel::PrefillPipelined(const std::vector<int32_t>& token_ids) {
+  struct JobResult {
+    double stage_ms = 0, handoff_ms = 0, head_ms = 0;
+    std::vector<float> logits;
+  };
+  const Qwen4MoeHeadRequest req{Qwen4MoeHeadRequest::Kind::kLogits, 0.0f};
+  const int64_t hidden = cfg_.hidden_size;
+  Qwen4MoeStage& st0 = *stages_[0];
+  Qwen4MoeStage& st1 = *stages_[1];
+  std::future<JobResult> job;
+  std::vector<float> logits;
+  const auto collect = [&] {
+    if (!job.valid()) return;
+    JobResult r = job.get();
+    last_.stage_ms[1] += r.stage_ms;
+    last_.handoff_ms += r.handoff_ms;
+    last_.head_ms += r.head_ms;
+    if (!r.logits.empty()) logits = std::move(r.logits);
+  };
+  try {
+    // Chunk plan: small chunks first (stage 1 starts sooner) and last (stage 0 idles for less while stage 1 drains), full
+    // chunks between. R4DX_Q4_PREFILL_RAMP="256,512/512,256" = head sizes / tail sizes in rows (unset = uniform). The bytes do
+    // not depend on the chunk sizes.
+    std::vector<int64_t> plan;
+    {
+      std::vector<int64_t> head, tail;  // default: uniform (measured: every ramp tried was slower)
+      if (const char* e = std::getenv("R4DX_Q4_PREFILL_RAMP"); e != nullptr) {
+        const auto parse = [](const std::string& s) {
+          std::vector<int64_t> v;
+          size_t p = 0;
+          while (p < s.size()) {
+            size_t q = s.find(',', p);
+            if (q == std::string::npos) q = s.size();
+            if (q > p) v.push_back(std::stoll(s.substr(p, q - p)));
+            p = q + 1;
+          }
+          return v;
+        };
+        const std::string s = e;
+        const size_t slash = s.find('/');
+        head = parse(s.substr(0, slash));
+        tail = slash == std::string::npos ? std::vector<int64_t>{} : parse(s.substr(slash + 1));
+      }
+      int64_t reserved = 0;
+      for (int64_t v : head) reserved += v;
+      for (int64_t v : tail) reserved += v;
+      const int64_t total = static_cast<int64_t>(token_ids.size());
+      for (int64_t v : head) {
+        if (v < 1 || v > chunk_rows_) Fail("R4DX_Q4_PREFILL_RAMP sizes must be in [1, chunk rows]");
+      }
+      for (int64_t v : tail) {
+        if (v < 1 || v > chunk_rows_) Fail("R4DX_Q4_PREFILL_RAMP sizes must be in [1, chunk rows]");
+      }
+      if (reserved + chunk_rows_ > total) {  // too short for a ramp: uniform chunks
+        head.clear();
+        tail.clear();
+      }
+      int64_t left = total;
+      for (int64_t v : head) {
+        plan.push_back(v);
+        left -= v;
+      }
+      int64_t tail_sum = 0;
+      for (int64_t v : tail) tail_sum += v;
+      left -= tail_sum;
+      for (; left > 0; left -= chunk_rows_) plan.push_back(std::min(chunk_rows_, left));
+      for (int64_t v : tail) plan.push_back(v);
+    }
+    int64_t k = 0;
+    for (size_t off = 0; off < token_ids.size(); ++k) {
+      const int64_t n = plan[static_cast<size_t>(k)];
+      const bool last_chunk = off + static_cast<size_t>(n) == token_ids.size();
+      if (pos_ + n > opt_.max_ctx) {
+        Fail("position " + std::to_string(pos_ + n) + " exceeds max_ctx " + std::to_string(opt_.max_ctx));
+      }
+      const int b = static_cast<int>(k & 1);
+      if (!last_chunk && ple_enabled_ && ngram_prefetch_on_) {
+        const size_t next_off = off + static_cast<size_t>(n);
+        const int64_t next_n = plan[static_cast<size_t>(k + 1)];
+        const int32_t* next_tokens = token_ids.data() + next_off;
+        ngram_next_ = [this, next_tokens, next_n, n] { PrefetchNgram(next_tokens, next_n, pos_ + n); };
+      }
+
+      // ---- stage 0, this thread ----
+      const auto t_start = Clock::now();
+      PrepChunkHost(token_ids.data() + off, n, embed_rows_host_[b].data());
+      Qwen4MoeChunk chunk;
+      chunk.rows = n;
+      chunk.first_pos = pos_;
+      chunk.is_prefill = true;
+      chunk.gdn_prefill_recurrent = gdn_recurrent_;
+      chunk.ple_rows = [this]() { return WaitNgramRows(); };
+      st0.LoadEmbedding(embed_rows_host_[b].data(), n);
+      last_.embed_ms += MsSince(t_start);
+      st0.RunLayers(chunk);
+      last_.stage_ms[0] += st0.LastRunMs();
+      last_.ple_wait_ms += st0.LastPleWaitMs();
+      DrainNgram();
+      ngram_next_ = nullptr;
+      const auto t_store = Clock::now();
+      st0.StoreResidual(handoff_host_[b].data(), n);
+      last_.handoff_ms += MsSince(t_store);
+
+      // ---- stage 1, the worker: after the previous chunk's job (stage 1 runs the chunks in order) ----
+      collect();
+      Qwen4MoeChunk chunk1 = chunk;
+      chunk1.ple_rows = nullptr;  // the PLE layer is in stage 0
+      const int64_t first_pos = pos_;
+      const bool mtp = MtpEnabled();
+      job = std::async(std::launch::async, [&st1, &req, chunk1, b, n, first_pos, last_chunk, mtp, hidden, this] {
+        JobResult r;
+        const auto t0 = Clock::now();
+        st1.LoadResidual(handoff_host_[b].data(), n);
+        r.handoff_ms = MsSince(t0);
+        st1.RunLayers(chunk1);
+        r.stage_ms = st1.LastRunMs();
+        if (mtp) {
+          if (first_pos > 0) {
+            st1.MtpPrimeKv(first_pos - 1, 0, 1, embed_rows_host_[b].data(), /*from_seed=*/true, /*staging_offset=*/0);
+          }
+          if (n > 1) {
+            st1.MtpPrimeKv(first_pos, 0, n - 1, embed_rows_host_[b].data() + hidden, /*from_seed=*/false,
+                           /*staging_offset=*/1);
+          }
+          st1.SaveMtpSeed(n - 1);
+          if (!last_chunk) st1.SyncStream();
+        }
+        if (last_chunk) {
+          Qwen4MoeHeadResult h = st1.Head(n, req);
+          r.head_ms = st1.LastHeadMs();
+          r.logits = std::move(h.logits);
+        }
+        return r;
+      });
+      pos_ += n;
+      last_.rows = n;
+      ++last_.chunks;
+      off += static_cast<size_t>(n);
+    }
+    collect();
+  } catch (...) {
+    if (job.valid()) {
+      try {
+        job.get();
+      } catch (...) {
+      }
+    }
+    ngram_next_ = nullptr;
+    DrainNgram();
+    DropNgramPrefetch();
+    throw;
+  }
+  return logits;
+}
+
+std::vector<float> Qwen4MoeModel::DecodeStep(int32_t token_id) {
+  const auto t0 = Clock::now();
+  last_ = Timings{};
+  at_prefill_end_ = false;
+  HeadOut out;
+  const Qwen4MoeHeadRequest req{Qwen4MoeHeadRequest::Kind::kLogits, 0.0f};
+  RunChunk(&token_id, 1, /*is_prefill=*/false, &req, &out);
+  last_.total_ms = MsSince(t0);
+  ProfileDecodeStep();
+  return std::move(out.logits);
+}
+
+int32_t Qwen4MoeModel::DecodeStepGreedy(int32_t token_id) {
+  const auto t0 = Clock::now();
+  last_ = Timings{};
+  at_prefill_end_ = false;
+  HeadOut out;
+  const Qwen4MoeHeadRequest req{Qwen4MoeHeadRequest::Kind::kArgmax, 0.0f};
+  RunChunk(&token_id, 1, /*is_prefill=*/false, &req, &out);
+  last_.total_ms = MsSince(t0);
+  ProfileDecodeStep();
+  return out.token;
+}
+
+int32_t Qwen4MoeModel::DecodeStepSampled(int32_t token_id, const kernels::SampleParams& params, std::mt19937_64& rng) {
+  // Model::DecodeStepSampled's contract: a greedy request keeps the greedy path and draws nothing; a degenerate
+  // temperature takes the full-logits path; otherwise ONE draw, the device row summary, and the row-granular fallback.
+  if (params.temperature <= 0.0f) return DecodeStepGreedy(token_id);
+  const float inv_t = SummaryInvTemperature(params);
+  const int64_t vocab = cfg_.vocab_size;
+  if (inv_t == 0.0f) {
+    const std::vector<float> logits = DecodeStep(token_id);
+    return kernels::SampleCanonical(logits.data(), vocab, params, kernels::DrawUniform01(rng));
+  }
+  const auto t0 = Clock::now();
+  last_ = Timings{};
+  at_prefill_end_ = false;
+  HeadOut out;
+  const Qwen4MoeHeadRequest req{Qwen4MoeHeadRequest::Kind::kSummary, inv_t};
+  RunChunk(&token_id, 1, /*is_prefill=*/false, &req, &out);
+  last_.total_ms = MsSince(t0);
+  ProfileDecodeStep();
+  const double u = kernels::DrawUniform01(rng);
+  const kernels::SummarySampleResult r = kernels::SampleFromSummary(out.summary, params, u);
+  if (r.resolved) return r.token;
+  ++sampled_fallback_rows_;
+  const std::vector<float> row = stages_.back()->LastLogitsRow();  // this step's own fp32 row, no second lm_head pass
+  return kernels::SampleCanonical(row.data(), vocab, params, u);
+}
+
+std::vector<int32_t> Qwen4MoeModel::DecodeStepMtpGreedy(int32_t token_id, int64_t k) {
+  return DecodeStepMtpImpl(token_id, k, /*params=*/nullptr, /*rng=*/nullptr);
+}
+
+std::vector<int32_t> Qwen4MoeModel::DecodeStepMtpSampled(int32_t token_id, int64_t k,
+                                                          const kernels::SampleParams& params, std::mt19937_64& rng) {
+  if (params.temperature <= 0.0f) return DecodeStepMtpImpl(token_id, k, /*params=*/nullptr, /*rng=*/nullptr);
+  return DecodeStepMtpImpl(token_id, k, &params, &rng);
+}
+
+std::vector<int32_t> Qwen4MoeModel::DecodeStepMtpImpl(int32_t token_id, int64_t k,
+                                                      const kernels::SampleParams* params, std::mt19937_64* rng) {
+  if (!MtpEnabled()) Fail("DecodeStepMtp: MTP is not enabled on this model");
+  if (k < 0 || k > mtp_draft_k_) {
+    Fail("DecodeStepMtp: k must be in [0, " + std::to_string(mtp_draft_k_) + "], got " + std::to_string(k));
+  }
+  if (pos_ < 1) Fail("DecodeStepMtp: Prefill must run before DecodeStepMtp");
+  if (pos_ + 1 > opt_.max_ctx) {
+    Fail("DecodeStepMtp: position " + std::to_string(pos_ + 1) + " exceeds max_ctx " + std::to_string(opt_.max_ctx));
+  }
+  k = std::min<int64_t>(k, opt_.max_ctx - pos_ - 1);
+  const auto t0 = Clock::now();
+  last_ = Timings{};
+  at_prefill_end_ = false;
+
+  std::vector<int32_t> drafts;
+  if (k > 0) {
+    drafts = stages_.back()->MtpDraft(pos_ - 1, k, token_id, containers_.front()->EmbedTokensHost(), cfg_.vocab_size);
+  } else {
+    const int64_t hidden = cfg_.hidden_size;
+    if (token_id < 0 || token_id >= cfg_.vocab_size) {
+      throw std::out_of_range("Qwen4MoeModel: token id " + std::to_string(token_id) + " is outside [0, " +
+                              std::to_string(cfg_.vocab_size) + ")");
+    }
+    std::copy_n(containers_.front()->EmbedTokensHost() + static_cast<int64_t>(token_id) * hidden, hidden,
+                embed_rows_host_[0].data());
+    stages_.back()->MtpPrimeKv(pos_ - 1, 0, 1, embed_rows_host_[0].data(), /*from_seed=*/true, /*staging_offset=*/0);
+  }
+
+  std::vector<int32_t> candidates;
+  candidates.reserve(drafts.size() + 1);
+  candidates.push_back(token_id);
+  candidates.insert(candidates.end(), drafts.begin(), drafts.end());
+  const int64_t T = static_cast<int64_t>(candidates.size());
+
+  qwen4moe::NgramIds::State verify_ngram_pre;
+  if (ple_enabled_) verify_ngram_pre = ngram_ids_->Snapshot();
+
+  RunChunk(candidates.data(), T, /*is_prefill=*/false, nullptr, nullptr, nullptr, /*verify=*/true);
+
+  const bool sampled = (params != nullptr && params->temperature > 0.0f);
+  const float inv_t = sampled ? SummaryInvTemperature(*params) : 0.0f;
+  const bool use_summaries = sampled && inv_t > 0.0f;
+  std::vector<int32_t> preds;
+  std::vector<kernels::RowSummary> summaries;
+  if (use_summaries) {
+    summaries = stages_.back()->HeadRowsSummary(T, inv_t);
+  } else {
+    preds = stages_.back()->HeadRows(T);
+  }
+
+  const int64_t vocab = cfg_.vocab_size;
+  const int64_t m = static_cast<int64_t>(drafts.size());
+  std::vector<int32_t> round;
+  round.reserve(static_cast<size_t>(T));
+  int64_t i = 0;
+  for (;; ++i) {
+    int32_t tok = -1;
+    if (!sampled) {
+      tok = preds[static_cast<size_t>(i)];
+    } else if (use_summaries) {
+      const double u = kernels::DrawUniform01(*rng);
+      const kernels::SummarySampleResult r = kernels::SampleFromSummary(summaries[static_cast<size_t>(i)], *params, u);
+      if (r.resolved) {
+        tok = r.token;
+      } else {
+        ++sampled_fallback_rows_;
+        const std::vector<float> row = stages_.back()->LastHeadRowsLogitsRow(i);
+        tok = kernels::SampleCanonical(row.data(), vocab, *params, u);
+      }
+    } else {
+      const std::vector<float> row = stages_.back()->LastHeadRowsLogitsRow(i);
+      tok = kernels::SampleCanonical(row.data(), vocab, *params, kernels::DrawUniform01(*rng));
+    }
+    round.push_back(tok);
+    if (i < m && tok == drafts[static_cast<size_t>(i)]) continue;
+    break;
+  }
+  const int64_t num_accepted = i;
+  const int64_t num_committed = num_accepted + 1;
+
+  for (auto& st : stages_) st->CommitVerified(num_committed, pos_);
+  if (ple_enabled_) {
+    ngram_ids_->Restore(verify_ngram_pre);
+    std::vector<int64_t> ngram_tmp(static_cast<size_t>(num_committed * qwen4moe::NgramIds::kHeads));
+    ngram_ids_->Generate(candidates.data(), static_cast<size_t>(num_committed), ngram_tmp.data());
+  }
+  Qwen4MoeStage& last = *stages_.back();
+  last.MtpTruncate(pos_);
+  if (num_accepted > 0) {
+    last.MtpPrimeKv(pos_, 0, num_accepted, embed_rows_host_[0].data() + cfg_.hidden_size, /*from_seed=*/false,
+                    /*staging_offset=*/0);
+  }
+  last.SaveMtpSeed(num_accepted);
+  last.SyncStream();
+  pos_ += num_committed;
+  at_prefill_end_ = false;
+  last_.total_ms = MsSince(t0);
+  return round;
+}
+
+// ---- state ------------------------------------------------------------------------------------------------------------
+
+void Qwen4MoeModel::Reset() {
+  DrainNgram();
+  ngram_next_ = nullptr;
+  DropNgramPrefetch();
+  ReportDecodeProfile();
+  ReportPrefillProfile();
+  for (size_t s = 0; s < stages_.size(); ++s) {
+    Qwen4MoeDeviceScope dev(stages_[s]->Device());
+    // a trellis GEMM that did not complete can leave its split-group tickets non-zero (container.cpp's Reset note)
+    containers_[s]->ZeroTrellisTickets(stages_[s]->Stream());
+    stages_[s]->Reset();
+  }
+  if (ngram_ids_) ngram_ids_->Reset();
+  ngram_serial_ = 0;
+  ngram_buf_serial_[0] = ngram_buf_serial_[1] = 0;
+  if (ngram_share_) ngram_share_->Reset();  // idempotent: both ranks call it inside one command
+  pos_ = 0;
+  at_prefill_end_ = false;
+  ckpt_pos_ = -1;
+  last_ = Timings{};
+}
+
+void Qwen4MoeModel::SaveCheckpoint() {
+  if (!prompt_checkpoint_) {
+    throw std::runtime_error("Qwen4MoeModel::SaveCheckpoint: this model was loaded without ModelOptions::prompt_checkpoint");
+  }
+  if (pos_ == 0) throw std::runtime_error("Qwen4MoeModel::SaveCheckpoint: nothing has been fed yet");
+  if (!at_prefill_end_) {
+    throw std::runtime_error("Qwen4MoeModel::SaveCheckpoint: a decode step has run since the last prefill; checkpoint "
+                             "right after Prefill");
+  }
+  DrainNgram();
+  DropNgramPrefetch();
+  for (auto& st : stages_) st->SaveCheckpoint();
+  if (ngram_ids_) ckpt_ngram_ = ngram_ids_->Snapshot();
+  ckpt_pos_ = pos_;
+}
+
+void Qwen4MoeModel::RestoreCheckpoint() {
+  if (!prompt_checkpoint_) {
+    throw std::runtime_error("Qwen4MoeModel::RestoreCheckpoint: this model was loaded without ModelOptions::prompt_checkpoint");
+  }
+  if (ckpt_pos_ < 0) throw std::runtime_error("Qwen4MoeModel::RestoreCheckpoint: no checkpoint since Load()/Reset()");
+  DrainNgram();
+  DropNgramPrefetch();
+  for (auto& st : stages_) st->RestoreCheckpoint(ckpt_pos_);
+  if (ngram_ids_) ngram_ids_->Restore(ckpt_ngram_);
+  pos_ = ckpt_pos_;
+  at_prefill_end_ = true;  // the restored state IS a post-prefill state
+}
+
+void Qwen4MoeModel::SetCapture(Qwen4MoeCaptureFn fn) {
+  capture_active_ = static_cast<bool>(fn);
+  for (auto& st : stages_) st->SetCapture(fn);
+}
+
+std::vector<VramReport> Qwen4MoeModel::Vram() const {
+  std::vector<VramReport> out;
+  constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+  for (size_t s = 0; s < stages_.size(); ++s) {
+    VramReport r;
+    r.rank = static_cast<int>(s);
+    r.device = stages_[s]->Device();
+    Qwen4MoeDeviceScope dev(r.device);
+    size_t free_b = 0, total_b = 0;
+    R4DX_HIP_CHECK(hipMemGetInfo(&free_b, &total_b));
+    r.used_gib = static_cast<double>(total_b - free_b) / kGiB;
+    r.free_gib = static_cast<double>(free_b) / kGiB;
+    r.total_gib = static_cast<double>(total_b) / kGiB;
+    r.buffers_gib = static_cast<double>(core::DeviceBufferBytes(r.device)) / kGiB;
+    out.push_back(r);
+  }
+  return out;
+}
+
+void Qwen4MoeModel::TpWarmup() {
+  if (!IsTp()) throw std::logic_error("Qwen4MoeModel::TpWarmup: only a tensor-parallel rank (tp_world > 1) warms up");
+  if (opt_.max_ctx < WarmupPositions()) {
+    throw std::invalid_argument("Qwen4MoeModel::TpWarmup: max_ctx " + std::to_string(opt_.max_ctx) + " < " +
+                                std::to_string(WarmupPositions()) + " warm-up positions");
+  }
+  const auto ids = [&](int64_t n) {
+    std::vector<int32_t> v(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) v[static_cast<size_t>(i)] = static_cast<int32_t>((i * 7919 + 13) % cfg_.vocab_size);
+    return v;
+  };
+  Reset();
+  (void)Prefill(ids(kChunkRows));  // M = 256 chunk, sliced all-reduces, host-routed MoE shapes
+  Reset();
+  (void)Prefill(ids(64));
+  (void)DecodeStepGreedy(0);
+  kernels::SampleParams sp;  // temperature 1: summary path + merge
+  std::mt19937_64 rng(0x7e57);
+  (void)DecodeStepSampled(1, sp, rng);
+  (void)DecodeStep(2);  // full-row gather
+  if (MtpEnabled()) {
+    (void)DecodeStepMtpGreedy(3, opt_.mtp_draft_k);
+    (void)DecodeStepMtpSampled(4, opt_.mtp_draft_k, sp, rng);
+  }
+  Reset();
+}
+
+tp::SubmitBounder::Stats Qwen4MoeModel::TpSubmitStats() const { return stages_.front()->SubmitStats(); }
+
+}  // namespace r4dx::model

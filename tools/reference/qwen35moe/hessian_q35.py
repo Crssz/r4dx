@@ -1,5 +1,5 @@
 """`hessian_q35.py`: per-layer Hessian capture for qwen3_5_moe (Ornith-1.5-122B; the counterpart of
-tools/reference/qwen4exp/hessian_q4.py, docs/qwen35moe-plan.md M4).
+tools/reference/qwen4moe/hessian_q4.py, docs/qwen35moe-plan.md M4).
 
     D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen35moe\\hessian_q35.py capture --layer 3
         [--tokens E:\\models\\r4dx\\q35moe\\tokens_calib.json] [--root E:\\models\\r4dx\\q35moe] [--budget-seconds 840]
@@ -519,7 +519,7 @@ def finalize_layer(root: Path, layer: int, taps: LayerTaps, ref: Qwen35MoeStream
     atomic_json(out / "routing_counts.json", routing)
     from safetensors.torch import save_file
     save_file({"x": taps.probe.contiguous(), "n": torch.tensor([min(int(v), PROBE_ROWS) for v in taps.n_gu], dtype=torch.int32)},
-              str(out / f"L{layer:02d}.probe.safetensors"), metadata={"format": "r4dx-q4exp-probe", "layer": str(layer),
+              str(out / f"L{layer:02d}.probe.safetensors"), metadata={"format": "r4dx-q4moe-probe", "layer": str(layer),
                                                                        "rows": str(PROBE_ROWS), "k": str(taps.gu_k)})
     extra = {"tool": "tools/reference/qwen35moe/hessian_q35.py", "arch": "qwen3_5_moe", "layer": layer, "layer_type": lt,
              "model_dir": str(ref.model_dir),

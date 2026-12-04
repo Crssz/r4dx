@@ -1,7 +1,7 @@
 # qwen3_5_moe (Ornith-1.5-122B) trellis quantization tooling (docs/qwen35moe-plan.md M4)
 
 Takes the BF16 checkpoint `ornith-ai/Ornith-1.5-122B` (250 GB, 62 shards, fused 3-D expert tensors) to a trellis container that fits
-two 26 GiB cards: KB 3 / KB 4 chosen per (layer, class). It is `tools/quant2/qwen4exp/` ported to qwen3_5_moe; everything is per
+two 26 GiB cards: KB 3 / KB 4 chosen per (layer, class). It is `tools/quant2/qwen4moe/` ported to qwen3_5_moe; everything is per
 layer, resumable, and every GPU step is one bounded process under `tools\with_lock.ps1 -Name gpu`.
 
 ```
@@ -52,11 +52,11 @@ releases the lock and takes it again for the next slice.
   (peak VRAM 18.3 GiB, RSS 5.4 GiB) -> **~6.5 min per layer at 1M tokens, ~5 h for 48 layers**. The K3 oracle of the layer took **18.3 min**
   (8 chunks of 32 experts at ~125 s each, 1.70 M encoder tiles per chunk = 1.44 x the raw tile count, encoder 19 k tiles/s, 13.6 k end to
   end; one 840 s slice restart included) -> **~14.6 h per K, ~29 h for K 3 + 4**, serialized on one GPU under the lock, ~34 h with the
-  Hessians. The qwen4_exp runs had 23.7-28 k tiles/s on device 1; device 1 is faulted and device 0 also drives the display, so a healthy
+  Hessians. The qwen4_moe runs had 23.7-28 k tiles/s on device 1; device 1 is faulted and device 0 also drives the display, so a healthy
   device 1 should be faster. `pipeline.ps1` runs one GPU job at a time.* Byte model (`alloc_q35.py`): all-KB3 experts + KB4 projections = 44.4 GiB (k = 24, 22.0 / 22.4 GiB per card), all KB4 = 57.9 GiB
   (does not fit 2 x 26 GiB). So the mix has ~7.6 GiB of promotions to spend.
 
-## The pieces (differences from qwen4_exp)
+## The pieces (differences from qwen4_moe)
 
 **Hessians** (`hessian_q35.py capture`). Layer L alone runs over the corpus: `Qwen35MoeStreamingReference._build_layer(L)` (the fused expert
 tensors, 4.8 GB, live on the device for the layer), `ReferenceHooks.linear_input` on every linear. Taps, one Hessian per distinct input:
@@ -84,7 +84,7 @@ skipped by the converter (plan M6).
 ## Corpus caveat
 
 On this machine (2026-10-21) `corpus_q35.py build` finds only calib.txt, kv_calib_corpus/ and the repo code windows: **no WikiText-2, no
-corpus-v2 generated samples, no agent SFT parquet** (the old qwen4_exp `q4exp\` data is gone). Missing sources are skipped with a warning
+corpus-v2 generated samples, no agent SFT parquet** (the old qwen4_moe `q4moe\` data is gone). Missing sources are skipped with a warning
 and recorded in `tokens_calib.meta.json`; the resulting corpus is far below 1M tokens and has no agent / thinking traces. Before the real run:
 fetch the SFT parquet (`hf download ukisai/Qwen3.8-27B-multi-turn-agent-sft --repo-type dataset --local-dir <Root>\sft`), WikiText-2 raw, and
 ideally generate thinking-mode samples with Ornith itself (the model is meant to be used with thinking on).
@@ -342,7 +342,7 @@ Everything runs through the streaming reference, layer-major over many segments 
   model-turn tokens, english / thai / python / cpp, 4 raw 1024-token texts, one 10,261-token mix of them), `gate_q35.py prep|eval|attrib`.
   HF bf16 and HF fp32 ("truth") dumps from `ref_run.py logprobs --dtype bf16|fp32`; r4dx dumps from `r4dx_dump.ps1` (both cards, both locks,
   `tool_teacher_forced_logprobs.exe --layout trellis`: Prefill(1) + DecodeStep, 19.0 ms/row). Gate A and the noise-relative gate B as in
-  `tools/reference/qwen4exp/gate_eval.py`; noise N = KL(truth || stock HF bf16) on the same rows.
+  `tools/reference/qwen4moe/gate_eval.py`; noise N = KL(truth || stock HF bf16) on the same rows.
 * **Weight-only diagnostic**: `ref_run.py logprobs --mix <mix dir> [--mix-layers A-B] [--mix-match REGEX]` runs the HF bf16 stack with the trellis
   linears (all, or a layer range / name pattern) replaced by their reconstructions (`kl_mix.MixReader`), lm_head / router / shared expert
   stock. It separates what the bits cost from what the engine adds. (Attribute against the fp32 truth, not the stock bf16 dump: any change of

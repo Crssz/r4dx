@@ -293,6 +293,34 @@ bool LookupQwen35MoeLayerRule(const std::string& s, const ModelConfig& g, ShardR
   return true;
 }
 
+// qwen4_moe (Qwen4-35B-A3B, docs/qwen4moe-tp.md): qwen3_5_moe's table (GDN, gated attention, router, shared expert,
+// TP-split experts) plus the tensors on the residual stream, which every rank holds whole and computes identically:
+//   hc.{attn,mlp}.{norm,down,up,inject}        replicated (the 4-way hyper-connection mixers);
+//   ple.*                                      replicated (the PLE layer reads and writes the stream);
+//   attn.indexer.{qk,q_norm,k_norm}            replicated (both ranks select the same QSA blocks).
+bool LookupQwen4MoeLayerRule(const std::string& s, const ModelConfig& g, ShardRule* rule, LayerKind* kind) {
+  *kind = LayerKind::kAny;
+  if (StartsWith(s, "hc.attn.") || StartsWith(s, "hc.mlp.")) {
+    const std::string t = s.substr(s.find('.', 3) + 1);
+    if (t != "norm" && t != "down" && t != "up" && t != "inject") return false;
+    *rule = Replicate();
+    return true;
+  }
+  if (s == "ple.key_proj" || s == "ple.value_proj" || s == "ple.norm_key" || s == "ple.norm_query" ||
+      s == "ple.norm_conv" || s == "ple.conv1d") {
+    *rule = Replicate();
+    return true;
+  }
+  if (s == "attn.indexer.qk" || s == "attn.indexer.q_norm" || s == "attn.indexer.k_norm") {
+    *kind = LayerKind::kAttn;
+    *rule = Replicate();
+    return true;
+  }
+  // No plain pre-norms on this arch: the HC norms replace them.
+  if (s == "input_layernorm" || s == "post_attention_layernorm") return false;
+  return LookupQwen35MoeLayerRule(s, g, rule, kind);
+}
+
 void CheckWorldRank(const char* fn, int world, int rank) {
   if (world < 1 || rank < 0 || rank >= world) {
     Fail(std::string(fn) + ": need world >= 1 and 0 <= rank < world, got world " +
@@ -430,8 +458,10 @@ ShardRule RuleFor(const std::string& base, const ModelConfig& global) {
       return rule;
     }
     LayerKind kind;
-    const bool known = global.arch == Arch::kQwen35Moe ? LookupQwen35MoeLayerRule(base.substr(q + 1), global, &rule, &kind)
-                                                       : LookupLayerRule(base.substr(q + 1), global, &rule, &kind);
+    const std::string suffix = base.substr(q + 1);
+    const bool known = global.arch == Arch::kQwen35Moe  ? LookupQwen35MoeLayerRule(suffix, global, &rule, &kind)
+                       : global.arch == Arch::kQwen4Moe ? LookupQwen4MoeLayerRule(suffix, global, &rule, &kind)
+                                                        : LookupLayerRule(suffix, global, &rule, &kind);
     if (!known) unknown();
     const bool gdn_layer = global.IsGdnLayer(layer);
     if ((kind == LayerKind::kGdn && !gdn_layer) || (kind == LayerKind::kAttn && gdn_layer)) {
@@ -446,6 +476,29 @@ ShardRule RuleFor(const std::string& base, const ModelConfig& global) {
   if (global.arch == Arch::kLfm2Moe && (StartsWith(base, "mtp.") || StartsWith(base, "rotation."))) unknown();
   // qwen3_5_moe has no MTP head (ToModelConfig: mtp_num_hidden_layers 0) and no quant2 rotation either.
   if (global.arch == Arch::kQwen35Moe && (StartsWith(base, "mtp.") || StartsWith(base, "rotation."))) unknown();
+  // qwen4_moe: optional MTP head (`--mtp on`, M3-A: one full-attention QSA + MoE layer plus replicated norms,
+  // fc_embedding/fc_hidden, and hc_final); no quant2 rotation, no final_norm (the final hyper-connection mixer
+  // replaces it), no dflash drafter.
+  if (global.arch == Arch::kQwen4Moe) {
+    if (StartsWith(base, "rotation.") || StartsWith(base, "dflash.") || base == "text.final_norm") unknown();
+    if (base == "text.hc_final.norm" || base == "text.hc_final.down" || base == "text.hc_final.up") return Replicate();
+    if (StartsWith(base, "mtp.")) {
+      const std::string s = base.substr(4);
+      if (s == "pre_fc_norm_embedding" || s == "pre_fc_norm_hidden" || s == "fc_embedding" || s == "fc_hidden" ||
+          s == "hc_final.norm" || s == "hc_final.down" || s == "hc_final.up") {
+        return Replicate();
+      }
+      if (StartsWith(s, "layers.0.")) {
+        const std::string sub = s.substr(sizeof("layers.0.") - 1);
+        if (StartsWith(sub, "ple.")) unknown();
+        ShardRule rule;
+        LayerKind kind;
+        if (!LookupQwen4MoeLayerRule(sub, global, &rule, &kind) || kind == LayerKind::kGdn) unknown();
+        return rule;
+      }
+      unknown();
+    }
+  }
   // Neither has the dense Llama; nor vision / dflash prefixes (no tower, no drafter yet).
   if (global.arch == Arch::kLlama && (StartsWith(base, "mtp.") || StartsWith(base, "rotation.") ||
                                       StartsWith(base, "vision.") || StartsWith(base, "dflash.")))

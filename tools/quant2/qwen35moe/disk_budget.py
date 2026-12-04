@@ -24,7 +24,7 @@ from qwen35moe.arch import Qwen35MoeArch  # noqa: E402
 GIB = 2**30
 TILES_PER_S = 12_800.0       # END-TO-END rate, MEASURED 2026-10-21 on layer 0 of the real 4-layer slice (HIP device 0, the display GPU, cohort 32,
                              # KB 3): 13.98 M encoder tiles in 18.3 min with one 840 s slice restart (a 32-expert chunk: 1.70 M tiles in ~125 s;
-                             # the encoder alone ran 19 k tiles/s). The qwen4_exp runs on device 1 had 23.7 k (KB 3) - 28 k (KB 4) tiles/s.
+                             # the encoder alone ran 19 k tiles/s). The qwen4_moe runs on device 1 had 23.7 k (KB 3) - 28 k (KB 4) tiles/s.
 WORK_PER_TILE = 1.44         # encoder tiles (LDLQ pass + global-scale search) per raw tile: 53 k per expert vs 36.9 k raw
 HESS_S_PER_MTOK = 380.0      # Hessian pass of one layer, MEASURED: 105,694 tokens in 40 s forward + 5 s finalize (device 0, peak VRAM 18.3 GiB, RSS 5.4 GiB)
 

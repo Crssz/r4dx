@@ -569,7 +569,7 @@ void TestGemmaShapes(std::mt19937_64& rng) {
   std::printf("  gemma shapes: %d (K, N, KB, tuning) cases, every k, bit-exact\n", cases);
 }
 
-// KB = 3 (docs/trellis-kernel.md "KB = 3"; the trellis rate of qwen4_exp's experts): everything the
+// KB = 3 (docs/trellis-kernel.md "KB = 3"; the trellis rate of qwen4_moe's experts): everything the
 // KB = 4 and 5 cases above hold, at the new rate, after them so their random draws are unchanged.
 //   - reconstruct and the CPU decode on random words;
 //   - every instantiated (NP, U, MT) x NT x {unsplit, split}, K = 1024 and K = 1152;
@@ -577,7 +577,7 @@ void TestGemmaShapes(std::mt19937_64& rng) {
 //   - the shapes the arch uses: every k of each, at the decode fallback tuning (the M <= 16 split
 //     rule of linear.cpp's FallbackTuning) and the M > 16 unsplit MT 4 one; gate_up is a 2-part
 //     linear (n_split = 640).
-void TestQwen4ExpShapesKb3(std::mt19937_64& rng) {
+void TestQwen4MoeShapesKb3(std::mt19937_64& rng) {
   const struct { int K, N, n_split; const char* name; } shapes[] = {
       {2560, 1280, 640, "expert gate_up"}, {640, 2560, 0, "expert down"}, {2560, 12288, 0, "attn.qg"},
       {2560, 10240, 0, "gdn.qkv"},         {2560, 6144, 0, "gdn.z / attn.o in"}, {6144, 2560, 0, "out_proj / o"},
@@ -596,12 +596,12 @@ void TestQwen4ExpShapesKb3(std::mt19937_64& rng) {
     const Tuning decode{4, 2, 1, 1, skg, 2, 1}, prefill{4, 2, 4, 1, 1, 2, 0};
     for (const Tuning& t : {decode, prefill}) {
       FullCoverage(g, t, s.n_split != 0, s.n_split != 0 ? s.n_split : s.N,
-                   std::string("qwen4exp ") + s.name + " K=" + std::to_string(s.K) +
+                   std::string("qwen4moe ") + s.name + " K=" + std::to_string(s.K) +
                        " N=" + std::to_string(s.N) + " KB=3");
       ++cases;
     }
   }
-  std::printf("  qwen4exp shapes KB=3: %d (shape, tuning) cases, every k, bit-exact\n", cases);
+  std::printf("  qwen4moe shapes KB=3: %d (shape, tuning) cases, every k, bit-exact\n", cases);
 }
 
 void TestKb3(std::mt19937_64& rng) {
@@ -609,7 +609,7 @@ void TestKb3(std::mt19937_64& rng) {
   TestRawFullCoverageKb(rng, 3);
   TestRawSweep(rng, 3);
   TestRawOrder(rng, 3);
-  TestQwen4ExpShapesKb3(rng);
+  TestQwen4MoeShapesKb3(rng);
 }
 
 }  // namespace

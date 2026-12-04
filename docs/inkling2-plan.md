@@ -67,7 +67,7 @@ The installed reference venv (`D:\venvs\r4dx-gemma-ref`, transformers 5.18.0) pr
 | `qwen3_5_moe` (Ornith) | 128+-expert top-8 MoE, grouped MoE decode infra | GDN + RoPE, softmax router, shared expert |
 | `gemma4_unified` | sliding + full layer mix, logit softcap | RoPE, sandwich norms, dense GeGLU |
 | `llama` (Nanbeige) | GQA h128 attention units, w8a16 TP path | dense, RoPE |
-| `qwen4_exp` | hyper-connection-like multi-stream residual, 512-expert MoE | GDN/QSA, different residual math |
+| `qwen4_moe` | hyper-connection-like multi-stream residual, 512-expert MoE | GDN/QSA, different residual math |
 
 Verdict: **new `Arch::kInkling2Loop`**, side model like LFM2/Nanbeige (`Inkling2Model`, `Inkling2LocalTextModel`; TP facade
 only if decision D2 asks for it). The pieces that carry over are copy-adapt, not shared classes: the LFM2 sigmoid-router and

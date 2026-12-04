@@ -1,5 +1,5 @@
 // r4dx::model::Qwen35MoeModel -- the qwen3_5_moe (Ornith-1.5-122B) forward pass over one or two devices
-// (docs/qwen35moe-plan.md M3), organised exactly like Qwen4ExpModel (qwen4exp_model.h).
+// (docs/qwen35moe-plan.md M3), organised exactly like Qwen4MoeModel (qwen4moe_model.h).
 //
 // Two Qwen35MoeStage objects (qwen35moe_stage.h): stage 0 holds layers [0, k) -- the host embedding gather is driven from
 // here -- and stage 1 layers [k, L), the final norm and the lm_head. k comes from the loader's ChooseSplit (bytes balanced
@@ -63,7 +63,7 @@ struct Qwen35MoeModelOptions {
   // The layer boundary k of a two-stage run. 0 = R4DX_Q35_SPLIT, else ChooseSplit when the devices differ, else no split
   // (one stage). A non-zero split with equal devices runs two stages on one device (tests).
   int64_t split = 0;
-  int64_t weight_cap_bytes = kQwen4ExpDefaultWeightCapBytes;  // ChooseSplit's per-card cap
+  int64_t weight_cap_bytes = kQwen4MoeDefaultWeightCapBytes;  // ChooseSplit's per-card cap
   // GDN layers prefill through the recurrent decode kernels, one token at a time, instead of the chunked scan (the slow
   // reference path). Also on when R4DX_Q35_GDN_PREFILL=recurrent.
   bool gdn_prefill_recurrent = false;

@@ -75,7 +75,8 @@
 #include <stdexcept>
 #include <string>
 
-#define R4D_GEMM_W4_MAX_M 64
+#define R4D_GEMM_W4_MAX_M 64         // the M-band this kernel was tuned for (r4d_gemm_w4a16_nt_m64_max_m)
+#define R4D_GEMM_W4_LAUNCH_MAX_M 1024  // what one launch accepts: the kernel is row-independent (grid.y covers M), so a prefill chunk may be wide
 #ifndef R4D_GEMM_W4_GROUP
 #define R4D_GEMM_W4_GROUP 64         // build default K per (scale, zero) pair: what the ungrouped
 #endif                               // entry point and _group() serve
@@ -366,8 +367,8 @@ static void r4d_gemm_w4a16_nt_m64_launch(int64_t a, int64_t wq, int64_t wsz, int
                                          int K, int N, int WV, int SK, int MB, int NPW, int NT,
                                          int64_t stream) {
   constexpr int kdiv = G > R4D_GEMM_W4_KPB ? G : R4D_GEMM_W4_KPB;
-  if (M < 1 || M > R4D_GEMM_W4_MAX_M)
-    throw std::runtime_error("r4d gemm_w4a16_nt_m64: M must be 1..64");
+  if (M < 1 || M > R4D_GEMM_W4_LAUNCH_MAX_M)
+    throw std::runtime_error("r4d gemm_w4a16_nt_m64: M must be 1..1024");
   if (N % 16) throw std::runtime_error("r4d gemm_w4a16_nt_m64: N must be a multiple of 16");
   if (K % (SK * kdiv))
     throw std::runtime_error("r4d gemm_w4a16_nt_m64: K must be divisible by SK*" +

@@ -65,3 +65,8 @@ q4moe_add_test(test_model_q4moe_split MODEL GPU TWO_DEVICES)
 q4moe_add_test(test_q4moe_grouped_synth MODEL GPU SINGLE_DEVICE)
 q4moe_add_test(test_gpu_q4moe MODEL GPU SINGLE_DEVICE)
 target_sources(test_gpu_q4moe PRIVATE test_q4moe_e2e.cpp)
+
+# TP=1 vs TP=2 layer-by-layer capture and logit parity tool (not a ctest: runs full container on GPU).
+add_executable(tool_q4moe_tp_parity tool_q4moe_tp_parity.cpp)
+target_include_directories(tool_q4moe_tp_parity PRIVATE ${CMAKE_SOURCE_DIR}/third_party)
+target_link_libraries(tool_q4moe_tp_parity PRIVATE r4dx_model r4dx_model_qwen4moe_kernels r4dx_core r4d_core)

@@ -16,6 +16,7 @@
 // A/B the prefill MoE path with R4DX_Q4_PREFILL_HOST_MOE=1 (old host-routed experts).
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -57,6 +58,8 @@ struct Args {
   int32_t id_hi = 150000;
   std::string tokens_json;
   std::string json_out;
+  std::string dump_logits;     // float32 [segments][vocab]: the logits at the end of every segment
+  std::string compare_logits;  // a --dump-logits file of the same prompt/segments: per-segment KL(base || this), top-1
 };
 
 [[noreturn]] void Usage(const std::string& why) {
@@ -64,7 +67,7 @@ struct Args {
                               "\nusage: tool_q4moe_prefill_bench [--container PATH] [--tokens N] [--segment N] [--tp 1|2] "
                               "[--decode N] [--warmup 0|1] [--warmup-tokens N] [--max-ctx N] [--seed N] [--id-lo N] "
                               "[--id-hi N] [--tokens-json PATH] [--json OUT] [--tp-ar-nb-large N] "
-                              "[--tp-submit-layers N] [--tp-max-inflight N]");
+                              "[--tp-submit-layers N] [--tp-max-inflight N] [--dump-logits OUT] [--compare-logits BASE]");
 }
 
 Args ParseArgs(int argc, char** argv) {
@@ -92,6 +95,8 @@ Args ParseArgs(int argc, char** argv) {
     else if (k == "--id-hi") a.id_hi = std::stoi(next());
     else if (k == "--tokens-json") a.tokens_json = next();
     else if (k == "--json") a.json_out = next();
+    else if (k == "--dump-logits") a.dump_logits = next();
+    else if (k == "--compare-logits") a.compare_logits = next();
     else if (k == "-h" || k == "--help") Usage("help");
     else Usage("unknown flag: " + k);
   }
@@ -181,12 +186,14 @@ int main(int argc, char** argv) {
     std::printf("|---:|---:|---:|---:|---:|---:|\n");
     double total_s = 0;
     std::vector<float> logits;
+    std::vector<float> all_logits;  // every segment's last-position logits, for --dump-logits / --compare-logits
     for (int64_t p0 = 0; p0 < a.tokens; p0 += a.segment) {
       const int64_t p1 = std::min(a.tokens, p0 + a.segment);
       const std::vector<int32_t> seg(prompt.begin() + p0, prompt.begin() + p1);
       const auto t0 = Clock::now();
       logits = m->Prefill(seg);
       const double s = Sec(t0);
+      all_logits.insert(all_logits.end(), logits.begin(), logits.end());
       total_s += s;
       const double rate = static_cast<double>(p1 - p0) / s, cum_rate = static_cast<double>(p1) / total_s;
       std::printf("| %lld | %lld | %.3f | %.1f | %.2f | %.1f |\n", static_cast<long long>(p0), static_cast<long long>(p1),
@@ -208,6 +215,46 @@ int main(int argc, char** argv) {
       for (int i = 0; i < 4; ++i) hash = (hash ^ ((u >> (8 * i)) & 0xFF)) * 1099511628211ull;
     }
     std::printf("[bench] logits fnv1a %016llx\n", static_cast<unsigned long long>(hash));
+    if (!a.dump_logits.empty()) {
+      std::ofstream(a.dump_logits, std::ios::binary)
+          .write(reinterpret_cast<const char*>(all_logits.data()), static_cast<std::streamsize>(all_logits.size() * 4));
+      std::printf("[bench] wrote %zu segment logits to %s\n", all_logits.size() / logits.size(), a.dump_logits.c_str());
+    }
+    if (!a.compare_logits.empty()) {
+      std::ifstream f(a.compare_logits, std::ios::binary | std::ios::ate);
+      if (!f) throw std::runtime_error("cannot open " + a.compare_logits);
+      const size_t bytes = static_cast<size_t>(f.tellg());
+      if (bytes != all_logits.size() * 4) {
+        throw std::runtime_error(a.compare_logits + " holds " + std::to_string(bytes) + " bytes, this run has " +
+                                 std::to_string(all_logits.size() * 4) + " (same --tokens/--segment/--seed?)");
+      }
+      std::vector<float> base(all_logits.size());
+      f.seekg(0);
+      f.read(reinterpret_cast<char*>(base.data()), static_cast<std::streamsize>(bytes));
+      const size_t V = logits.size(), nseg = all_logits.size() / V;
+      double kl_max = 0, kl_sum = 0, diff_max = 0;
+      size_t top1_same = 0;
+      for (size_t sgi = 0; sgi < nseg; ++sgi) {
+        const float* p = base.data() + sgi * V;
+        const float* q = all_logits.data() + sgi * V;
+        double mp = -1e30, mq = -1e30;
+        for (size_t v = 0; v < V; ++v) { mp = std::max<double>(mp, p[v]); mq = std::max<double>(mq, q[v]); }
+        double zp = 0, zq = 0;
+        for (size_t v = 0; v < V; ++v) { zp += std::exp(p[v] - mp); zq += std::exp(q[v] - mq); }
+        const double lzp = std::log(zp) + mp, lzq = std::log(zq) + mq;
+        double kl = 0;
+        for (size_t v = 0; v < V; ++v) {
+          const double lp = p[v] - lzp, lq = q[v] - lzq;
+          kl += std::exp(lp) * (lp - lq);
+          diff_max = std::max(diff_max, std::fabs(static_cast<double>(p[v]) - q[v]));
+        }
+        kl_max = std::max(kl_max, kl);
+        kl_sum += kl;
+        if (std::max_element(p, p + V) - p == std::max_element(q, q + V) - q) ++top1_same;
+      }
+      std::printf("[bench] vs %s: %zu segments, KL mean %.3e max %.3e, top-1 same %zu/%zu, max |dlogit| %.4f\n",
+                  a.compare_logits.c_str(), nseg, kl_sum / nseg, kl_max, top1_same, nseg, diff_max);
+    }
 
     double decode_s = 0;
     if (a.decode > 0) {

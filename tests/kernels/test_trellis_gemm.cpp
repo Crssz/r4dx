@@ -627,7 +627,7 @@ void TestPrefillRows(std::mt19937_64& rng) {
 }
 
 // ---- determinism --------------------------------------------------------------------------------------
-void TestDeterminism(std::mt19937_64& rng, std::vector<int> kbs = {4, 5}, bool qwen4exp = false) {
+void TestDeterminism(std::mt19937_64& rng, std::vector<int> kbs = {4, 5}, bool qwen4moe = false) {
   struct Case {
     const char* label;
     int N, K;
@@ -644,7 +644,7 @@ void TestDeterminism(std::mt19937_64& rng, std::vector<int> kbs = {4, 5}, bool q
       {"g.k_full", 512, 3840, {Fallback(512, 3840, 8), {1, 1, 1, 1, 8, 2, 1}}},
       {"g.down", 3840, 15360, {Fallback(3840, 15360), {1, 4, 1, 1, 2, 4, 1}}},
   };
-  if (qwen4exp)   // qwen4_exp's expert linears (gate_up as one N = 1280 weight) and its attention k / v
+  if (qwen4moe)   // qwen4_moe's expert linears (gate_up as one N = 1280 weight) and its attention k / v
     cases = {{"q4.gate_up", 1280, 2560, {Fallback(1280, 2560), {1, 4, 1, 1, 4, 2, 1}}},
              {"q4.down", 2560, 640, {Fallback(2560, 640), {1, 2, 1, 1, 2, 2, 1}}},
              {"q4.k/v", 512, 2560, {Fallback(512, 2560, 8), {1, 2, 1, 1, 8, 2, 1}}}};
@@ -831,7 +831,7 @@ int main() {
   TestPrefillRows(rng);
   TestDeterminism(rng);
 
-  // KB = 3 (qwen4_exp's expert rate), after every KB 4 / 5 case so their random draws are unchanged.
+  // KB = 3 (qwen4_moe's expert rate), after every KB 4 / 5 case so their random draws are unchanged.
   TestAccuracyAt(rng, 5120, 1024, 120, {3});
   TestAccuracyAt(rng, 2560, 1280, 40, {3});    // expert gate_up as one two-part weight (n_split 640)
   TestAccuracyAt(rng, 640, 2560, 20, {3});     // expert down

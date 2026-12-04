@@ -564,7 +564,7 @@ int RunMain(int argc, char** argv) {
     const r4dx::server::ModelDialect& dialect =
         r4dx::server::DialectFor(r4dx::server::ResolveDialectKindForArch(
             requested_dialect, args.tokenizer_dir_given ? args.tokenizer_dir : std::string(),
-            r4dx::model::ArchName(container_arch)));
+            r4dx::model::ContainerModelArchName(args.model_path)));
     {
         const nlohmann::json meta = r4dx::model::ReadContainerMetadata(args.model_path);
         if (meta.is_object()) {
@@ -576,11 +576,11 @@ int RunMain(int argc, char** argv) {
             }
         }
     }
-    // qwen4_exp (docs/qwen4exp.md): refuse what it cannot serve with the precise message, before
+    // qwen4_moe (docs/qwen4moe.md): refuse what it cannot serve with the precise message, before
     // any model load.
-    if (container_arch == r4dx::model::Arch::kQwen4Exp) {
-        const std::string err = r4dx::server::CheckQwen4ExpFlags(
-            r4dx::server::MakeQwen4ExpFlags(args.tp, args.pp, args.mtp, !args.dflash.empty(),
+    if (container_arch == r4dx::model::Arch::kQwen4Moe) {
+        const std::string err = r4dx::server::CheckQwen4MoeFlags(
+            r4dx::server::MakeQwen4MoeFlags(args.tp, args.pp, args.mtp, !args.dflash.empty(),
                                             args.vision == "on", !args.image_paths.empty()));
         if (!err.empty()) {
             std::fprintf(stderr, "error: %s\n", err.c_str());
@@ -723,7 +723,7 @@ int RunMain(int argc, char** argv) {
     }
     r4dx::ChatJson extra_context = r4dx::ChatJson::object();
     extra_context["enable_thinking"] = args.thinking;
-    if (container_arch == r4dx::model::Arch::kQwen4Exp)
+    if (container_arch == r4dx::model::Arch::kQwen4Moe)
         extra_context["preserve_thinking"] = true;
     std::vector<int32_t> fed_tokens;  // everything already committed to model's KV/GDN state
 
@@ -841,7 +841,7 @@ int RunMain(int argc, char** argv) {
             // which Windows pages out (decode fell from ~90 to ~18 tok/s). Reset() drops the
             // per-sequence state (conv state, positions) and keeps the weights.
             if (args.tp == 1 && dynamic_cast<r4dx::model::PpModel*>(model.get()) == nullptr &&
-                !container_is_lfm2 && container_arch != r4dx::model::Arch::kQwen4Exp &&
+                !container_is_lfm2 && container_arch != r4dx::model::Arch::kQwen4Moe &&
                 container_arch != r4dx::model::Arch::kQwen35Moe &&
                 container_arch != r4dx::model::Arch::kLlama &&
                 container_arch != r4dx::model::Arch::kInkling2Loop &&
@@ -849,7 +849,7 @@ int RunMain(int argc, char** argv) {
                 model = r4dx::model::LoadTextModel(opts, tpo, ppo);
             } else {
                 // docs/tp.md 2.8: a second full TP load would need twice the VRAM; Reset() drops
-                // the same per-sequence state without touching a weight. qwen4_exp's 50+ GB
+                // the same per-sequence state without touching a weight. qwen4_moe's 50+ GB
                 // container is never reloaded either.
                 model->Reset();
             }
@@ -896,8 +896,8 @@ int RunMain(int argc, char** argv) {
         fed_tokens = full_tokens;
         fed_tokens.insert(fed_tokens.end(), r.committed_tokens.begin(), r.committed_tokens.end());
         r4dx::ChatJson asst_msg = {{"role", "assistant"}, {"content", r.generated_text}};
-        if (container_arch == r4dx::model::Arch::kQwen4Exp) {
-            // qwen4_exp's template wants the thinking block as reasoning_content, not inline in
+        if (container_arch == r4dx::model::Arch::kQwen4Moe) {
+            // qwen4_moe's template wants the thinking block as reasoning_content, not inline in
             // content
             std::string reasoning_content;
             std::string content = r.generated_text;

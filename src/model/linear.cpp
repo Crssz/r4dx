@@ -173,7 +173,7 @@ LinearTuning FallbackTuning(Layout layout, int64_t N, int64_t K, int64_t M, int 
   }
   const int w4a16_group = variant;
   // SK = 4 wherever K % 256 == 0 (every Qwen and Gemma shape: their picks are unchanged); a K that is
-  // only a whole number of 128 / 64-K blocks (qwen4_exp's expert down, K = 640) takes SK = 2 / 1, the
+  // only a whole number of 128 / 64-K blocks (qwen4_moe's expert down, K = 640) takes SK = 2 / 1, the
   // largest split the kernels' K % (SK * 64) rule allows. Anything else still throws.
   if (K <= 0 || K % 64 != 0) {
     throw std::runtime_error("r4dx::model::PickTuning: K=" + std::to_string(K) +

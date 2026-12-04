@@ -6,10 +6,10 @@
 //                                  h  = h' + moe(rmsnorm(h', post_attention_layernorm))   moe = 256-expert top-8 + shared expert
 //                  -> rmsnorm(final_norm) -> lm_head
 //
-// The mixers are the ones the Qwen3.5 27B runs: GDN is Qwen4ExpGdn (silu gate; the same libr4d kernels, the span-safe chunked
+// The mixers are the ones the Qwen3.5 27B runs: GDN is Qwen4MoeGdn (silu gate; the same libr4d kernels, the span-safe chunked
 // scan) and full attention is attention::AttentionLayer (fp8 paged KV, partial mrope), both with their residual add; the MoE
-// is qwen4exp::MoeBlockBase (host-routed). Like Qwen4ExpStage this file includes NO weight-owning header
-// (qwen4exp_weights.h): the stage (kernel side) and the model (container side) meet at these plain pointer structs.
+// is qwen4moe::MoeBlockBase (host-routed). Like Qwen4MoeStage this file includes NO weight-owning header
+// (qwen4moe_weights.h): the stage (kernel side) and the model (container side) meet at these plain pointer structs.
 //
 // Every public method makes the stage's device the calling thread's device for its duration (and restores the previous
 // one). Single sequence. A chunk is T <= 64 rows, or a multiple of 64 up to 256 rows (the attention layer's sliced path).
@@ -32,7 +32,7 @@
 
 #include "qwen35moe_config.h"
 #include "qwen35moe_grouped_decode.h"
-#include "qwen4exp_gdn.h"
+#include "qwen4moe_gdn.h"
 #include "quant_linear.h"
 #include "r4dx/core/tp_comm.hpp"
 #include "r4dx/kernels/summary_sampler.hpp"
@@ -82,7 +82,7 @@ struct Qwen35MoeLayerRefs {
   bool full_attention = false;
   const uint16_t* input_layernorm = nullptr;           // bf16 [hidden], raw (the kernels apply 1 + w)
   const uint16_t* post_attention_layernorm = nullptr;  // bf16 [hidden]
-  Qwen4ExpGdnRefs gdn;       // !full_attention
+  Qwen4MoeGdnRefs gdn;       // !full_attention
   Qwen35MoeAttnRefs attn;    // full_attention
   Qwen35MoeMoeRefs moe;
 };
@@ -148,7 +148,7 @@ struct Qwen35MoeChunk {
   // false + verify: a speculative verify window (rows 1..spec_window): the rows are logged, committed by CommitVerified afterwards.
   bool verify = false;
   // GDN layers of a prefill chunk take the recurrent decode kernels token by token instead of the chunked scan
-  // (Qwen4ExpGdnCall::prefill_recurrent): the slow reference path. Ignored for a decode step.
+  // (Qwen4MoeGdnCall::prefill_recurrent): the slow reference path. Ignored for a decode step.
   bool gdn_prefill_recurrent = false;
   // Vision (docs/qwen35moe-vision.md): HOST int32 [3, rows] (the t row, then h, then w) of this chunk's 3-axis mrope ROPE positions,
   // which a conversation that has seen an image makes differ from the KV positions (first_pos + t). Null = text only: the attention

@@ -1,5 +1,5 @@
 // Qwen35GroupedMoeDecode at the REAL expert count (256 experts, top-8, hidden 3072, expert width 1024) on synthetic trellis
-// weights, against the host-routed MoE (qwen4exp::MoeBlockBase with per-expert ApplyLinear), plus the per-layer decode benchmark.
+// weights, against the host-routed MoE (qwen4moe::MoeBlockBase with per-expert ApplyLinear), plus the per-layer decode benchmark.
 //
 // The weights are random trellis words (any bit pattern decodes to some value), random +-1 input signs and small positive output
 // scales: they test indexing, split-group tickets and rounding at 256 experts and give the achieved bandwidth, not accuracy.
@@ -34,9 +34,9 @@
 #include "r4dx/core/error.hpp"
 #include "r4dx/core/r4d.hpp"
 #include "r4dx/core/stream.hpp"
-#include "r4dx/model/qwen4exp/hc_bf16_gemm.h"
-#include "r4dx/model/qwen4exp/moe_block.h"
-#include "r4dx/model/qwen4exp/moe_trellis_grouped.h"
+#include "r4dx/model/qwen4moe/hc_bf16_gemm.h"
+#include "r4dx/model/qwen4moe/moe_block.h"
+#include "r4dx/model/qwen4moe/moe_trellis_grouped.h"
 
 using namespace r4dx;
 using namespace r4dx::model;
@@ -225,8 +225,8 @@ int RunTest() {
   }
   const int iters = std::max(10, EnvInt("R4DX_Q35_BENCH_ITERS", 400));
   {
-    const int gu_skg = EnvInt("R4DX_Q35_GU_SKG", qwen4exp::kGroupedQ35GuSkg), dn_skg = EnvInt("R4DX_Q35_DOWN_SKG", qwen4exp::kGroupedQ35DownSkg);
-    if (qwen4exp::GroupedQ35SetSplits(gu_skg, dn_skg) != hipSuccess) {
+    const int gu_skg = EnvInt("R4DX_Q35_GU_SKG", qwen4moe::kGroupedQ35GuSkg), dn_skg = EnvInt("R4DX_Q35_DOWN_SKG", qwen4moe::kGroupedQ35DownSkg);
+    if (qwen4moe::GroupedQ35SetSplits(gu_skg, dn_skg) != hipSuccess) {
       std::fprintf(stderr, "unsupported split-group counts %d / %d\n", gu_skg, dn_skg);
       return 2;
     }
@@ -274,15 +274,15 @@ int RunTest() {
   // ---- correctness against the host-routed MoE (layer 0) ------------------------------------------------------------------
   {
     HostViews hv = MakeViews(L[0]);
-    qwen4exp::MoeConfig mc;
+    qwen4moe::MoeConfig mc;
     mc.hidden = kH;
     mc.experts = kE;
     mc.top_k = kTopK;
     mc.inter = kI;
     mc.shared_inter = kI;
     mc.norm_topk = true;
-    qwen4exp::MoeBlockBase host(mc, 1);
-    qwen4exp::MoeWeights mw;
+    qwen4moe::MoeBlockBase host(mc, 1);
+    qwen4moe::MoeWeights mw;
     mw.router = &L[0].router;
     mw.shared_gate_proj = &L[0].sgate_proj;
     mw.shared_up_proj = &L[0].sup_proj;
@@ -292,10 +292,10 @@ int RunTest() {
     expert_arena.Reserve(size_t{96} << 20);
     core::Arena block_arena;
     block_arena.Reserve(size_t{256} << 20);
-    const qwen4exp::ExpertLinearFn fn = [&](int e, qwen4exp::ExpertLinear which, const uint16_t* xin, int64_t rows, uint16_t* y,
+    const qwen4moe::ExpertLinearFn fn = [&](int e, qwen4moe::ExpertLinear which, const uint16_t* xin, int64_t rows, uint16_t* y,
                                             core::Arena&) {
       expert_arena.Reset();
-      ApplyLinear(s, expert_arena, which == qwen4exp::ExpertLinear::kGateUp ? hv.gu[static_cast<size_t>(e)] : hv.dn[static_cast<size_t>(e)],
+      ApplyLinear(s, expert_arena, which == qwen4moe::ExpertLinear::kGateUp ? hv.gu[static_cast<size_t>(e)] : hv.dn[static_cast<size_t>(e)],
                   xin, y, rows);
     };
     std::set<int> used;
@@ -360,7 +360,7 @@ int RunTest() {
     // ---- the M-row grouped MoE (a verify window) against the host-routed MoE, 2..16 rows ---------------------------------------
     {
       Qwen35GroupedMoeDecode moe_r(kE, kTopK, /*norm_topk=*/true, 16);
-      qwen4exp::MoeBlockBase host16(mc, 16);
+      qwen4moe::MoeBlockBase host16(mc, 16);
       core::DeviceBuffer<uint16_t> yg(16 * kH), yh(16 * kH), y1(kH);
       std::vector<uint16_t> ga(16 * kH), ha(16 * kH), oa(kH);
       const int skg_cfgs[][2] = {{4, 4}, {1, 1}, {2, 2}, {1, 2}};
@@ -424,13 +424,13 @@ int RunTest() {
           int j = 0;
           for (int e : pick) ids[static_cast<size_t>(t * kTopK + j++)] = e;
         }
-        core::DeviceBuffer<int32_t> d_ids(ids.size()), d_plan(qwen4exp::kMoePlanInts), d_counts(kE);
+        core::DeviceBuffer<int32_t> d_ids(ids.size()), d_plan(qwen4moe::kMoePlanInts), d_counts(kE);
         d_ids.CopyFromHost(ids);
         d_plan.Zero();
         R4DX_HIP_CHECK(hipStreamSynchronize(nullptr));  // the memset runs on the null stream, which does not order against the stream below
-        R4DX_HIP_CHECK(qwen4exp::GroupedMoePlanLarge(d_ids.data(), d_plan.data(), d_counts.data(), rows, kTopK, kE, s));
+        R4DX_HIP_CHECK(qwen4moe::GroupedMoePlanLarge(d_ids.data(), d_plan.data(), d_counts.data(), rows, kTopK, kE, s));
         R4DX_HIP_CHECK(hipStreamSynchronize(s));
-        std::vector<int32_t> plan(static_cast<size_t>(qwen4exp::kMoePlanInts));
+        std::vector<int32_t> plan(static_cast<size_t>(qwen4moe::kMoePlanInts));
         d_plan.CopyToHost(plan.data(), plan.size());
         // CPU reference: pairs sorted by (expert, source slot), groups of <= 16 per expert in expert order
         std::vector<int> order(static_cast<size_t>(n));
@@ -439,11 +439,11 @@ int RunTest() {
         bool ok = true;
         for (int r = 0; r < n && ok; ++r) {
           const int p = order[static_cast<size_t>(r)];
-          ok = plan[static_cast<size_t>(qwen4exp::kMoePlanPairExpert + r)] == ids[static_cast<size_t>(p)] &&
-               plan[static_cast<size_t>(qwen4exp::kMoePlanPairToken + r)] == p / kTopK && plan[static_cast<size_t>(qwen4exp::kMoePlanPosOfSrc + p)] == r;
+          ok = plan[static_cast<size_t>(qwen4moe::kMoePlanPairExpert + r)] == ids[static_cast<size_t>(p)] &&
+               plan[static_cast<size_t>(qwen4moe::kMoePlanPairToken + r)] == p / kTopK && plan[static_cast<size_t>(qwen4moe::kMoePlanPosOfSrc + p)] == r;
           if (!ok) {
-            std::printf("   first mismatch at sorted pair %d (source %d): expert %d/%d token %d/%d pos_of_src %d (want %d)\n", r, p, plan[static_cast<size_t>(qwen4exp::kMoePlanPairExpert + r)],
-                        ids[static_cast<size_t>(p)], plan[static_cast<size_t>(qwen4exp::kMoePlanPairToken + r)], p / kTopK, plan[static_cast<size_t>(qwen4exp::kMoePlanPosOfSrc + p)], r);
+            std::printf("   first mismatch at sorted pair %d (source %d): expert %d/%d token %d/%d pos_of_src %d (want %d)\n", r, p, plan[static_cast<size_t>(qwen4moe::kMoePlanPairExpert + r)],
+                        ids[static_cast<size_t>(p)], plan[static_cast<size_t>(qwen4moe::kMoePlanPairToken + r)], p / kTopK, plan[static_cast<size_t>(qwen4moe::kMoePlanPosOfSrc + p)], r);
           }
         }
         int g = 0, max_cnt = 0;
@@ -454,12 +454,12 @@ int RunTest() {
           for (int off = 0; off < cnt; off += 16, ++g) {
             const int c = std::min(16, cnt - off);
             max_cnt = std::max(max_cnt, c);
-            ok = ok && plan[static_cast<size_t>(qwen4exp::kMoePlanGrpExpert + g)] == e && plan[static_cast<size_t>(qwen4exp::kMoePlanGrpStart + g)] == r + off &&
-                 plan[static_cast<size_t>(qwen4exp::kMoePlanGrpCount + g)] == c;
+            ok = ok && plan[static_cast<size_t>(qwen4moe::kMoePlanGrpExpert + g)] == e && plan[static_cast<size_t>(qwen4moe::kMoePlanGrpStart + g)] == r + off &&
+                 plan[static_cast<size_t>(qwen4moe::kMoePlanGrpCount + g)] == c;
           }
           r += cnt;
         }
-        ok = ok && plan[qwen4exp::kMoePlanNGroups] == g && g <= std::min(n, n / 16 + kE);
+        ok = ok && plan[qwen4moe::kMoePlanNGroups] == g && g <= std::min(n, n / 16 + kE);
         std::printf("large plan, %4d rows (%5d pairs): %d groups (bound %d), device plan %s the CPU reference\n", rows, n, g, std::min(n, n / 16 + kE),
                     ok ? "equals" : "DIFFERS FROM");
         Check(ok, "GroupedMoePlanLarge differs from the CPU plan at " + std::to_string(rows) + " rows");
@@ -470,7 +470,7 @@ int RunTest() {
       constexpr int kMaxPf = 512;
       core::DeviceBuffer<uint16_t> xp = Bf16Buffer(static_cast<size_t>(kMaxPf) * kH, rng, 1.0f), ypg(static_cast<size_t>(kMaxPf) * kH),
           yph(static_cast<size_t>(kMaxPf) * kH);
-      qwen4exp::MoeBlockBase host_pf(mc, kMaxPf);
+      qwen4moe::MoeBlockBase host_pf(mc, kMaxPf);
       std::vector<uint16_t> ga(static_cast<size_t>(kMaxPf) * kH), ha(static_cast<size_t>(kMaxPf) * kH);
       const int skg_cfgs[][2] = {{1, 1}, {2, 2}, {4, 4}};
       for (const auto& cfg : skg_cfgs) {

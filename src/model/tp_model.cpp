@@ -1276,7 +1276,7 @@ std::unique_ptr<TextModel> LoadTextModel(const ModelOptions& opts, const TpOptio
   // The pipeline switch (docs/pp-prefill.md Phase 2): ModelOptions::pp, -1 following R4DX_PP; off by default.
   const bool pp_on = ResolvePpSwitch(opts.pp);
   // Arch dispatch (docs/gemma4-plan.md 3.2): the container header alone decides. DetectArch answers
-  // kQwen35 for every container without a `model_arch` / Gemma, LFM2 or qwen4_exp model_config --
+  // kQwen35 for every container without a `model_arch` / Gemma, LFM2 or qwen4_moe model_config --
   // including a file it cannot read -- so the Qwen branches below see exactly what they saw before.
   const Arch arch = DetectArch(opts.container_path);
   // MXFP8 (docs/inkling2-plan.md 4.1) is wired for inkling2_loop only: every other loader would silently take the bf16
@@ -1289,16 +1289,16 @@ std::unique_ptr<TextModel> LoadTextModel(const ModelOptions& opts, const TpOptio
     if (pp_on) throw std::invalid_argument("LoadTextModel: --pp 2 does not support inkling2_loop (it has its own RunChunk)");
     return LoadInkling2TextModel(opts, tp);
   }
-  if (arch == Arch::kQwen4Exp) {
+  if (arch == Arch::kQwen4Moe) {
     if (pp_on) {
-      throw std::invalid_argument("LoadTextModel: --pp 2 does not support qwen4_exp (it splits its layers over the two "
+      throw std::invalid_argument("LoadTextModel: --pp 2 does not support qwen4_moe (it splits its layers over the two "
                                   "cards itself; R4DX_Q4_DEVICES / R4DX_Q4_SPLIT)");
     }
     if (tp.world != 1) {
       throw std::invalid_argument("LoadTextModel: --tp " + std::to_string(tp.world) +
-                                  " does not support qwen4_exp (it splits its layers over the two cards itself)");
+                                  " does not support qwen4_moe (it splits its layers over the two cards itself)");
     }
-    return LoadQwen4ExpTextModel(opts, tp);
+    return LoadQwen4MoeTextModel(opts, tp);
   }
   if (arch == Arch::kQwen35Moe) {
     if (pp_on) {

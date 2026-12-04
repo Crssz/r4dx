@@ -14,15 +14,15 @@
 namespace r4dx::model {
 
 using namespace container_util;
-using qwen4exp::ExpertClassStorage;
-using qwen4exp::ExpertLinears;
-using qwen4exp::MoeWeights;
+using qwen4moe::ExpertClassStorage;
+using qwen4moe::ExpertLinears;
+using qwen4moe::MoeWeights;
 
 namespace {
 
 const std::string kWho = "r4dx::model::Qwen35MoeContainer: ";
 
-// ---- name / size helpers (the same tiers and rules as qwen4exp_container.cpp) ---------------------------------------
+// ---- name / size helpers (the same tiers and rules as qwen4moe_container.cpp) ---------------------------------------
 
 std::string LayerPrefix(int64_t i) { return "text.layers." + std::to_string(i) + "."; }
 
@@ -533,7 +533,7 @@ Qwen35MoeContainer Qwen35MoeContainer::Load(const std::string& path, const Qwen3
       a.v_descale = UploadRawF32(reader, b + "attn.v_descale");
       lw.attn = std::move(a);
     } else {
-      qwen4exp::GdnWeights g;
+      qwen4moe::GdnWeights g;
       g.in_proj_qkv = linear(b + "gdn.in_proj_qkv", conv_dim, H);
       g.in_proj_z = linear(b + "gdn.in_proj_z", value_dim, H);
       g.in_proj_a = raw_u16(b + "gdn.in_proj_a");
@@ -660,7 +660,7 @@ void Qwen35MoeContainer::ForEachBuffer(Fn&& fn) const {
       fn(a.v_descale);
     }
     if (lw.gdn) {
-      const qwen4exp::GdnWeights& g = *lw.gdn;
+      const qwen4moe::GdnWeights& g = *lw.gdn;
       linear(g.in_proj_qkv);
       linear(g.in_proj_z);
       fn(g.in_proj_a);

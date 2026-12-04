@@ -28,10 +28,10 @@ bool IsLfm2Name(const nlohmann::json& v) {
   return s == "lfm2_moe" || s == "Lfm2MoeForCausalLM";
 }
 
-bool IsQwen4ExpName(const nlohmann::json& v) {
+bool IsQwen4MoeName(const nlohmann::json& v) {
   if (!v.is_string()) return false;
   const std::string s = v.get<std::string>();
-  return s == "qwen4_exp" || s == "Qwen4ExpForConditionalGeneration";
+  return s == "qwen4_moe" || s == "Qwen4MoeForConditionalGeneration" || s == "Qwen4MoeForCausalLM";
 }
 
 bool IsQwen35MoeName(const nlohmann::json& v) {
@@ -88,21 +88,21 @@ Arch DetectArchFromMetadata(const nlohmann::json& metadata) {
     const std::string s = a.is_string() ? a.get<std::string>() : std::string();
     if (s == ArchName(Arch::kGemma4)) return Arch::kGemma4;
     if (s == ArchName(Arch::kLfm2Moe)) return Arch::kLfm2Moe;
-    if (s == ArchName(Arch::kQwen4Exp)) return Arch::kQwen4Exp;
+    if (s == ArchName(Arch::kQwen4Moe)) return Arch::kQwen4Moe;
     if (s == ArchName(Arch::kQwen35Moe)) return Arch::kQwen35Moe;
     if (s == ArchName(Arch::kLlama)) return Arch::kLlama;
     if (s == ArchName(Arch::kInkling2Loop)) return Arch::kInkling2Loop;
     if (s == ArchName(Arch::kHyV3)) return Arch::kHyV3;
     if (s == ArchName(Arch::kQwen35)) return Arch::kQwen35;
     throw std::runtime_error("r4dx::model::DetectArch: unknown __metadata__.model_arch " + a.dump() +
-                             " (this build knows 'gemma4_unified', 'lfm2_moe', 'qwen4_exp', 'qwen3_5_moe', 'llama', "
+                             " (this build knows 'gemma4_unified', 'lfm2_moe', 'qwen4_moe', 'qwen3_5_moe', 'llama', "
                              "'inkling2_loop', 'hy_v3' and 'qwen3_5')");
   }
   if (metadata.contains("model_config") && metadata.at("model_config").is_object()) {
     const nlohmann::json& mc = metadata.at("model_config");
     if (mc.contains("model_type") && IsGemma4Name(mc.at("model_type"))) return Arch::kGemma4;
     if (mc.contains("model_type") && IsLfm2Name(mc.at("model_type"))) return Arch::kLfm2Moe;
-    if (mc.contains("model_type") && IsQwen4ExpName(mc.at("model_type"))) return Arch::kQwen4Exp;
+    if (mc.contains("model_type") && IsQwen4MoeName(mc.at("model_type"))) return Arch::kQwen4Moe;
     if (mc.contains("model_type") && IsQwen35MoeName(mc.at("model_type"))) return Arch::kQwen35Moe;
     if (mc.contains("model_type") && IsLlamaName(mc.at("model_type"))) return Arch::kLlama;
     if (mc.contains("model_type") && IsInkling2Name(mc.at("model_type"))) return Arch::kInkling2Loop;
@@ -117,7 +117,7 @@ Arch DetectArchFromMetadata(const nlohmann::json& metadata) {
         if (IsLfm2Name(a)) return Arch::kLfm2Moe;
       }
       for (const auto& a : mc.at("architectures"))
-        if (IsQwen4ExpName(a)) return Arch::kQwen4Exp;
+        if (IsQwen4MoeName(a)) return Arch::kQwen4Moe;
       for (const auto& a : mc.at("architectures"))
         if (IsQwen35MoeName(a)) return Arch::kQwen35Moe;
       for (const auto& a : mc.at("architectures"))
@@ -133,17 +133,23 @@ nlohmann::json ReadContainerMetadata(const std::string& container_path) {
   return header.at("__metadata__");
 }
 
+std::string ContainerModelArchName(const std::string& container_path) {
+  const nlohmann::json meta = ReadContainerMetadata(container_path);
+  if (!meta.is_object()) return ArchName(Arch::kQwen35);
+  return ArchName(DetectArchFromMetadata(meta));
+}
+
 Arch DetectArch(const std::string& container_path) {
   const nlohmann::json meta = ReadContainerMetadata(container_path);
   if (meta.is_null()) return Arch::kQwen35;
   return DetectArchFromMetadata(meta);
 }
 
-bool Qwen4ExpDefaultsToTrellis(const std::string& container_path) {
+bool Qwen4MoeDefaultsToTrellis(const std::string& container_path) {
   const nlohmann::json meta = ReadContainerMetadata(container_path);
   if (meta.is_null()) return false;
   const Arch arch = DetectArchFromMetadata(meta);
-  if (arch != Arch::kQwen4Exp && arch != Arch::kQwen35Moe) return false;  // qwen3_5_moe follows the same rule
+  if (arch != Arch::kQwen4Moe && arch != Arch::kQwen35Moe) return false;  // qwen3_5_moe follows the same rule
   return meta.is_object() && meta.contains("quant") && meta.at("quant").is_object() &&
          meta.at("quant").contains("trellis");
 }
@@ -212,7 +218,7 @@ int64_t ResolveContainerMaxCtx(const std::string& container_path, Arch arch, boo
       throw std::runtime_error("ResolveContainerMaxCtx: " + container_path + " has no __metadata__.model_config");
     return HyV3Config::FromModelConfig(meta.at("model_config")).ResolveMaxCtx(requested_given ? requested : 0);
   }
-  // kQwen35, kQwen4Exp and kQwen35Moe keep the caller's value (arch.h); only Gemma (and LFM2, Llama above) derive a default.
+  // kQwen35, kQwen4Moe and kQwen35Moe keep the caller's value (arch.h); only Gemma (and LFM2, Llama above) derive a default.
   if (arch != Arch::kGemma4) return requested;
   const nlohmann::json meta = ReadContainerMetadata(container_path);
   if (!meta.is_object() || !meta.contains("model_config"))

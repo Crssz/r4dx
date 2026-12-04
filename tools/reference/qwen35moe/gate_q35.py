@@ -11,7 +11,7 @@
   stock bf16) on the same rows:
     Gate A  (the original gate): pooled KL(bf16 || r4dx) mean <= 0.02 and top-1(bf16, r4dx) >= 93 %.
     Gate B  (noise-relative):    per group KL(truth || r4dx) <= 1.5 * N + 0.005 and top-1(truth, r4dx) >= N_top1 - 1 point.
-  Groups: english, thai, code (python + cpp), ALL are gated (as in tools/reference/qwen4exp/gate_eval.py); tool, long and each
+  Groups: english, thai, code (python + cpp), ALL are gated (as in tools/reference/qwen4moe/gate_eval.py); tool, long and each
   segment are reported. Chat segments contribute their model-turn rows only, raw segments every row. The same numbers are also
   bucketed by position in the sequence (early vs late tokens) because the fp8 KV cache and the GDN state errors grow with context.
 Everything is `kl_report.compare_segment` / `chunk_stats` arithmetic (fp64 over the full vocabulary).

@@ -134,7 +134,7 @@ int main() {
   // ---- refusals ----
   {
     json j = FullConfig();
-    j["model_type"] = "qwen4_exp";
+    j["model_type"] = "qwen4_moe";  // another family's model_type
     Check(Throws([&] { Qwen35MoeConfig::FromJson(j); }, "want \"qwen3_5_moe\""), "refuse wrong model_type");
     j = FullConfig();
     j["text_config"].erase("num_experts");
@@ -168,7 +168,7 @@ int main() {
         "metadata: architectures only");
   Check(r4dx::model::DetectArchFromMetadata({{"model_config", json{{"model_type", "qwen3_5"}}}}) == Arch::kQwen35,
         "dense qwen3_5 still kQwen35");
-  Check(r4dx::model::DetectArchFromMetadata({{"model_arch", "qwen4_exp"}}) == Arch::kQwen4Exp, "qwen4_exp unchanged");
+  Check(r4dx::model::DetectArchFromMetadata({{"model_arch", "qwen4_moe"}}) == Arch::kQwen4Moe, "qwen4_moe unchanged");
   Check(r4dx::model::DetectArchFromMetadata(json::object()) == Arch::kQwen35, "no metadata: kQwen35");
   Check(r4dx::model::ResolveContainerMaxCtx("no/such/file.r4dx", Arch::kQwen35Moe, true, 8192, false) == 8192,
         "max ctx: qwen3_5_moe request untouched");

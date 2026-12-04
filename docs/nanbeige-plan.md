@@ -25,7 +25,7 @@ before the code that depends on it is written. Section 11 lists every UNVERIFIED
 `Nanbeige/Nanbeige4.3-33B` is a plain dense Llama: `LlamaForCausalLM`, 52 layers, every layer full-attention GQA
 (56 q heads / 8 kv heads, head_dim 128) followed by a SwiGLU MLP, untied head, 33.12 B parameters, bf16 (66.3 GB on disk,
 14 shards, no custom modeling code). It becomes a sixth `TextModel` family (`Arch::kLlama`, `LlamaModel` / `LlamaTpModel`),
-built as a copy-adapt of the LFM2 engine with the ShortConv and MoE parts removed. The Qwen, Gemma, LFM2, qwen4_exp and
+built as a copy-adapt of the LFM2 engine with the ShortConv and MoE parts removed. The Qwen, Gemma, LFM2, qwen4_moe and
 Ornith paths are not touched.
 
 Two shipping formats:

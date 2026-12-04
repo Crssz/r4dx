@@ -23,7 +23,7 @@ Feasibility was checked, not assumed: the AMD Windows HIP runtime implements D3D
 ## Where it hooks in
 
 `core::DirectLoadScope` (thread-local, RAII) is the first statement of `Container::Load`, `Container::LoadShard`,
-`GemmaContainer::Load`, `Lfm2Container::Load` and `Qwen4ExpContainer::Load`. Nested scopes on a thread are no-ops, so a
+`GemmaContainer::Load`, `Lfm2Container::Load` and `Qwen4MoeContainer::Load`. Nested scopes on a thread are no-ops, so a
 TP rank thread has one loader per rank, each on that rank's own device. Two seams ask it:
 
 | seam | covers |

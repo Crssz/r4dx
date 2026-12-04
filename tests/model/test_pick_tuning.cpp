@@ -698,7 +698,7 @@ void CheckFallbackRelaxation(int& checked, int& failures) {
          "K = 3872 (not a multiple of 64) still throws");
   expect(throws(Layout::kBf16, 4096, 0), "K = 0 throws");
   expect(throws(Layout::kBf16, 4104, 3840), "N not a multiple of 16 still throws");
-  // qwen4_exp's expert down (N 2560, K 640 = 5 * 128): SK 2, launchable at w4a16 groups 0/32/64 and bf16,
+  // qwen4_moe's expert down (N 2560, K 640 = 5 * 128): SK 2, launchable at w4a16 groups 0/32/64 and bf16,
   // every M; K = 3968 (31 * 128) SK 2 and K = 192 (3 * 64) SK 1.
   struct Relaxed {
     int64_t N, K;

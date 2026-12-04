@@ -8,7 +8,7 @@
 // real models' 3x grouping), h0 = 0. Two gate regimes:
 //   mild    per-token g in the range tests/kernels/test_gdn_chunk_scan.cpp uses (a 64-row chunk's span stays under ~25 nats): the
 //           shipped scan and the span-safe one must both match the recurrence.
-//   strong  A = e^A_log from 0.03 to 158 (Qwen3.8-Flash-Next layer 0's range; tools/reference/qwen4exp/gdn_probe.py): per-token g down
+//   strong  A = e^A_log from 0.03 to 158 (Qwen3.8-Flash-Next layer 0's range; tools/reference/qwen4moe/gdn_probe.py): per-token g down
 //           to -hundreds and a chunk gate span in the thousands. The shipped scan splits e^{G_i-G_j} around the chunk midpoint and
 //           clamps each half at e^80 (its source says "attenuated, not exact" beyond a span of ~176), so its error here is REPORTED, not
 //           bounded; the span-safe scan must match the recurrence at bf16 level.

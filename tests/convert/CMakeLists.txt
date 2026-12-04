@@ -308,28 +308,36 @@ add_executable(convert_dflash_hf test_dflash_hf.cpp)
 target_link_libraries(convert_dflash_hf PRIVATE r4dx_convert)
 add_test(NAME convert_dflash_hf COMMAND convert_dflash_hf)
 
-# qwen4_exp converter branch (docs/qwen4exp-plan.md 4.11 item 3, task M1-2). All CPU-only.
-#  convert_qwen4exp_layout: src/convert/qwen4exp_layout.cpp over the real 48-layer / 512-expert geometry through a
+# qwen4_moe converter branch (docs/qwen4moe-plan.md 4.11 item 3, task M1-2). All CPU-only.
+#  convert_qwen4moe_layout: src/convert/qwen4moe_layout.cpp over the real 48-layer / 512-expert geometry through a
 #    recording kit (names, roles, coverage audit, per-(layer, class) KB rule, n-gram sidecar header), no weights.
-#  convert_qwen4exp_awq: the virtual AWQ source (src/convert/awq_source.cpp): DequantRows vs an independent model,
-#    the ShardedModel overlay (threads), refusals, and bit-equality with tools/reference/qwen4exp/awq_dequant.py on
-#    the fixtures tools/reference/qwen4exp/convert_fixtures.py writes (awq-mini, real-spot; SKIP lines without them).
-#  convert_qwen4exp: r4dx-convert on the awq-mini fixture and on E:/models/r4dx/tiny-q4exp (bf16, w4a16 and the
+#  convert_qwen4moe_awq: the virtual AWQ source (src/convert/awq_source.cpp): DequantRows vs an independent model,
+#    the ShardedModel overlay (threads), refusals, and bit-equality with tools/reference/qwen4moe/awq_dequant.py on
+#    the fixtures tools/reference/qwen4moe/convert_fixtures.py writes (awq-mini, real-spot; SKIP lines without them).
+#  convert_qwen4moe_fixtures: r4dx-convert on the awq-mini fixture and on E:/models/r4dx/tiny-q4moe (bf16, w4a16 and the
 #    trellis oracles convert_fixtures.py tiny-trellis writes): tensor names / shapes / dtypes against the plan and
 #    bf16 contents against the HF tensors; exits 77 (SKIPPED) without the fixtures.
-add_executable(convert_qwen4exp_layout test_convert_qwen4exp_layout.cpp)
-target_link_libraries(convert_qwen4exp_layout PRIVATE r4dx_convert_qwen4exp)
-add_test(NAME convert_qwen4exp_layout COMMAND convert_qwen4exp_layout)
+add_executable(convert_qwen4moe_layout test_convert_qwen4moe_layout.cpp)
+target_link_libraries(convert_qwen4moe_layout PRIVATE r4dx_convert_qwen4moe)
+add_test(NAME convert_qwen4moe_layout COMMAND convert_qwen4moe_layout)
 
-add_executable(convert_qwen4exp_awq test_convert_qwen4exp_awq.cpp)
-target_link_libraries(convert_qwen4exp_awq PRIVATE r4dx_convert_qwen4exp)
-add_test(NAME convert_qwen4exp_awq COMMAND convert_qwen4exp_awq)
+add_executable(convert_qwen4moe_awq test_convert_qwen4moe_awq.cpp)
+target_link_libraries(convert_qwen4moe_awq PRIVATE r4dx_convert_qwen4moe)
+add_test(NAME convert_qwen4moe_awq COMMAND convert_qwen4moe_awq)
 
-add_executable(convert_qwen4exp test_convert_qwen4exp.cpp)
-target_link_libraries(convert_qwen4exp PRIVATE r4dx_convert_qwen4exp)
+add_executable(convert_qwen4moe_fixtures test_convert_qwen4moe_fixtures.cpp)
+target_link_libraries(convert_qwen4moe_fixtures PRIVATE r4dx_convert_qwen4moe)
 if(TARGET r4dx-convert)
-  target_compile_definitions(convert_qwen4exp PRIVATE R4DX_CONVERT_EXE="$<TARGET_FILE:r4dx-convert>")
-  add_dependencies(convert_qwen4exp r4dx-convert)
+  target_compile_definitions(convert_qwen4moe_fixtures PRIVATE R4DX_CONVERT_EXE="$<TARGET_FILE:r4dx-convert>")
+  add_dependencies(convert_qwen4moe_fixtures r4dx-convert)
 endif()
-add_test(NAME convert_qwen4exp COMMAND convert_qwen4exp)
-set_tests_properties(convert_qwen4exp PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME convert_qwen4moe_fixtures COMMAND convert_qwen4moe_fixtures)
+set_tests_properties(convert_qwen4moe_fixtures PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(convert_qwen4moe test_convert_qwen4moe.cpp)
+target_link_libraries(convert_qwen4moe PRIVATE r4dx_convert_qwen4moe)
+if(TARGET r4dx-convert)
+  target_compile_definitions(convert_qwen4moe PRIVATE R4DX_CONVERT_EXE="$<TARGET_FILE:r4dx-convert>")
+  add_dependencies(convert_qwen4moe r4dx-convert)
+endif()
+add_test(NAME convert_qwen4moe COMMAND convert_qwen4moe)

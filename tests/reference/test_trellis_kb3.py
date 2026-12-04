@@ -1,6 +1,6 @@
 """tests/reference/test_trellis_kb3.py
 
-CPU tests of trellis KB = 3 (3 bits per weight, 24 uint32 words per 16 x 16 tile; docs/qwen4exp-plan.md
+CPU tests of trellis KB = 3 (3 bits per weight, 24 uint32 words per 16 x 16 tile; docs/qwen4moe-plan.md
 4.3 / 4.11 item 6; docs/trellis-kernel.md "KB = 3") against tools/reference/trellis_quant.py, the oracle:
 
     (a) the Viterbi / packing path at K = 3: Gaussian tiles (closed rings, measured 3.000 bits per

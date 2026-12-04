@@ -208,7 +208,7 @@ void CheckMaxCtxAndArch() {
   Check(std::string(r4dx::model::ArchName(Arch::kInkling2Loop)) == "inkling2_loop", "ArchName(kInkling2Loop) == inkling2_loop");
   // every arch's name round-trips, and the older detections are unchanged
   bool rt = true;
-  for (Arch a : {Arch::kQwen35, Arch::kGemma4, Arch::kLfm2Moe, Arch::kQwen4Exp, Arch::kQwen35Moe, Arch::kLlama, Arch::kInkling2Loop})
+  for (Arch a : {Arch::kQwen35, Arch::kGemma4, Arch::kLfm2Moe, Arch::kQwen4Moe, Arch::kQwen35Moe, Arch::kLlama, Arch::kInkling2Loop})
     rt = rt && det(json{{"model_arch", r4dx::model::ArchName(a)}}) == a;
   Check(rt, "every ArchName round-trips through model_arch");
   Check(det(json{{"model_config", {{"model_type", "llama"}}}}) == Arch::kLlama &&

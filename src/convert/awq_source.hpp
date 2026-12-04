@@ -1,4 +1,4 @@
-// r4dx-convert's virtual AWQ source (docs/qwen4exp-plan.md 2.5, 4.2, 4.11 item 3; task M1-2).
+// r4dx-convert's virtual AWQ source (docs/qwen4moe-plan.md 2.5, 4.2, 4.11 item 3; task M1-2).
 //
 // A compressed-tensors `pack-quantized` checkpoint stores every quantized linear `<b>` as four tensors
 //
@@ -13,7 +13,7 @@
 //
 //   W[n, k] = bf16_rne( float(u_q[n, k] - u_zp[n, g]) * float(scale[n, g]) ),   g = k / G
 //
-// -- exactly tools/reference/qwen4exp/awq_dequant.py (the product of a 4-bit integer and a bf16 scale is
+// -- exactly tools/reference/qwen4moe/awq_dequant.py (the product of a 4-bit integer and a bf16 scale is
 // exact in fp32, so this is the one rounding compressed-tensors' bf16 arithmetic performs). The four
 // component names disappear from ShardedModel::AllNames() (so a coverage audit never sees them as
 // unconsumed); they stay readable through RawMeta/RawData.
@@ -45,7 +45,7 @@ struct PackScheme {
 };
 
 // config.json's quantization_config: false when it is absent, null, or its `format` is not
-// "pack-quantized" (another format is another converter's business; the qwen4_exp branch refuses it
+// "pack-quantized" (another format is another converter's business; the qwen4_moe branch refuses it
 // itself). When the format IS pack-quantized, anything but int4, group 128, strategy group, asymmetric,
 // no activation quantization, no actorder, static weights throws std::runtime_error naming the field.
 bool PackQuantizedScheme(const nlohmann::json& config, PackScheme* out);

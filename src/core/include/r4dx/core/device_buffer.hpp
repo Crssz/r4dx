@@ -82,7 +82,7 @@ class DeviceBuffer {
   }
 
   // A NON-OWNING window onto `count` elements at `ptr` inside someone else's allocation (one big buffer
-  // sliced into many per-tensor views, e.g. Qwen4ExpContainer's 512 experts per layer). The view never
+  // sliced into many per-tensor views, e.g. Qwen4MoeContainer's 512 experts per layer). The view never
   // hipFrees and is not counted in g_device_buffer_bytes (the owner's allocation already is); the owner
   // MUST outlive every view of it. Everything else (data/size/Zero/Copy*) behaves as on an owning buffer;
   // Resize() on a view drops the window and then allocates an owning buffer as usual. Default-constructed

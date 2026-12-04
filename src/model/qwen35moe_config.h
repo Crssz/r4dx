@@ -7,7 +7,7 @@
 // ModelConfig::FromJson cannot parse it (it requires a dense `intermediate_size`), so this arch has its own
 // parser; the 27B path is untouched.
 //
-// Header-only and HIP-free (like qwen4exp_config.h): tests/model/test_qwen35moe_config.cpp runs it on the real
+// Header-only and HIP-free (like qwen4moe_config.h): tests/model/test_qwen35moe_config.cpp runs it on the real
 // config without a device.
 #pragma once
 

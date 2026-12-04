@@ -1,8 +1,8 @@
 // r4dx::model::Qwen35MoeContainer -- loads (a layer range of) one qwen3_5_moe .r4dx container onto one device
-// (docs/qwen35moe-plan.md M3). A separate type on purpose, as Qwen4ExpContainer is: Container::Load cannot parse this arch
+// (docs/qwen35moe-plan.md M3). A separate type on purpose, as Qwen4MoeContainer is: Container::Load cannot parse this arch
 // (no dense MLP, 256 experts) and MUST NOT be able to reach it. The per-linear layout fallback chain, the raw uploads and
 // the w4a16 / trellis checks are container_load_util's (the same code Container::Load, GemmaContainer::Load and
-// Qwen4ExpContainer::Load run); the expert storage structs are qwen4_exp's (qwen4exp_weights.h).
+// Qwen4MoeContainer::Load run); the expert storage structs are qwen4_moe's (qwen4moe_weights.h).
 //
 // Two-stage placement: the model holds two loads, device 0 = layers [0, k) + the host embedding and device 1 = layers [k, L)
 // + the final norm + lm_head; k comes from ChooseSplit over Inspect()'s per-layer device bytes.
@@ -28,8 +28,8 @@
 #include "model_config.h"
 #include "nlohmann/json.hpp"
 #include "qwen35moe_config.h"
-#include "qwen4exp_container.h"  // ChooseSplit, Qwen4ExpSplit, kQwen4ExpDefaultWeightCapBytes (arch-independent)
-#include "qwen4exp_weights.h"
+#include "qwen4moe_container.h"  // ChooseSplit, Qwen4MoeSplit, kQwen4MoeDefaultWeightCapBytes (arch-independent)
+#include "qwen4moe_weights.h"
 #include "quant_linear.h"
 #include "r4dx/core/device_buffer.hpp"
 #include "r4dx/core/pinned_buffer.hpp"
@@ -52,9 +52,9 @@ struct LayerWeights {
   bool full_attention = false;
   core::DeviceBuffer<uint16_t> input_layernorm;           // bf16 [hidden]
   core::DeviceBuffer<uint16_t> post_attention_layernorm;  // bf16 [hidden]
-  std::optional<qwen4exp::GdnWeights> gdn;                // populated iff !full_attention
+  std::optional<qwen4moe::GdnWeights> gdn;                // populated iff !full_attention
   std::optional<AttnWeights> attn;                        // populated iff full_attention
-  qwen4exp::MoeWeights moe;
+  qwen4moe::MoeWeights moe;
 };
 
 }  // namespace qwen35moe

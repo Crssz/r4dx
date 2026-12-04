@@ -1,5 +1,6 @@
 #include "dialect.h"
 
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 
@@ -32,13 +33,19 @@ ModelDialect MakeQwen35() {
   return d;
 }
 
-ModelDialect MakeQwen4Exp() {
-  // The 27B's text surface, byte for byte: Swift-1.5-Qwen3.8-Flash-Next's chat_template.jinja has the same
-  // SHA-256 as Huihui-Qwen3.8-27B-abliterated's (tests/server/test_q4exp_template.cpp pins it when both exist),
-  // and so does its generation_config.json (eos [248046, 248044]), which the tokenizer directory supplies.
+ModelDialect MakeQwen4Moe() {
+  // Qwen4-35B-A3B (`qwen4_moe`): `<think>` (no trailing newline) ... `</think>`, `<tool_call>` ... `</tool_call>`,
+  // special markers kept on decode, no minja polyfills, reasoning_effort in ('xhigh', 'high', 'low', 'off'),
+  // EOS [248046, 248044], default tokenizer dir resolves `<models root>/Qwen/Qwen4-35B-A3B[/tokenizer-compat]`.
   ModelDialect d = MakeQwen35();
-  d.kind = DialectKind::kQwen4Exp;
-  d.name = "qwen4_exp";
+  d.kind = DialectKind::kQwen4Moe;
+  d.name = "qwen4_moe";
+  d.prompt_reasoning_open = "<think>";
+  d.prompt_reasoning_closed = "<think></think>";
+  d.keep_special_on_decode = {"<think>", "</think>", "<tool_call>", "</tool_call>"};
+  d.chat_template_polyfills = false;
+  d.eos_ids = {248046, 248044};
+  d.default_tokenizer_dir = r4dx::ModelsPath("Qwen/Qwen4-35B-A3B");
   return d;
 }
 
@@ -166,8 +173,8 @@ const ModelDialect& Lfm2Dialect() {
   return d;
 }
 
-const ModelDialect& Qwen4ExpDialect() {
-  static const ModelDialect d = MakeQwen4Exp();
+const ModelDialect& Qwen4MoeDialect() {
+  static const ModelDialect d = MakeQwen4Moe();
   return d;
 }
 
@@ -192,8 +199,8 @@ const ModelDialect& DialectFor(DialectKind kind) {
       return Gemma4Dialect();
     case DialectKind::kLfm2:
       return Lfm2Dialect();
-    case DialectKind::kQwen4Exp:
-      return Qwen4ExpDialect();
+    case DialectKind::kQwen4Moe:
+      return Qwen4MoeDialect();
     case DialectKind::kNanbeige:
       return NanbeigeDialect();
     case DialectKind::kInkling2:
@@ -219,8 +226,8 @@ bool ParseDialectName(std::string_view s, DialectKind* out) {
     if (out) *out = DialectKind::kLfm2;
     return true;
   }
-  if (s == "qwen4_exp") {
-    if (out) *out = DialectKind::kQwen4Exp;
+  if (s == "qwen4_moe") {
+    if (out) *out = DialectKind::kQwen4Moe;
     return true;
   }
   if (s == "nanbeige") {
@@ -241,7 +248,7 @@ bool ParseDialectName(std::string_view s, DialectKind* out) {
 DialectKind DetectDialect(std::string_view tokenizer_config_json, bool has_turn_token, bool has_tool_call_token,
                           bool has_inkling2_tokens) {
   bool gemma = has_turn_token;
-  bool lfm2_bos = false, nanbeige = false;
+  bool lfm2_bos = false, nanbeige = false, qwen4_moe = false;
   const nlohmann::json j = nlohmann::json::parse(tokenizer_config_json.begin(), tokenizer_config_json.end(),
                                                  nullptr, /*allow_exceptions=*/false);
   if (j.is_object()) {
@@ -251,11 +258,23 @@ DialectKind DetectDialect(std::string_view tokenizer_config_json, bool has_turn_
     if (bos != j.end() && bos->is_string() && bos->get<std::string>() == "<|startoftext|>") lfm2_bos = true;
     nanbeige = it != j.end() && it->is_string() && it->get<std::string>() == "LlamaTokenizer" && bos != j.end() &&
                bos->is_string() && bos->get<std::string>() == "<|im_start|>";
+    if (it != j.end() && it->is_string() && it->get<std::string>() == "TokenizersBackend" &&
+        j.contains("response_template") && j.at("response_template").is_object()) {
+      const auto& rt = j.at("response_template");
+      if (rt.contains("fields") && rt.at("fields").is_object() &&
+          rt.at("fields").contains("reasoning_content") && rt.at("fields").at("reasoning_content").is_object()) {
+        const auto& rc = rt.at("fields").at("reasoning_content");
+        if (rc.contains("open") && rc.at("open").is_string() && rc.at("open").get<std::string>() == "<think>") {
+          qwen4_moe = true;
+        }
+      }
+    }
   }
   if (gemma) return DialectKind::kGemma4;
   if (lfm2_bos && has_tool_call_token) return DialectKind::kLfm2;
   if (has_inkling2_tokens) return DialectKind::kInkling2;
   if (nanbeige) return DialectKind::kNanbeige;
+  if (qwen4_moe) return DialectKind::kQwen4Moe;
   return DialectKind::kQwen35;
 }
 
@@ -273,6 +292,16 @@ std::string JoinPath(const std::string& dir, const char* name) {
   return (last == '/' || last == '\\') ? dir + name : dir + "/" + name;
 }
 
+std::string ResolveTokenizerCompatDir(const std::string& dir) {
+  if (dir.empty()) return dir;
+  std::error_code ec;
+  const std::filesystem::path base = std::filesystem::u8path(dir);
+  if (std::filesystem::exists(base / "tokenizer.json", ec)) return dir;
+  const std::filesystem::path compat = base / "tokenizer-compat";
+  if (std::filesystem::exists(compat / "tokenizer.json", ec)) return JoinPath(dir, "tokenizer-compat");
+  return dir;
+}
+
 }  // namespace
 
 DialectKind ResolveDialectKind(std::optional<DialectKind> requested, const std::string& tokenizer_dir,
@@ -286,17 +315,18 @@ DialectKind ResolveDialectKindForArch(std::optional<DialectKind> requested, cons
   if (requested) return *requested;
   const bool container_is_gemma = container_arch.substr(0, 5) == "gemma";
   const bool container_is_lfm2 = ArchNameIsLfm2(container_arch);
-  const DialectKind qwen_kind = container_arch == "qwen4_exp" ? DialectKind::kQwen4Exp : DialectKind::kQwen35;
-  if (tokenizer_dir.empty()) {
+  const DialectKind qwen_kind = container_arch == "qwen4_moe" ? DialectKind::kQwen4Moe : DialectKind::kQwen35;
+  const std::string resolved_tok_dir = ResolveTokenizerCompatDir(tokenizer_dir);
+  if (resolved_tok_dir.empty()) {
     if (container_arch == "llama") return DialectKind::kNanbeige;
     if (ArchNameIsInkling2(container_arch)) return DialectKind::kInkling2;
     if (container_arch == "hy_v3") return DialectKind::kHyV3;
     return container_is_gemma ? DialectKind::kGemma4 : container_is_lfm2 ? DialectKind::kLfm2 : qwen_kind;
   }
-  const std::string config = ReadFileIfPresent(JoinPath(tokenizer_dir, "tokenizer_config.json"));
+  const std::string config = ReadFileIfPresent(JoinPath(resolved_tok_dir, "tokenizer_config.json"));
   // The (tens of MB) vocab is only scanned when the config alone did not say Gemma.
   if (DetectDialect(config, /*has_turn_token=*/false) == DialectKind::kGemma4) return DialectKind::kGemma4;
-  const std::string vocab = ReadFileIfPresent(JoinPath(tokenizer_dir, "tokenizer.json"));
+  const std::string vocab = ReadFileIfPresent(JoinPath(resolved_tok_dir, "tokenizer.json"));
   if (container_arch == "hy_v3" || vocab.find("<｜hy_begin▁of▁sentence｜>") != std::string::npos) {
     return DialectKind::kHyV3;
   }
@@ -306,12 +336,15 @@ DialectKind ResolveDialectKindForArch(std::optional<DialectKind> requested, cons
                                    vocab.find("\"<|content_model_end_sampling|>\"") != std::string::npos;
   const DialectKind detected = DetectDialect(config, has_turn_token, has_tool_call_token, has_inkling2_tokens);
   // The tokenizer says Gemma or LFM2: that wins. Otherwise it is a Qwen tokenizer, and the container picks which Qwen dialect.
-  return detected == DialectKind::kQwen35 ? qwen_kind : detected;
+  if (detected == DialectKind::kQwen35) return qwen_kind;
+  return detected;
 }
 
 std::string ResolveTokenizerDir(const ModelDialect& d, const std::string& requested) {
-  if (!requested.empty()) return requested;
-  return d.default_tokenizer_dir.empty() ? QwenDefaultTokenizerDir() : d.default_tokenizer_dir;
+  const std::string dir = !requested.empty() ? requested
+                        : d.default_tokenizer_dir.empty() ? QwenDefaultTokenizerDir()
+                                                          : d.default_tokenizer_dir;
+  return ResolveTokenizerCompatDir(dir);
 }
 
 bool ArchNameIsLfm2(std::string_view model_arch) { return model_arch.substr(0, 4) == "lfm2"; }
@@ -319,16 +352,18 @@ bool ArchNameIsLfm2(std::string_view model_arch) { return model_arch.substr(0, 4
 bool ArchNameIsInkling2(std::string_view model_arch) { return model_arch == "inkling2_loop"; }
 
 std::string CheckDefaultTokenizerDir(const ModelDialect& d, const std::string& resolved_dir, bool user_given) {
-  if (d.kind != DialectKind::kQwen4Exp || user_given) return "";
-  if (std::ifstream(JoinPath(resolved_dir, "tokenizer.json"), std::ios::binary)) return "";
-  return "qwen4_exp has no tokenizer of its own to default to: it uses the Qwen3.5 tokenizer, whose default directory '" +
-         resolved_dir + "' has no tokenizer.json (set R4DX_MODELS_ROOT or pass --tokenizer-dir <dir> with the "
-         "Huihui-Qwen3.8-27B-abliterated or base Qwen3.8-27B tokenizer files; the Swift checkpoint's own "
-         "tokenizer.json is not loadable by r4dx)";
+  if (user_given) return "";
+  if (d.kind == DialectKind::kQwen4Moe) {
+    if (std::ifstream(JoinPath(resolved_dir, "tokenizer.json"), std::ios::binary)) return "";
+    return "qwen4_moe's default tokenizer directory '" + resolved_dir +
+           "' has no tokenizer.json (set R4DX_MODELS_ROOT or pass --tokenizer-dir <dir> with Qwen/Qwen4-35B-A3B or "
+           "its tokenizer-compat subdirectory)";
+  }
+  return "";
 }
 
-Qwen4ExpFlags MakeQwen4ExpFlags(int64_t tp, int64_t pp, int64_t mtp, bool dflash_given, bool vision_on, bool images) {
-  Qwen4ExpFlags f;
+Qwen4MoeFlags MakeQwen4MoeFlags(int64_t tp, int64_t pp, int64_t mtp, bool dflash_given, bool vision_on, bool images) {
+  Qwen4MoeFlags f;
   f.tp = tp;
   f.pp = pp;
   f.mtp = mtp;
@@ -338,19 +373,19 @@ Qwen4ExpFlags MakeQwen4ExpFlags(int64_t tp, int64_t pp, int64_t mtp, bool dflash
   return f;
 }
 
-std::string CheckQwen4ExpFlags(const Qwen4ExpFlags& f) {
+std::string CheckQwen4MoeFlags(const Qwen4MoeFlags& f) {
   std::string refused;
   const auto add = [&](const std::string& what) { refused += (refused.empty() ? "" : "; ") + what; };
   if (f.tp != 1) {
-    add("--tp " + std::to_string(f.tp) + " (qwen4_exp splits its own layers over the two cards; there is no tensor parallelism)");
+    add("--tp " + std::to_string(f.tp) + " (qwen4_moe splits its own layers over the two cards; there is no tensor parallelism)");
   }
-  if (f.pp == 2) add("--pp 2 (qwen4_exp already runs as a two-stage pipeline of its own; there is no --pp)");
-  if (f.mtp > 0) add("--mtp " + std::to_string(f.mtp) + " (qwen4_exp has no MTP head)");
-  if (f.dflash) add("--dflash (there is no DFlash drafter for qwen4_exp)");
-  if (f.vision_on) add("--vision on (qwen4_exp is text only)");
-  if (f.images) add("--image (qwen4_exp is text only)");
+  if (f.pp == 2) add("--pp 2 (qwen4_moe already runs as a two-stage pipeline of its own; there is no --pp)");
+  if (f.mtp > 0) add("--mtp " + std::to_string(f.mtp) + " (the qwen4_moe MTP head is not implemented)");
+  if (f.dflash) add("--dflash (there is no DFlash drafter for qwen4_moe)");
+  if (f.vision_on) add("--vision on (qwen4_moe is text only)");
+  if (f.images) add("--image (qwen4_moe is text only)");
   if (refused.empty()) return "";
-  return "qwen4_exp does not support: " + refused + " (docs/qwen4exp.md, \"Known limits\")";
+  return "qwen4_moe does not support: " + refused;
 }
 
 std::string CheckDialectAgainstArch(const ModelDialect& d, std::string_view model_arch) {
@@ -363,13 +398,13 @@ std::string CheckDialectAgainstArch(const ModelDialect& d, std::string_view mode
   if (d.kind == DialectKind::kLfm2 && !arch_is_lfm2) {
     return std::string("dialect lfm2 does not match model architecture '") + std::string(model_arch) + "'";
   }
-  // The two Qwen dialects share one text surface, so either serves any Qwen architecture (qwen3_5 or qwen4_exp);
+  // The Qwen dialects share one text surface, so either serves any Qwen architecture (qwen3_5 or qwen4_moe);
   // a Gemma or LFM2 container is refused (and told which dialect it needs).
   if (d.kind != DialectKind::kGemma4 && arch_is_gemma) {
     return std::string("dialect ") + d.name + " does not match model architecture '" + std::string(model_arch) +
            "' (pass --dialect gemma4)";
   }
-  if ((d.kind == DialectKind::kQwen35 || d.kind == DialectKind::kQwen4Exp) && arch_is_lfm2) {
+  if ((d.kind == DialectKind::kQwen35 || d.kind == DialectKind::kQwen4Moe) && arch_is_lfm2) {
     return std::string("dialect ") + d.name + " does not match model architecture '" + std::string(model_arch) +
            "' (pass --dialect lfm2)";
   }

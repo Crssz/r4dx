@@ -155,8 +155,8 @@ void Engine::LoadAndStart() {
   }
   // DetectArch throws for an unknown `model_arch` (as before); an unreadable header (a test's fake model path) is kQwen35.
   const r4dx::model::Arch container_arch = r4dx::model::DetectArch(opts_.model_opts.container_path);
-  const DialectKind kind = ResolveDialectKindForArch(opts_.dialect, opts_.tokenizer_dir,
-                                                     r4dx::model::ArchName(container_arch));
+  const std::string raw_container_arch_name = r4dx::model::ContainerModelArchName(opts_.model_opts.container_path);
+  const DialectKind kind = ResolveDialectKindForArch(opts_.dialect, opts_.tokenizer_dir, raw_container_arch_name);
   dialect_ = &DialectFor(kind);
   // Batched decode (docs/batch-decode.md) is Qwen3.5-only: refuse an LFM2 container before the multi-GB load (the
   // generic BatchSlots() check after the load below would catch it too, later).
@@ -185,10 +185,10 @@ void Engine::LoadAndStart() {
     const std::string err = CheckDialectAgainstArch(*dialect_, container_arch_name);
     if (!err.empty()) throw std::runtime_error(err);
   }
-  // qwen4_exp (docs/qwen4exp.md): the flags it cannot serve are refused here, with the precise message, before
+  // qwen4_moe (docs/qwen4moe.md): the flags it cannot serve are refused here, with the precise message, before
   // the tokenizer and the model load (which would throw its own, later and less precisely).
-  if (container_arch == r4dx::model::Arch::kQwen4Exp) {
-    const std::string err = CheckQwen4ExpFlags(MakeQwen4ExpFlags(
+  if (container_arch == r4dx::model::Arch::kQwen4Moe) {
+    const std::string err = CheckQwen4MoeFlags(MakeQwen4MoeFlags(
         opts_.tp.world, opts_.model_opts.pp, opts_.model_opts.mtp_draft_k, !opts_.model_opts.dflash_container.empty(),
         opts_.model_opts.vision == r4dx::model::ModelOptions::VisionMode::kOn, /*images=*/false));
     if (!err.empty()) throw std::invalid_argument(err);
@@ -272,7 +272,7 @@ void Engine::LoadAndStart() {
     const int slots = opts_.model_opts.batch_slots;
     if (model_->BatchSlots() != slots) {
       throw std::runtime_error("--batch " + std::to_string(slots) +
-                               ": this model cannot decode in batches (its loader gave no batch slots; Gemma 4, LFM2 and qwen4_exp do not support --batch)");
+                               ": this model cannot decode in batches (its loader gave no batch slots; Gemma 4, LFM2 and qwen4_moe do not support --batch)");
     }
     BatchExecutor::Options bo;
     bo.slots = slots;
@@ -569,6 +569,17 @@ void Engine::RunRequest(PendingRequest& req, r4dx::model::TextModel* port) {
           note_error(400);
           req.sink->OnError(400, e.what());
           return;
+        }
+      } else if (dialect.kind == DialectKind::kQwen4Moe) {
+        // Qwen4-35B-A3B accepts ('xhigh', 'high', 'low', 'off') and raises a conflict error when
+        // enable_thinking=false accompanies a non-'off' reasoning_effort.
+        if (!enable_thinking) {
+          if (extra_context.contains("reasoning_effort") && extra_context["reasoning_effort"] != "off") {
+            extra_context.erase("reasoning_effort");
+          }
+        } else if (req.thinking.template_effort && !extra_context.contains("reasoning_effort")) {
+          const std::string& e = *req.thinking.template_effort;
+          extra_context["reasoning_effort"] = (e == "medium") ? std::string("high") : e;
         }
       } else if (dialect.has_reasoning_effort) {
         if (req.thinking.template_effort && !extra_context.contains("reasoning_effort")) {

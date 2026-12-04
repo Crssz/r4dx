@@ -29,20 +29,20 @@ add_library(r4dx_convert_llama STATIC llama_layout.cpp)
 target_include_directories(r4dx_convert_llama PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(r4dx_convert_llama PUBLIC r4dx_convert)
 
-# r4dx_convert_qwen4exp: the qwen4_exp branch -- its tensor layout, coverage audit, per-(layer, class)
-# trellis KB rule and n-gram sidecar record (qwen4exp_layout.hpp), and the virtual AWQ source that
+# r4dx_convert_qwen4moe: the qwen4_moe branch -- its tensor layout, coverage audit, per-(layer, class)
+# trellis KB rule and n-gram sidecar record (qwen4moe_layout.hpp), and the virtual AWQ source that
 # presents compressed-tensors pack-quantized linears as bf16 `<b>.weight` tensors (awq_source.hpp).
 # Plain C++, no HIP, no weights.
-add_library(r4dx_convert_qwen4exp STATIC qwen4exp_layout.cpp awq_source.cpp)
-target_include_directories(r4dx_convert_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(r4dx_convert_qwen4exp PUBLIC r4dx_convert)
+add_library(r4dx_convert_qwen4moe STATIC qwen4moe_layout.cpp awq_source.cpp)
+target_include_directories(r4dx_convert_qwen4moe PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(r4dx_convert_qwen4moe PUBLIC r4dx_convert)
 
 # r4dx_convert_qwen35moe: the qwen3_5_moe branch (Ornith-1.5-122B, docs/qwen35moe-plan.md) -- its tensor layout and coverage
-# audit (qwen35moe_layout.hpp, built on qwen4_exp's Kit) and the virtual per-expert source over HF's fused expert tensors
+# audit (qwen35moe_layout.hpp, built on qwen4_moe's Kit) and the virtual per-expert source over HF's fused expert tensors
 # (fused_experts_source.hpp). Plain C++, no HIP, no weights.
 add_library(r4dx_convert_qwen35moe STATIC qwen35moe_layout.cpp fused_experts_source.cpp)
 target_include_directories(r4dx_convert_qwen35moe PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(r4dx_convert_qwen35moe PUBLIC r4dx_convert r4dx_convert_qwen4exp)
+target_link_libraries(r4dx_convert_qwen35moe PUBLIC r4dx_convert r4dx_convert_qwen4moe)
 
 # r4dx_convert_inkling2: the inkling2_loop branch (docs/inkling2-plan.md 4) -- its tensor layout and coverage audit
 # (inkling2_layout.hpp) over the pure expert decoder (inkling2_expert_codec.hpp, NVFP4 / MXFP8 -> f32). Plain C++,
@@ -57,5 +57,5 @@ target_link_libraries(r4dx_convert_hy_v3 PUBLIC r4dx_convert)
 
 if(R4DX_BUILD_CONVERT)
   add_executable(r4dx-convert main.cpp)
-  target_link_libraries(r4dx-convert PRIVATE r4dx_convert r4dx_convert_gemma r4dx_convert_lfm2 r4dx_convert_llama r4dx_convert_qwen4exp r4dx_convert_qwen35moe r4dx_convert_inkling2 r4dx_convert_hy_v3)
+  target_link_libraries(r4dx-convert PRIVATE r4dx_convert r4dx_convert_gemma r4dx_convert_lfm2 r4dx_convert_llama r4dx_convert_qwen4moe r4dx_convert_qwen35moe r4dx_convert_inkling2 r4dx_convert_hy_v3)
 endif()

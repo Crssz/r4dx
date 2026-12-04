@@ -29,7 +29,7 @@
 
 #include "nlohmann/json.hpp"
 #include "qwen35moe_model.h"
-#include "r4dx/model/qwen4exp/moe_trellis_grouped.h"
+#include "r4dx/model/qwen4moe/moe_trellis_grouped.h"
 #include "tp/tp_comm_noop.h"
 
 using r4dx::model::Qwen35MoeModel;
@@ -181,14 +181,14 @@ int main(int argc, char** argv) {
         pos = semi + 1;
       }
       for (const auto& [gu, dn] : pairs) {
-        if (r4dx::model::qwen4exp::GroupedQ35Tp2SetSplits(gu, dn) != hipSuccess) throw std::runtime_error("bad split pair");
+        if (r4dx::model::qwen4moe::GroupedQ35Tp2SetSplits(gu, dn) != hipSuccess) throw std::runtime_error("bad split pair");
         char tag[64];
         std::snprintf(tag, sizeof tag, "noop splits gate_up %d down %d", gu, dn);
         const Series r = RunDecode(*m, prompt, a);
         Report(tag, r);
         out["sweep"].push_back({{"gu", gu}, {"down", dn}, {"gpu_ms", Median(r.gpu)}});
       }
-      r4dx::model::qwen4exp::GroupedQ35Tp2SetSplits(r4dx::model::qwen4exp::kGroupedQ35Tp2GuSkg, r4dx::model::qwen4exp::kGroupedQ35Tp2DownSkg);
+      r4dx::model::qwen4moe::GroupedQ35Tp2SetSplits(r4dx::model::qwen4moe::kGroupedQ35Tp2GuSkg, r4dx::model::qwen4moe::kGroupedQ35Tp2DownSkg);
     }
 
     const Series r = RunDecode(*m, prompt, a);

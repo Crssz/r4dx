@@ -177,7 +177,7 @@ Start with the ones that save the most launches per visit, and check each agains
 
 ### S5. HIP graph for the decode step
 
-Precedent: `CaptureDecodeGraph` in `src/model/qwen4exp_stage.cpp` (capture, instantiate, replay, plus a fuse-mask check).
+Precedent: `CaptureDecodeGraph` in `src/model/qwen4moe_stage.cpp` (capture, instantiate, replay, plus a fuse-mask check).
 Needs S1 (no host syncs inside the step). Then:
 
 1. Every position-dependent kernel argument (`pos0`, `ctx`, ring slot) must come from a **device scalar**, not a kernel

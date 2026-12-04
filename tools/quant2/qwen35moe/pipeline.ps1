@@ -1,6 +1,6 @@
 ﻿# qwen3_5_moe (Ornith-1.5-122B) trellis pipeline: calibration corpus -> per-layer Hessians -> oracles at KB 3 and KB 4 ->
 # allocation under the per-card budget -> container (docs/qwen35moe-plan.md M4; the counterpart of
-# tools\quant2\qwen4exp\pipeline.ps1). Without -Run NOTHING executes: every stage prints the exact commands it would run, and
+# tools\quant2\qwen4moe\pipeline.ps1). Without -Run NOTHING executes: every stage prints the exact commands it would run, and
 # `-Stage budget` (also printed by every plan) gives the disk and GPU-time budget.
 #
 #   .\tools\quant2\qwen35moe\pipeline.ps1 -Stage all -Layers 0..47            # print the whole chain (plan + budget)

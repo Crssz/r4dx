@@ -1,5 +1,5 @@
 // Qwen35GroupedMoeDecode -- the qwen3_5_moe sparse MoE block for ONE decode token (M = 1) entirely on the device, no host
-// synchronization (docs/qwen35moe-plan.md section 7; the qwen4_exp counterpart is RunMoeGroupedDecode in qwen4exp_stage.cpp):
+// synchronization (docs/qwen35moe-plan.md section 7; the qwen4_moe counterpart is RunMoeGroupedDecode in qwen4moe_stage.cpp):
 //
 //   router GEMM (bf16) -> route (softmax, top-k, norm) -> shared expert (bf16 GEMVs, sigmoid gate logit) -> sort the k ids
 //   -> input transform (gate_up) -> grouped trellis GEMV gate_up -> silu * up fused with the down input transform
@@ -36,7 +36,7 @@ struct Qwen35MoeTrellisPtrs {
 };
 
 // The router / shared-expert linears of the layer (bf16 [experts, hidden], [1024, hidden] x2, [hidden, 1024], [1, hidden]).
-// (Not qwen4exp::MoeWeights: that name exists twice in namespace qwen4exp -- moe_block.h and qwen4exp_weights.h -- and the stage side
+// (Not qwen4moe::MoeWeights: that name exists twice in namespace qwen4moe -- moe_block.h and qwen4moe_weights.h -- and the stage side
 // must not see the container side's.)
 struct Qwen35GroupedMoeWeights {
   const QuantLinear* router = nullptr;

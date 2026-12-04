@@ -1,5 +1,5 @@
 """tools/quant2/qwen35moe/oracle_q35.py -- the trellis oracle of one qwen3_5_moe layer at one rate (docs/qwen35moe-plan.md M4;
-the counterpart of tools/quant2/qwen4exp/oracle_q4.py).
+the counterpart of tools/quant2/qwen4moe/oracle_q4.py).
 
     <python>  tools\\quant2\\qwen35moe\\oracle_q35.py quantize --layer 3 --K 3 --out-dir E:\\models\\r4dx\\q35moe\\oracle-k3
     ... oracle_q35.py manifest --out-dir E:\\models\\r4dx\\q35moe\\oracle-k3

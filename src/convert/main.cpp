@@ -22,8 +22,8 @@
 //                [--trellis-from <oracle dir or its weights_override.json>
 //                 [--trellis-manifest-sha256 <hex>] [--trellis-verify full|none]
 //                 [--trellis-allow-basis exl3] [--trellis-prescale-log2 <int>]]
-//                [--ngram-sidecar <tools/reference/qwen4exp/ngram_sidecar.py output>]  (qwen4_exp only; required there)
-//                [--plan-only]  (qwen4_exp only: register, audit and plan every tensor, print the container's
+//                [--ngram-sidecar <tools/reference/qwen4moe/ngram_sidecar.py output>]  (qwen4_moe only; required there)
+//                [--plan-only]  (qwen4_moe only: register, audit and plan every tensor, print the container's
 //                 tensor count / data bytes / header size and per-phase seconds, then exit WITHOUT writing --output)
 //
 // --trellis-from (docs/trellis-kernel.md sections 2-3, trellis_import.hpp) IMPORTS the EXL3/QTIP
@@ -201,11 +201,11 @@
 // and an unrotated run a rotated one, and the reconstruction check compares against fold(W). Qwen keeps
 // the `--trellis-from needs --rotate none` refusal.
 //
-// qwen4_exp (docs/qwen4exp-plan.md 4.11 item 3; src/convert/qwen4exp_layout.{hpp,cpp}, awq_source.{hpp,cpp}):
-// a checkpoint whose config.json says model_type "qwen4_exp" takes the qwen4_exp branch. Its AWQ source
+// qwen4_moe (docs/qwen4moe-plan.md 4.11 item 3; src/convert/qwen4moe_layout.{hpp,cpp}, awq_source.{hpp,cpp}):
+// a checkpoint whose config.json says model_type "qwen4_moe" takes the qwen4_moe branch. Its AWQ source
 // (compressed-tensors pack-quantized int4, group 128: `<b>.weight_packed/_scale/_zero_point/_shape`) is read
 // through a virtual source that presents each quad as one bf16 `<b>.weight` dequantized on demand, bit for
-// bit as tools/reference/qwen4exp/awq_dequant.py does; every body linear then goes through the same
+// bit as tools/reference/qwen4moe/awq_dequant.py does; every body linear then goes through the same
 // --layouts / --keep-bf16 / --ldlq / --w4a16-group-rule / --trellis-from machinery as the other archs (a
 // trellis manifest is keyed by HF names; gate+up of one expert is one two-part linear; every expert of a
 // layer's class must share one KB). Required: --ngram-sidecar <file> (the n-gram table's r4dx sidecar:
@@ -215,9 +215,9 @@
 // anything else unconsumed fails the run before the header is written.
 // --layers N (N < the config's num_hidden_layers) writes a PREFIX container: the globals (embedding, final mixer, lm_head) and layers
 // [0, N) only, with `__metadata__.layers_present` = N (written only then, so a full container's header is unchanged); the recorded
-// model_config still says every layer, and Qwen4ExpContainer::Inspect / Load / Qwen4ExpModel serve the N present layers and refuse a
+// model_config still says every layer, and Qwen4MoeContainer::Inspect / Load / Qwen4MoeModel serve the N present layers and refuse a
 // range beyond them. Used to validate the runtime on the REAL weights' first layers against real_ref.py's layer goldens
-// (tests/model/qwen4exp/test_model_q4exp_real_prefix.cpp): `--layers 4 --layouts bf16 --lm-head w4a16 --w4a16-group-rule "^lm_head$=32"
+// (tests/model/qwen4moe/test_model_q4moe_real_prefix.cpp): `--layers 4 --layouts bf16 --lm-head w4a16 --w4a16-group-rule "^lm_head$=32"
 // --kv-calib <kv_calib.json> --ngram-sidecar <sidecar>` is 20.9 GiB of data written in 42 s.
 //
 //   r4dx-convert --selftest --selftest-input <small .safetensors, one 2D bf16 tensor "w">
@@ -288,7 +288,7 @@
 #include "awq_source.hpp"
 #include "fused_experts_source.hpp"
 #include "qwen35moe_layout.hpp"
-#include "qwen4exp_layout.hpp"
+#include "qwen4moe_layout.hpp"
 
 namespace {
 
@@ -519,7 +519,7 @@ struct AppArgs {
   r4dx_convert::trellis::TrellisOptions trellis;
   bool trellis_options = false;
 
-  // --ngram-sidecar (qwen4_exp only, required there): the n-gram table's sidecar file.
+  // --ngram-sidecar (qwen4_moe only, required there): the n-gram table's sidecar file.
   std::string ngram_sidecar;
   bool plan_only = false;
 };
@@ -1819,8 +1819,8 @@ ReusePlan PlanReuse(const r4dx_convert::BaselineContainer& b, const ContainerWri
 int RunRotationOut(const AppArgs& args) {
   const std::string config_text = ReadFile(args.input + "\\config.json");
   const nlohmann::json config = nlohmann::json::parse(config_text);
-  if (config.value("model_type", std::string()) == r4dx_convert::qwen4exp::kModelArch)
-    throw std::runtime_error("--rotation-out: qwen4_exp checkpoints are not rotated (--rotate is refused for them)");
+  if (config.value("model_type", std::string()) == r4dx_convert::qwen4moe::kModelArch)
+    throw std::runtime_error("--rotation-out: qwen4_moe checkpoints are not rotated (--rotate is refused for them)");
   RotationSource rot(args.rotate, args.rotation_seed, args.rotation_seed_explicit,
                      config.at("text_config"));
   const auto tensors = rot.Tensors();
@@ -1884,13 +1884,14 @@ int RunConvert(const AppArgs& args) {
   // Gemma 4 (gemma_layout.hpp): the Gemma branch below registers its own tensors; the Qwen code that
   // follows is reached only when this is false, so a Qwen run is exactly what it was.
   const bool is_gemma = config.value("model_type", std::string()) == r4dx_convert::gemma::kModelArch;
-  const bool is_qwen4 = config.value("model_type", std::string()) == r4dx_convert::qwen4exp::kModelArch;
+  const std::string qwen4_model_type = config.value("model_type", std::string());
+  const bool is_qwen4 = r4dx_convert::qwen4moe::IsQwen4ModelType(qwen4_model_type);
   // qwen3_5_moe (Ornith-1.5-122B, qwen35moe_layout.hpp): text only, HF's fused experts read through the virtual source.
   const bool is_q35moe = config.value("model_type", std::string()) == r4dx_convert::qwen35moe::kModelArch;
   if (!is_qwen4 && !args.ngram_sidecar.empty())
-    throw std::runtime_error("--ngram-sidecar applies to qwen4_exp checkpoints only (this one is not qwen4_exp)");
+    throw std::runtime_error("--ngram-sidecar applies to qwen4_moe checkpoints only (this one is not qwen4_moe)");
   if (!is_qwen4 && !is_q35moe && !is_inkling2 && args.plan_only)
-    throw std::runtime_error("--plan-only applies to qwen4_exp, qwen3_5_moe and inkling2_loop checkpoints only");
+    throw std::runtime_error("--plan-only applies to qwen4_moe, qwen3_5_moe and inkling2_loop checkpoints only");
   r4dx_convert::qwen35moe::TextShape mshape;
   if (is_q35moe) {
     if (args.mtp == 1)
@@ -1906,32 +1907,32 @@ int RunConvert(const AppArgs& args) {
       throw std::runtime_error("qwen3_5_moe: quantization_config is present; only a bf16 checkpoint is converted");
     mshape = r4dx_convert::qwen35moe::ParseTextConfig(config);
   }
-  // qwen4_exp: text only in milestone 1, one scheme, one layout path. Refused before any shard is opened.
-  r4dx_convert::qwen4exp::TextShape qshape;
-  r4dx_convert::qwen4exp::NgramSidecar ngram;
+  // qwen4_moe: text only in milestone 1, one scheme, one layout path. Refused before any shard is opened.
+  r4dx_convert::qwen4moe::TextShape qshape;
+  r4dx_convert::qwen4moe::NgramSidecar ngram;
   if (is_qwen4) {
     if (args.ngram_sidecar.empty())
-      throw std::runtime_error("qwen4_exp needs --ngram-sidecar <file> (tools/reference/qwen4exp/ngram_sidecar.py "
+      throw std::runtime_error("qwen4_moe needs --ngram-sidecar <file> (tools/reference/qwen4moe/ngram_sidecar.py "
                                "repack's output): the n-gram table is not stored in the container");
     if (args.vision == 1 || args.mtp == 1)
-      throw std::runtime_error("--vision on / --mtp on: the qwen4_exp branch converts the text model only "
+      throw std::runtime_error("--vision on / --mtp on: the qwen4_moe branch converts the text model only "
                                "(vision.* and mtp.* are skipped)");
     if (!args.draft_vocab_ids.empty())
-      throw std::runtime_error("--draft-vocab-ids needs the MTP head, which the qwen4_exp branch does not convert");
+      throw std::runtime_error("--draft-vocab-ids needs the MTP head, which the qwen4_moe branch does not convert");
     if (r4dx_convert::ParseRotationKind(args.rotate) != r4dx_convert::RotationKind::kNone)
-      throw std::runtime_error("--rotate " + args.rotate + ": not supported for qwen4_exp (the gated residual's "
+      throw std::runtime_error("--rotate " + args.rotate + ": not supported for qwen4_moe (the gated residual's "
                                "4-stream layout has no rotation fold)");
     if (args.record_reuse_guard || !args.reuse_from.empty())
-      throw std::runtime_error("--record-reuse-guard / --reuse-tensors-from are not supported for qwen4_exp yet "
+      throw std::runtime_error("--record-reuse-guard / --reuse-tensors-from are not supported for qwen4_moe yet "
                                "(the guard reads model.safetensors.index.json and hashes every shard)");
     const auto qc = config.find("quantization_config");
     if (qc != config.end() && qc->is_object() &&
         !(qc->contains("format") && qc->at("format") == "pack-quantized"))
-      throw std::runtime_error("qwen4_exp: quantization_config.format is " +
+      throw std::runtime_error("qwen4_moe: quantization_config.format is " +
                                (qc->contains("format") ? qc->at("format").dump() : std::string("missing")) +
                                "; only a bf16 checkpoint or compressed-tensors \"pack-quantized\" is converted");
-    qshape = r4dx_convert::qwen4exp::ParseTextConfig(config);
-    ngram = r4dx_convert::qwen4exp::ReadNgramSidecar(args.ngram_sidecar, qshape, config);
+    qshape = r4dx_convert::qwen4moe::ParseTextConfig(config);
+    ngram = r4dx_convert::qwen4moe::ReadNgramSidecar(args.ngram_sidecar, qshape, config);
   }
   if (!is_gemma && args.audio == 1)
     throw std::runtime_error("--audio applies to Gemma 4 checkpoints only (this one is not gemma4_unified)");
@@ -2067,7 +2068,7 @@ int RunConvert(const AppArgs& args) {
               << " lm_head=" << (lm_head_layouts.mxfp8 ? "mxfp8" : "bf16") << "\n";
   if (is_q35moe) std::cout << "[r4dx-convert] arch=" << r4dx_convert::qwen35moe::kModelArch << "\n";
   if (is_qwen4)
-    std::cout << "[r4dx-convert] arch=" << r4dx_convert::qwen4exp::kModelArch << " ngram-sidecar=" << ngram.path
+    std::cout << "[r4dx-convert] arch=" << qwen4_model_type << " ngram-sidecar=" << ngram.path
               << " (" << ngram.rows << " rows x " << ngram.row_bytes << " B, body sha256 " << ngram.sha256 << ")\n";
 
   // The BYTE LAYOUT is identical in both modes (docs/container-format.md "How the quantized values
@@ -2179,7 +2180,7 @@ int RunConvert(const AppArgs& args) {
   }
 
   ShardedModel model(args.input);
-  // A compressed-tensors pack-quantized checkpoint (qwen4_exp's AWQ) is read through the virtual source:
+  // A compressed-tensors pack-quantized checkpoint (qwen4_moe's AWQ) is read through the virtual source:
   // every `<b>.weight_packed/_scale/_zero_point/_shape` quad appears as one bf16 `<b>.weight`. Any other
   // checkpoint is untouched (0 linears, nothing installed).
   const auto t_awq0 = std::chrono::steady_clock::now();
@@ -2189,9 +2190,9 @@ int RunConvert(const AppArgs& args) {
               << " pack-quantized linear(s) (int4, group 128, asymmetric) dequantized to bf16 on demand\n";
   if (is_qwen4 && config.contains("quantization_config") && config.at("quantization_config").is_object() &&
       awq_linears == 0)
-    throw std::runtime_error("qwen4_exp: config.json says pack-quantized but the checkpoint has no "
+    throw std::runtime_error("qwen4_moe: config.json says pack-quantized but the checkpoint has no "
                              "*.weight_packed tensors");
-  // qwen3_5_moe: HF's fused 3-D expert tensors appear as per-expert 2-D bf16 tensors (zero-copy views of the shard mapping).
+  // qwen3_5_moe / qwen4_moe: HF's fused 3-D expert tensors appear as per-expert 2-D bf16 tensors (zero-copy views of the shard mapping).
   size_t fused_expert_tensors = 0;
   if (is_q35moe) {
     fused_expert_tensors = r4dx_convert::fused_experts::InstallFusedExpertsSource(model);
@@ -2199,6 +2200,12 @@ int RunConvert(const AppArgs& args) {
       throw std::runtime_error("qwen3_5_moe: the checkpoint has no fused mlp.experts.gate_up_proj / down_proj tensors");
     std::cout << "[r4dx-convert] fused experts source: " << fused_expert_tensors
               << " virtual per-expert tensor(s) over the fused gate_up_proj / down_proj\n";
+  } else if (is_qwen4 && awq_linears == 0) {
+    fused_expert_tensors = r4dx_convert::fused_experts::InstallFusedExpertsSource(model);
+    if (fused_expert_tensors > 0) {
+      std::cout << "[r4dx-convert] fused experts source: " << fused_expert_tensors
+                << " virtual per-expert tensor(s) over the fused gate_up_proj / down_proj\n";
+    }
   }
   const auto t_reg0 = std::chrono::steady_clock::now();
   ContainerWriter writer;
@@ -2375,7 +2382,7 @@ int RunConvert(const AppArgs& args) {
     std::vector<float> norm;
   };
   std::map<std::string, VerifyFold> verify_folds;  // HF name -> its fold (rotated trellis imports)
-  // qwen4_exp --trellis-from: container base of every routed-expert linear -> its imported KB (0 = not
+  // qwen4_moe --trellis-from: container base of every routed-expert linear -> its imported KB (0 = not
   // imported), for the per-(layer, class) KB rule.
   std::unordered_map<std::string, int> trellis_kb;
 
@@ -2780,9 +2787,9 @@ int RunConvert(const AppArgs& args) {
     }
   }
 
-  // ---- qwen4_exp branch (qwen4exp_layout.cpp): the whole text stack, through the closures above ---------
+  // ---- qwen4_moe branch (qwen4moe_layout.cpp): the whole text stack, through the closures above ---------
   if (is_qwen4) {
-    namespace qw = r4dx_convert::qwen4exp;
+    namespace qw = r4dx_convert::qwen4moe;
     qw::Kit kit;
     kit.all_names = [&model]() { return model.AllNames(); };
     kit.has = [&model](const std::string& n) { return model.Has(n); };
@@ -2809,7 +2816,7 @@ int RunConvert(const AppArgs& args) {
     // The coverage audit: nothing in the checkpoint may be silently left out of the container.
     const std::vector<std::string> unconsumed = qw::UnconsumedTensors(model.AllNames(), consumed, layers);
     if (!unconsumed.empty()) {
-      std::string msg = "r4dx-convert (qwen4_exp): " + std::to_string(unconsumed.size()) +
+      std::string msg = "r4dx-convert (qwen4_moe): " + std::to_string(unconsumed.size()) +
                         " checkpoint tensor(s) are not converted and not skipped on purpose (a mis-guessed "
                         "tensor name, or a tensor this converter does not know):";
       for (size_t k = 0; k < unconsumed.size() && k < 20; ++k) msg += "\n  " + unconsumed[k];
@@ -2854,7 +2861,7 @@ int RunConvert(const AppArgs& args) {
       if (unconsumed.size() > 20) msg += "\n  ... and " + std::to_string(unconsumed.size() - 20) + " more";
       throw std::runtime_error(msg);
     }
-    if (trellis.Enabled()) r4dx_convert::qwen4exp::CheckExpertKbUniform(trellis_kb);
+    if (trellis.Enabled()) r4dx_convert::qwen4moe::CheckExpertKbUniform(trellis_kb);
   }
 
   for (int i = 0; i < ((is_gemma || is_lfm2 || is_llama || is_inkling2 || is_qwen4 || is_q35moe) ? 0 : layers); ++i) {
@@ -2913,7 +2920,7 @@ int RunConvert(const AppArgs& args) {
 
   // Everything from here on is outside the rotated stack and is never folded: the runtime applies
   // x Q after the embedding gather and x Q^T before final_norm (docs/quant2.md section 3).
-  // (the Gemma / LFM2 / qwen4_exp branches above registered these; LFM2's head comes from the tied embedding)
+  // (the Gemma / LFM2 / qwen4_moe branches above registered these; LFM2's head comes from the tied embedding)
   if (!is_gemma && !is_lfm2 && !is_llama && !is_inkling2 && !is_qwen4 && !is_q35moe) {
     add_bf16("model.language_model.embed_tokens.weight", "text.embed_tokens");
     add_bf16("model.language_model.norm.weight", "text.final_norm");
@@ -3246,16 +3253,16 @@ int RunConvert(const AppArgs& args) {
         " -- the trellis layout only (<base>.trellis.w|suh|svh, __metadata__.quant.trellis); "
         "--keep-bf16 bases (r4dx_convert_run.keep_bf16_linears) bf16 only";
   }
-  // qwen4_exp: the Qwen summary above does not describe this container; model_arch and the sidecar record are
-  // what the loader reads (plan 4.11 item 3). Written ONLY for qwen4_exp.
+  // qwen4_moe: the Qwen summary above does not describe this container; model_arch and the sidecar record are
+  // what the loader reads (plan 4.11 item 3). Written ONLY for qwen4_moe.
   if (is_qwen4) {
     namespace fs = std::filesystem;
     fs::path in = fs::u8path(args.input).lexically_normal();
     if (!in.has_filename()) in = in.parent_path();
     metadata["model_id"] = in.filename().u8string();
-    metadata["model_arch"] = r4dx_convert::qwen4exp::kModelArch;
+    metadata["model_arch"] = qwen4_model_type;
     // --layers N < the config's layer count: a PREFIX container (globals + layers [0, N)). The loader reads this key
-    // (Qwen4ExpContainer::Inspect); a full container carries no key, so its header is unchanged.
+    // (Qwen4MoeContainer::Inspect); a full container carries no key, so its header is unchanged.
     if (layers < num_layers_total) metadata["layers_present"] = layers;
     metadata["ngram_sidecar"] = ngram.ToJson();
     const std::string body = trellis.Enabled()
@@ -3410,7 +3417,7 @@ int RunConvert(const AppArgs& args) {
                   : nlohmann::json{"vision.* (model.visual.*): text only", "mtp.*: not converted yet"};
   }
   if (is_qwen4) {
-    metadata["r4dx_convert_run"]["arch"] = r4dx_convert::qwen4exp::kModelArch;
+    metadata["r4dx_convert_run"]["arch"] = r4dx_convert::qwen4moe::kModelArch;
     metadata["r4dx_convert_run"]["awq_source"] =
         awq_linears > 0 ? nlohmann::json({{"format", "pack-quantized"}, {"num_bits", 4}, {"group_size", 128},
                                            {"symmetric", false}, {"linears", awq_linears}})

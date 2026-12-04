@@ -225,6 +225,7 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
     sel.sel_stride = sel_stride_;
     sel.ratio = ratio;
     sel.topk = topk_;
+    sel.blocks_max = sc.blocks_max;
     R4DX_HIP_CHECK(r4dx_q4_qsa_select(&sel, stream));
     if (mark_fn) mark_fn("qsa.select");
   }

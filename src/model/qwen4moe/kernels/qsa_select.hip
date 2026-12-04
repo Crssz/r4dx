@@ -30,14 +30,15 @@ using qsa::Bf16ToFloat;
 namespace {
 
 constexpr int kScoreThreads = 256;
-constexpr int kSelThreads = 1024;
+constexpr int kSelThreads = 512;
 constexpr int kSelWaves = kSelThreads / 32;
 constexpr int kIndexDim = 128;
 constexpr int kIndexHeads = 4;
 constexpr float kSqrtIndexDim = 11.313708498984761f;  // sqrt(128) as an fp32 divisor (HF: / math.sqrt(128))
 
-// thread = one block key (one 256-byte row); RPT queries of consecutive rows share every key load.
-template <int RPT>
+// thread = KEYS block keys (256-byte rows, 256 apart); RPT queries of consecutive rows share every key load, and the keys of a thread
+// share every q read from LDS. Per (row, head, key) the accumulation order over the dims is unchanged.
+template <int RPT, int KEYS>
 __global__ __launch_bounds__(kScoreThreads) void ScoreKernel(Q4QsaScoreArgs a) {
   // [dim quad][RPT * 4 query-head slots][4 dims]: a wave reads one 16-byte slot per query head, all lanes the same
   __shared__ __attribute__((aligned(16))) float qlds[(kIndexDim / 4) * RPT * kIndexHeads * 4];
@@ -54,7 +55,7 @@ __global__ __launch_bounds__(kScoreThreads) void ScoreKernel(Q4QsaScoreArgs a) {
     }
     nb_max = max(nb_max, nb[i]);
   }
-  if (static_cast<int>(blockIdx.x) * kScoreThreads >= nb_max) return;  // uniform over the workgroup
+  if (static_cast<int>(blockIdx.x) * kScoreThreads * KEYS >= nb_max) return;  // uniform over the workgroup
 
   for (int idx = threadIdx.x; idx < RPT * kIndexHeads * kIndexDim; idx += kScoreThreads) {
     const int i = idx / (kIndexHeads * kIndexDim);
@@ -66,24 +67,31 @@ __global__ __launch_bounds__(kScoreThreads) void ScoreKernel(Q4QsaScoreArgs a) {
   }
   __syncthreads();
 
-  const int b = blockIdx.x * kScoreThreads + threadIdx.x;
-  if (b >= nb_max) return;
-  float acc[RPT][kIndexHeads];
+  const int b0 = blockIdx.x * kScoreThreads * KEYS + threadIdx.x;
+  float acc[KEYS][RPT][kIndexHeads];
+  const uint4* key[KEYS];
 #pragma unroll
-  for (int i = 0; i < RPT; ++i)
+  for (int k = 0; k < KEYS; ++k) {
+    const int b = b0 + k * kScoreThreads;
+    key[k] = reinterpret_cast<const uint4*>(a.block_keys + static_cast<int64_t>(b < nb_max ? b : 0) * kIndexDim);
 #pragma unroll
-    for (int h = 0; h < kIndexHeads; ++h) acc[i][h] = 0.0f;
+    for (int i = 0; i < RPT; ++i)
+#pragma unroll
+      for (int h = 0; h < kIndexHeads; ++h) acc[k][i][h] = 0.0f;
+  }
 
-  const uint4* key = reinterpret_cast<const uint4*>(a.block_keys + static_cast<int64_t>(b) * kIndexDim);
-#pragma unroll 2
+#pragma unroll 1
   for (int c = 0; c < kIndexDim / 8; ++c) {
-    const uint4 raw = key[c];
-    const unsigned w[4] = {raw.x, raw.y, raw.z, raw.w};
-    float kf[8];
+    float kf[KEYS][8];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      kf[2 * j] = __uint_as_float(w[j] << 16);
-      kf[2 * j + 1] = __uint_as_float(w[j] & 0xffff0000u);
+    for (int k = 0; k < KEYS; ++k) {
+      const uint4 raw = key[k][c];
+      const unsigned w[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        kf[k][2 * j] = __uint_as_float(w[j] << 16);
+        kf[k][2 * j + 1] = __uint_as_float(w[j] & 0xffff0000u);
+      }
     }
 #pragma unroll
     for (int qd = 0; qd < 2; ++qd) {
@@ -93,24 +101,34 @@ __global__ __launch_bounds__(kScoreThreads) void ScoreKernel(Q4QsaScoreArgs a) {
 #pragma unroll
         for (int h = 0; h < kIndexHeads; ++h) {
           const float4 q = *reinterpret_cast<const float4*>(&qlds[(dq * RPT * kIndexHeads + i * kIndexHeads + h) * 4]);
-          acc[i][h] += kf[qd * 4 + 0] * q.x;
-          acc[i][h] += kf[qd * 4 + 1] * q.y;
-          acc[i][h] += kf[qd * 4 + 2] * q.z;
-          acc[i][h] += kf[qd * 4 + 3] * q.w;
+#pragma unroll
+          for (int k = 0; k < KEYS; ++k) {
+            // bf16 x bf16 products are exact in fp32, so fma == (rounded mul, add): bit-identical to the unfused sequence
+            acc[k][i][h] = __builtin_fmaf(kf[k][qd * 4 + 0], q.x, acc[k][i][h]);
+            acc[k][i][h] = __builtin_fmaf(kf[k][qd * 4 + 1], q.y, acc[k][i][h]);
+            acc[k][i][h] = __builtin_fmaf(kf[k][qd * 4 + 2], q.z, acc[k][i][h]);
+            acc[k][i][h] = __builtin_fmaf(kf[k][qd * 4 + 3], q.w, acc[k][i][h]);
+          }
         }
     }
   }
 #pragma unroll
-  for (int i = 0; i < RPT; ++i) {
-    if (b < nb[i]) {
-      float s = 0.0f;  // +0 start: relu results and their sum are never -0
+  for (int k = 0; k < KEYS; ++k) {
+    const int b = b0 + k * kScoreThreads;
 #pragma unroll
-      for (int h = 0; h < kIndexHeads; ++h) s += fmaxf(acc[i][h], 0.0f);
-      a.scores[static_cast<int64_t>(r0 + i) * a.score_stride + b] = s / kSqrtIndexDim;
+    for (int i = 0; i < RPT; ++i) {
+      if (b < nb[i]) {
+        float s = 0.0f;  // +0 start: relu results and their sum are never -0
+#pragma unroll
+        for (int h = 0; h < kIndexHeads; ++h) s += fmaxf(acc[k][i][h], 0.0f);
+        a.scores[static_cast<int64_t>(r0 + i) * a.score_stride + b] = s / kSqrtIndexDim;
+      }
     }
   }
 }
-
+// NREG > 0: the row's scores (at most NREG * 1024 of them) are read once into registers and every pass works from there; NREG == 0:
+// every pass re-reads them from global memory (any row length). Same arithmetic either way.
+template <int NREG>
 __global__ __launch_bounds__(kSelThreads) void SelectKernel(Q4QsaSelectArgs a) {
   __shared__ uint32_t hist[256];
   __shared__ uint32_t wave_sel[kSelWaves];
@@ -130,6 +148,16 @@ __global__ __launch_bounds__(kSelThreads) void SelectKernel(Q4QsaSelectArgs a) {
     return;
   }
   const uint32_t* scores = reinterpret_cast<const uint32_t*>(a.scores) + static_cast<int64_t>(r) * a.score_stride;
+  constexpr int kIt = NREG > 0 ? NREG : 1;
+  uint32_t kreg[kIt];
+  if constexpr (NREG > 0) {
+#pragma unroll
+    for (int i = 0; i < NREG; ++i) {
+      const int b = tid + i * kSelThreads;
+      kreg[i] = b < nb ? scores[b] : 0u;
+    }
+  }
+  const int iters = NREG > 0 ? NREG : (nb + kSelThreads - 1) / kSelThreads;
 
   // ---- 1. radix select of the K-th largest key ----
   uint32_t prefix = 0, mask = 0;
@@ -138,28 +166,51 @@ __global__ __launch_bounds__(kSelThreads) void SelectKernel(Q4QsaSelectArgs a) {
     const int shift = 24 - 8 * pass;
     if (tid < 256) hist[tid] = 0;
     __syncthreads();
-    for (int b = tid; b < nb; b += kSelThreads) {
-      const uint32_t key = scores[b];
-      if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 255u], 1u);
-    }
-    __syncthreads();
-    if (tid == 0) {
-      uint32_t running = 0;
-      uint32_t digit = 0, above = 0;
-      for (int dgt = 255; dgt >= 0; --dgt) {
-        const uint32_t c = hist[dgt];
-        if (running + c >= krem) {
-          digit = static_cast<uint32_t>(dgt);
-          above = running;
-          break;
+#pragma unroll
+    for (int i = 0; i < (NREG > 0 ? NREG : 1); ++i) {
+      if constexpr (NREG > 0) {
+        if (tid + i * kSelThreads < nb) {
+          const uint32_t key = kreg[i];
+          if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 255u], 1u);
         }
-        running += c;
+      } else {
+        for (int b = tid; b < nb; b += kSelThreads) {
+          const uint32_t key = scores[b];
+          if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 255u], 1u);
+        }
       }
-      s_digit = digit;
-      s_above = above;
-      if (pass == 3) s_neq = hist[digit];
     }
     __syncthreads();
+    if (wave == 0) {
+      // Parallel form of the serial top-down scan: lane l owns the 8 bins 255 - 8 l .. 248 - 8 l; the first lane whose inclusive count
+      // reaches krem owns the digit (same digit / `above` as scanning the 256 bins one by one from the top).
+      uint32_t h8[8], tot = 0;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        h8[j] = hist[255 - 8 * lane - j];
+        tot += h8[j];
+      }
+      uint32_t incl = tot;
+#pragma unroll
+      for (int o = 1; o < 32; o <<= 1) {
+        const uint32_t v = __shfl_up(incl, o, 32);
+        if (lane >= o) incl += v;
+      }
+      const unsigned long long hit = __ballot(incl >= krem);
+      if (lane == __ffsll(static_cast<long long>(hit)) - 1) {
+        uint32_t running = incl - tot;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          if (running + h8[j] >= krem) {
+            s_digit = static_cast<uint32_t>(255 - 8 * lane - j);
+            s_above = running;
+            if (pass == 3) s_neq = h8[j];
+            break;
+          }
+          running += h8[j];
+        }
+      }
+    }    __syncthreads();
     prefix |= s_digit << shift;
     mask |= 255u << shift;
     krem -= s_above;
@@ -171,10 +222,16 @@ __global__ __launch_bounds__(kSelThreads) void SelectKernel(Q4QsaSelectArgs a) {
   int32_t* out = a.sel_tokens + static_cast<int64_t>(row) * a.sel_stride;
   uint32_t sel_base = 0, tie_base = 0;
   const unsigned long long lane_lt = (1ull << lane) - 1ull;
-  for (int b0 = 0; b0 < nb; b0 += kSelThreads) {
+  for (int it = 0; it < iters; ++it) {
+    const int b0 = it * kSelThreads;
     const int b = b0 + tid;
     const bool in = b < nb;
-    const uint32_t key = in ? scores[b] : 0u;
+    uint32_t key;
+    if constexpr (NREG > 0) {
+      key = kreg[it];  // 0 beyond nb; `in` gates it
+    } else {
+      key = in ? scores[b] : 0u;
+    }
     const bool gt = in && key > prefix;
     const bool eq = in && key == prefix;
     const unsigned long long eq_mask = __ballot(eq);
@@ -212,24 +269,31 @@ __global__ __launch_bounds__(kSelThreads) void SelectKernel(Q4QsaSelectArgs a) {
   if (tid < tail) out[body + tid] = nb * a.ratio + tid;
   if (tid == 0) a.sel_count[row] = body + tail;
 }
-
 }  // namespace
 
 extern "C" hipError_t r4dx_q4_qsa_scores(const Q4QsaScoreArgs* a, hipStream_t stream) {
   if (a->rows <= 0 || a->blocks_max <= 0) return hipSuccess;
-  const unsigned gx = static_cast<unsigned>((a->blocks_max + kScoreThreads - 1) / kScoreThreads);
-  if (a->rows >= 4) {
-    hipLaunchKernelGGL(ScoreKernel<4>, dim3(gx, static_cast<unsigned>((a->rows + 3) / 4)), dim3(kScoreThreads), 0,
+  const unsigned rows = static_cast<unsigned>(a->rows);
+  const unsigned nbk = static_cast<unsigned>(a->blocks_max);
+  if (a->rows >= 8) {
+    hipLaunchKernelGGL((ScoreKernel<8, 2>), dim3((nbk + 2 * kScoreThreads - 1) / (2 * kScoreThreads), (rows + 7) / 8), dim3(kScoreThreads), 0,
                        stream, *a);
+  } else if (a->rows >= 4) {
+    hipLaunchKernelGGL((ScoreKernel<4, 1>), dim3((nbk + kScoreThreads - 1) / kScoreThreads, (rows + 3) / 4), dim3(kScoreThreads), 0, stream, *a);
   } else {
-    hipLaunchKernelGGL(ScoreKernel<1>, dim3(gx, static_cast<unsigned>(a->rows)), dim3(kScoreThreads), 0, stream, *a);
-  }
-  return hipGetLastError();
+    hipLaunchKernelGGL((ScoreKernel<1, 1>), dim3((nbk + kScoreThreads - 1) / kScoreThreads, rows), dim3(kScoreThreads), 0, stream, *a);
+  }  return hipGetLastError();
 }
 
 extern "C" hipError_t r4dx_q4_qsa_select(const Q4QsaSelectArgs* a, hipStream_t stream) {
   if (a->rows <= 0) return hipSuccess;
   if (a->ratio <= 0 || a->ratio > kSelThreads) return hipErrorInvalidValue;  // the tail (< ratio) is written one token per thread
-  hipLaunchKernelGGL(SelectKernel, dim3(static_cast<unsigned>(a->rows)), dim3(kSelThreads), 0, stream, *a);
+  const dim3 g(static_cast<unsigned>(a->rows));
+  const int need = (a->blocks_max + kSelThreads - 1) / kSelThreads;  // 0: unknown -> generic
+  if (a->blocks_max <= 0) hipLaunchKernelGGL(SelectKernel<0>, g, dim3(kSelThreads), 0, stream, *a);
+  else if (need <= 16) hipLaunchKernelGGL(SelectKernel<16>, g, dim3(kSelThreads), 0, stream, *a);
+  else if (need <= 32) hipLaunchKernelGGL(SelectKernel<32>, g, dim3(kSelThreads), 0, stream, *a);
+  else if (need <= 64) hipLaunchKernelGGL(SelectKernel<64>, g, dim3(kSelThreads), 0, stream, *a);
+  else hipLaunchKernelGGL(SelectKernel<0>, g, dim3(kSelThreads), 0, stream, *a);
   return hipGetLastError();
 }

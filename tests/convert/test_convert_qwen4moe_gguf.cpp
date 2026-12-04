@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -128,6 +129,75 @@ int main() {
       s.worst_name = name;
     }
     ++compared;
+  }
+
+  // Routed experts: HF stores them fused (<p>mlp.experts.gate_up_proj [E, 2I, H] = gate | up, down_proj [E, H, I]);
+  // the overlay provides <p>mlp.experts.{e}.{gate,up,down}_proj.weight. Every 8th expert of each fused tensor on disk.
+  for (auto it = index.at("weight_map").begin(); it != index.at("weight_map").end(); ++it) {
+    const std::string name = it.key();
+    const bool gu = EndsWith(name, "mlp.experts.gate_up_proj"), dn = EndsWith(name, "mlp.experts.down_proj");
+    if (!gu && !dn) continue;
+    std::error_code ec;
+    if (!fs::exists(fs::u8path(hf_dir) / it.value().get<std::string>(), ec)) {
+      ++skipped_absent;
+      continue;
+    }
+    const std::string pre = name.substr(0, name.size() - (gu ? std::strlen("gate_up_proj") : std::strlen("down_proj")));
+    const r4dx_convert::TensorMeta& hm = hf.Meta(name);
+    if (hm.dtype != "BF16" || hm.shape.size() != 3) {
+      std::printf("FAIL %s: want a 3-D BF16 tensor, got %s %s\n", name.c_str(), hm.dtype.c_str(),
+                  nlohmann::json(hm.shape).dump().c_str());
+      ++failures;
+      continue;
+    }
+    const int64_t E = hm.shape[0], R = hm.shape[1], C = hm.shape[2];
+    const uint16_t* raw = reinterpret_cast<const uint16_t*>(hf.Data(name));
+    for (int64_t e = 0; e < E; e += 8) {
+      struct Part {
+        std::string virt;
+        int64_t row0;
+      };
+      std::vector<Part> parts;
+      if (gu) {
+        parts = {{pre + std::to_string(e) + ".gate_proj.weight", 0}, {pre + std::to_string(e) + ".up_proj.weight", R / 2}};
+      } else {
+        parts = {{pre + std::to_string(e) + ".down_proj.weight", 0}};
+      }
+      for (const Part& p : parts) {
+        if (!ov->Provides(p.virt)) {
+          std::printf("FAIL %s: overlay does not provide it\n", p.virt.c_str());
+          ++failures;
+          continue;
+        }
+        const r4dx_convert::TensorMeta& om = ov->Meta(p.virt);
+        const int64_t rows = om.shape[0], cols = om.shape[1];
+        if (cols != C || rows != (gu ? R / 2 : R)) {
+          std::printf("FAIL %s: overlay [%lld, %lld] vs HF %s\n", p.virt.c_str(), (long long)rows, (long long)cols,
+                      nlohmann::json(hm.shape).dump().c_str());
+          ++failures;
+          continue;
+        }
+        const std::vector<float> got = ov->RowsF32(p.virt, 0, rows);
+        double num = 0.0, den = 0.0;
+        for (int64_t r = 0; r < rows; ++r) {
+          const uint16_t* src = raw + (e * R + p.row0 + r) * C;
+          for (int64_t c = 0; c < cols; ++c) {
+            const double want = r4dx::core::Bf16ToFloat(src[c]);
+            const double d = got[static_cast<size_t>(r * cols + c)] - want;
+            num += d * d;
+            den += want * want;
+          }
+        }
+        const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+        Stat& s = by_class[ClassOf(p.virt)];
+        ++s.n;
+        if (rel > s.worst) {
+          s.worst = rel;
+          s.worst_name = p.virt;
+        }
+        ++compared;
+      }
+    }
   }
 
   // Bounds: readers -- the GGUF quantization alone (the Mix-33G build is Q4_K..Q8_0 / BF16 / F32 there);

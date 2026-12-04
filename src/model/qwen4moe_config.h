@@ -120,6 +120,80 @@ struct Qwen4MoeConfig {
     return false;
   }
 
+  // ---- tensor parallel (docs/qwen4moe-tp.md; the Ornith pattern, docs/qwen35moe-tp-design.md) ----------------------
+  // GLOBAL (tp_world == 1) or the rank-local view Shard() returns: QSA heads / kv heads, GDN key / value heads,
+  // moe_intermediate_size and shared_expert_intermediate_size divided by tp_world. Everything on the residual stream
+  // stays whole and replicated: hidden_size, the hyper-connection mixers (hc_*), PLE, the QSA indexer (both ranks pick
+  // the same blocks from identical bits), the router. vocab_size stays GLOBAL (VocabShardSize() is the rank's lm_head
+  // slice).
+  int tp_world = 1;
+  int tp_rank = 0;
+  int64_t VocabShardSize() const { return vocab_size / tp_world; }
+  int64_t VocabShardBegin() const { return tp_rank * VocabShardSize(); }
+  bool IsShard() const { return tp_world > 1; }
+
+  int64_t KeyDim() const { return linear_num_key_heads * linear_key_head_dim; }
+  int64_t ValueDim() const { return linear_num_value_heads * linear_value_head_dim; }
+  int64_t ConvDim() const { return 2 * KeyDim() + ValueDim(); }
+  int64_t AttnGqa() const { return num_key_value_heads == 0 ? 1 : num_attention_heads / num_key_value_heads; }
+  int64_t GdnGqa() const { return linear_num_key_heads == 0 ? 1 : linear_num_value_heads / linear_num_key_heads; }
+
+  // The rank-local config of `global` for TP world `world`, rank `rank`. Throws std::invalid_argument naming the
+  // failing field unless every shape a rank's kernels, loader and byte plans see is legal (the same rules as
+  // Qwen35MoeConfig::Shard): world in {1,2}; 0 <= rank < world; `global` unsharded; the split head counts and
+  // intermediate sizes divide by world with both GQA ratios unchanged; trellis rank ranges whole 128-blocks; row-
+  // parallel rank K % 256; bf16 shared-expert rank rows / K % 16; vocab_size % (16 * world). Every check applies at
+  // world 1 too, so Shard() accepts exactly the configs TP can serve.
+  static Qwen4MoeConfig Shard(const Qwen4MoeConfig& global, int world, int rank) {
+    const std::string where = "Qwen4MoeConfig::Shard(world=" + std::to_string(world) + ", rank=" + std::to_string(rank) + "): ";
+    const auto fail = [&](const std::string& what) { throw std::invalid_argument(where + what); };
+    const auto require_div = [&](const std::string& field, int64_t value, int64_t divisor) {
+      if (divisor <= 0 || value % divisor != 0)
+        fail(field + " = " + std::to_string(value) + " is not divisible by " + std::to_string(divisor));
+    };
+    if (world != 1 && world != 2) fail("world must be 1 or 2");
+    if (rank < 0 || rank >= world) fail("rank must be in [0, world)");
+    if (global.tp_world != 1) fail("tp_world = " + std::to_string(global.tp_world) + " -- `global` is already a rank shard");
+
+    require_div("num_attention_heads", global.num_attention_heads, world);
+    require_div("num_key_value_heads", global.num_key_value_heads, world);
+    require_div("linear_num_key_heads", global.linear_num_key_heads, world);
+    require_div("linear_num_value_heads", global.linear_num_value_heads, world);
+    require_div("moe_intermediate_size", global.moe_intermediate_size, world);
+    require_div("shared_expert_intermediate_size", global.shared_expert_intermediate_size, world);
+
+    Qwen4MoeConfig r = global;
+    r.tp_world = world;
+    r.tp_rank = rank;
+    r.num_attention_heads = global.num_attention_heads / world;
+    r.num_key_value_heads = global.num_key_value_heads / world;
+    r.linear_num_key_heads = global.linear_num_key_heads / world;
+    r.linear_num_value_heads = global.linear_num_value_heads / world;
+    r.moe_intermediate_size = global.moe_intermediate_size / world;
+    r.shared_expert_intermediate_size = global.shared_expert_intermediate_size / world;
+
+    if (r.AttnGqa() != global.AttnGqa())
+      fail("the QSA GQA changes from " + std::to_string(global.AttnGqa()) + " to " + std::to_string(r.AttnGqa()));
+    if (r.GdnGqa() != global.GdnGqa())
+      fail("the GDN value-per-key head ratio changes from " + std::to_string(global.GdnGqa()) + " to " +
+           std::to_string(r.GdnGqa()));
+
+    const int64_t q_dim = r.num_attention_heads * r.head_dim, kv_dim = r.num_key_value_heads * r.head_dim;
+    require_div("gdn.in_proj_qkv rank q / k segment (key heads/world * key_head_dim)", r.KeyDim(), 128);
+    require_div("gdn.in_proj_qkv rank v segment and in_proj_z rows (value heads/world * value_head_dim)", r.ValueDim(), 128);
+    require_div("attn.qg rank rows (2 * heads/world * head_dim)", 2 * q_dim, 128);
+    require_div("attn.k/v rank rows (kv heads/world * head_dim)", kv_dim, 128);
+    require_div("expert gate_up rank segment (moe_intermediate_size/world)", r.moe_intermediate_size, 128);
+    require_div("gdn.out_proj rank K", r.ValueDim(), 256);
+    require_div("attn.o rank K", q_dim, 256);
+    require_div("expert down rank K", r.moe_intermediate_size, 256);
+    require_div("shared gate/up rank rows (shared_expert_intermediate_size/world)", r.shared_expert_intermediate_size, 16);
+    require_div("shared down rank K (shared_expert_intermediate_size/world)", r.shared_expert_intermediate_size, 16);
+    require_div("conv channels (2 * key dim + value dim)", r.ConvDim(), 16);
+    require_div("vocab_size (lm_head rank shard in whole 16-row tiles)", global.vocab_size, 16 * static_cast<int64_t>(world));
+    return r;
+  }
+
   // The thin generic view TextModel::Config() hands the CLI, server and tools (they read hidden_size,
   // num_hidden_layers, vocab_size and arch): `arch` is kQwen4Moe, layer_types use the checkpoint's
   // "linear_attention" / "full_attention" spelling (a QSA layer is a full_attention one), the attention
@@ -137,6 +211,9 @@ struct Qwen4MoeConfig {
     m.head_dim = head_dim;
     m.attn_output_gate = true;
     m.intermediate_size = moe_intermediate_size;
+    m.moe_intermediate_size = moe_intermediate_size;
+    m.num_experts = num_experts;
+    m.shared_expert_intermediate_size = shared_expert_intermediate_size;
     m.partial_rotary_factor = partial_rotary_factor;
     m.rope_theta = rope_theta;
     m.mrope_interleaved = mrope_interleaved;

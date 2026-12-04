@@ -30,6 +30,13 @@ function(q4moe_add_test name kind)
 endfunction()
 
 # CPU-only: the n-gram sidecar reader.
+# test_q4moe_tp_shard (docs/qwen4moe-tp.md P0): Qwen4MoeConfig::Shard, tp::RuleFor's qwen4_moe table, and every tensor of
+# the converted container classified with legal rank byte plans. CPU only (a missing config / container is a SKIP).
+add_executable(test_q4moe_tp_shard test_q4moe_tp_shard.cpp)
+target_link_libraries(test_q4moe_tp_shard PRIVATE r4dx_tp_shard r4dx_convert r4dx_core)
+add_test(NAME test_q4moe_tp_shard COMMAND test_q4moe_tp_shard)
+set_tests_properties(test_q4moe_tp_shard PROPERTIES LABELS "q4moe" ENVIRONMENT "HIP_VISIBLE_DEVICES=-1")
+
 q4moe_add_test(test_ngram_ids KERNELS)
 q4moe_add_test(test_ngram_reader KERNELS)
 

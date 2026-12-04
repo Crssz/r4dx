@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +15,7 @@
 #include <thread>
 #include <utility>
 
+#include "async_uploader.h"
 #include "model.h"                    // ModelOptions
 #include "qwen4moe_local_text_model.h"  // MakeQwen4MoeModelOptions
 #include "r4dx/core/device_buffer.hpp"
@@ -119,6 +121,11 @@ struct DeviceProbe {
 // ---- load ---------------------------------------------------------------------------------------
 
 std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts, const TpOptions& tp_arg) {
+  const bool load_prof = LoadProfileEnabled();
+  const auto t_load0 = std::chrono::steady_clock::now();
+  const auto ms_since = [](std::chrono::steady_clock::time_point a) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+  };
   TpOptions tp = tp_arg;
   const std::string fault_env = GetEnvVar("R4DX_TP_FAULT");
   if (!fault_env.empty()) {
@@ -263,6 +270,7 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
     m->ranks_.push_back(std::move(s));
   }
 
+  const auto t_probe0 = std::chrono::steady_clock::now();
   m->Run(m->AllSlots(),
          [&](RankSlot& s) {
            hipDeviceProp_t p;
@@ -312,6 +320,8 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
     }
   }
 
+  const double probe_ms = ms_since(t_probe0);
+  const auto t_comm0 = std::chrono::steady_clock::now();
   if (noop) {
     m->Run(m->AllSlots(), [&](RankSlot& s) { s.noop = tp::MakeNoopComm(tp.world, s.rank); }, CmdKind::kPlain, kNoStall);
   } else {
@@ -327,13 +337,23 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
   for (const auto& s : m->ranks_) s->facade_comm = s->Comm();
   std::fprintf(stderr, "[r4dx-tp] comm group ready (%s)\n", ModeName(tp.mode));
 
+  const double comm_ms = ms_since(t_comm0);
+  const auto t_embed0 = std::chrono::steady_clock::now();
   m->Run({0}, [&](RankSlot&) { shared_embed = Qwen4MoeContainer::LoadEmbeddingHost(g.container_path); }, CmdKind::kPlain, kNoStall);
   std::fprintf(stderr, "[r4dx-tp] text.embed_tokens: %.2f GiB pinned, shared by both ranks\n",
                static_cast<double>(shared_embed->bytes()) / kGiB);
+  const double embed_ms = ms_since(t_embed0);
+
+  const auto t_insp0 = std::chrono::steady_clock::now();
+  const Qwen4MoeContainerInfo tp_info = Qwen4MoeContainer::Inspect(g.container_path, g.layout, g.lm_head_layout);
+  const double inspect_ms = ms_since(t_insp0);
 
   // One n-gram reader for both ranks (they read the same rows); R4DX_Q4_NGRAM_SHARE=0 gives each rank its own again.
+  const auto t_ranks0 = std::chrono::steady_clock::now();
   std::shared_ptr<Qwen4MoeNgramShare> ngram_share;
   if (const std::string e = GetEnvVar("R4DX_Q4_NGRAM_SHARE"); e != "0") ngram_share = std::make_shared<Qwen4MoeNgramShare>();
+  std::shared_ptr<TpExpertBatchShare> expert_share;
+  if (!noop && TpSharedReadEnabled()) expert_share = std::make_shared<TpExpertBatchShare>();
   m->Run(m->AllSlots(),
          [&](RankSlot& s) {
            Qwen4MoeModelOptions ro = g;
@@ -345,10 +365,19 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
            ro.tp_submit_layers = tp.submit_layers;
            ro.tp_max_inflight_units = tp.max_inflight_units;
            ro.shared_embed_host = shared_embed;
-           s.model = Qwen4MoeModel::Load(ro);
+           ro.pre_inspected = &tp_info;
+           ro.tp_expert_share = expert_share;
+           try {
+             s.model = Qwen4MoeModel::Load(ro);
+           } catch (...) {
+             if (expert_share) expert_share->Fail();
+             throw;
+           }
            std::fprintf(stderr, "[r4dx-tp] rank %d: model loaded\n", s.rank);
          },
          CmdKind::kPlain, kNoStall);
+  const double ranks_ms = ms_since(t_ranks0);
+  const auto t_selftest0 = std::chrono::steady_clock::now();
 
   m->Run(m->AllSlots(),
          [&](RankSlot& s) {
@@ -387,6 +416,13 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
          CmdKind::kCollective);
   std::fprintf(stderr, "[r4dx-tp] all-reduce self-test OK (%s), isolated L(4 KiB) = %.2f us\n", ModeName(tp.mode),
                latency_us);
+  const double selftest_ms = ms_since(t_selftest0);
+  if (load_prof) {
+    std::fprintf(stderr,
+                 "[r4dx::load_profile] Qwen4MoeTpModel::Load: total %.1f ms | probe %.1f | comm %.1f | embed %.1f | "
+                 "inspect %.1f | ranks_load %.1f | selftest+warmup %.1f\n",
+                 ms_since(t_load0), probe_ms, comm_ms, embed_ms, inspect_ms, ranks_ms, selftest_ms);
+  }
 
   m->Run(m->AllSlots(),
          [&](RankSlot& s) {

@@ -303,12 +303,18 @@ struct Qwen4MoeStage::Impl {
   // line per stage) by Reset() and the destructor. Each event costs a few us of GPU time: use it for the breakdown, not tok/s.
   bool pf_on = false;
   bool pf_sync = false;  // R4DX_Q4_PREFILL_PROFILE=2: synchronize before every mark (exact per-phase attribution, slower)
+  bool dp_on = false;    // R4DX_Q4_DECODE_PROFILE=1: same per-phase marks on decode / verify steps
+  bool dp_sync = false;  // R4DX_Q4_DECODE_PROFILE=2: synchronize before every mark on decode / verify
+  bool mark_sync = false;
   bool pf_active = false;  // the current chunk is being profiled
   std::vector<hipEvent_t> pf_pool;
   std::vector<std::pair<const char*, hipEvent_t>> pf_marks;
   std::vector<std::pair<std::string, double>> pf_ms;  // phase -> ms, first-seen order
   int64_t pf_rows = 0, pf_chunks = 0;
   double pf_wall_ms = 0;
+  std::vector<std::pair<std::string, double>> dp_ms;  // decode/verify phase -> ms, first-seen order
+  int64_t dp_rows = 0, dp_chunks = 0;
+  double dp_wall_ms = 0;
   std::function<void(const char*)> pf_mark_fn;
 
   // Ends the phase `phase` on the stream (the first mark of a chunk only opens it).
@@ -320,7 +326,7 @@ struct Qwen4MoeStage::Impl {
       R4DX_HIP_CHECK(hipEventCreate(&e));
       pf_pool.push_back(e);
     }
-    if (pf_sync) R4DX_HIP_CHECK(hipStreamSynchronize(stream.get()));
+    if (mark_sync) R4DX_HIP_CHECK(hipStreamSynchronize(stream.get()));
     R4DX_HIP_CHECK(hipEventRecord(pf_pool[i], stream.get()));
     pf_marks.emplace_back(phase, pf_pool[i]);
   }
@@ -340,6 +346,23 @@ struct Qwen4MoeStage::Impl {
     pf_rows += rows;
     ++pf_chunks;
     pf_wall_ms += wall_ms;
+  }
+  void DpCollect(int64_t rows, double wall_ms) {
+    for (size_t i = 1; i < pf_marks.size(); ++i) {
+      float ms = 0;
+      R4DX_HIP_CHECK(hipEventElapsedTime(&ms, pf_marks[i - 1].second, pf_marks[i].second));
+      const char* name = pf_marks[i].first;
+      auto it = std::find_if(dp_ms.begin(), dp_ms.end(), [&](const auto& p) { return p.first == name; });
+      if (it == dp_ms.end()) {
+        dp_ms.emplace_back(name, ms);
+      } else {
+        it->second += ms;
+      }
+    }
+    pf_marks.clear();
+    dp_rows += rows;
+    ++dp_chunks;
+    dp_wall_ms += wall_ms;
   }
   void PfReport() noexcept {
     if (pf_chunks == 0) return;
@@ -361,6 +384,27 @@ struct Qwen4MoeStage::Impl {
     pf_ms.clear();
     pf_rows = pf_chunks = 0;
     pf_wall_ms = 0;
+  }
+  void DpReport() noexcept {
+    if (dp_chunks == 0) return;
+    double gpu = 0;
+    for (const auto& p : dp_ms) gpu += p.second;
+    std::string line;
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "rows %lld, steps %lld, wall %.1f ms, gpu %.1f ms |", static_cast<long long>(dp_rows),
+                  static_cast<long long>(dp_chunks), dp_wall_ms, gpu);
+    line += buf;
+    auto sorted = dp_ms;
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    for (const auto& p : sorted) {
+      std::snprintf(buf, sizeof(buf), " %s %.3f (%.1f%%)", p.first.c_str(), p.second, gpu > 0 ? 100.0 * p.second / gpu : 0.0);
+      line += buf;
+    }
+    std::fprintf(stderr, "[r4dx::model::Qwen4MoeStage] decode/verify profile, layers [%lld, %lld) device %d: %s\n",
+                 static_cast<long long>(first), static_cast<long long>(end), device, line.c_str());
+    dp_ms.clear();
+    dp_rows = dp_chunks = 0;
+    dp_wall_ms = 0;
   }
 
   ~Impl() {
@@ -871,6 +915,12 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
   if (const char* e = std::getenv("R4DX_Q4_PREFILL_PROFILE"); e != nullptr && *e != '\0' && std::string(e) != "0") {
     m.pf_on = true;
     m.pf_sync = std::string(e) == "2";
+  }
+  if (const char* e = std::getenv("R4DX_Q4_DECODE_PROFILE"); e != nullptr && *e != '\0' && std::string(e) != "0") {
+    m.dp_on = true;
+    m.dp_sync = std::string(e) == "2";
+  }
+  if (m.pf_on || m.dp_on) {
     Impl* mp = &m;
     m.pf_mark_fn = [mp](const char* phase) { mp->PfMark(phase); };
   }
@@ -891,6 +941,7 @@ Qwen4MoeStage::~Qwen4MoeStage() {
   Qwen4MoeDeviceScope dev(impl_->device);
   static_cast<void>(hipStreamSynchronize(impl_->stream.get()));
   impl_->PfReport();
+  impl_->DpReport();
   impl_.reset();  // frees on the stage's device
 }
 
@@ -1252,18 +1303,22 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t r
                                                  w4.gate_up_wq, w4.gate_up_wsz, w4moe_gu.data(), hidden_dim, 2 * inter,
                                                  top_k, /*per_slot_a=*/false, s),
                     "grouped w4a16 gate_up M1");
+    PfMark("moe.gate_up");
     qwen4moe::Check(kCtx, qwen4moe::GroupedW4a16SiluMulToF16(w4moe_gu.data(), w4moe_h_f16.data(), pairs, inter, s),
                     "grouped w4a16 silu_mul");
+    PfMark("moe.silu");
     qwen4moe::Check(kCtx,
                     qwen4moe::GroupedW4a16GemmM1(w4.down_group, w4moe_h_f16.data(), w4moe_ids.data(), w4.down_wq,
                                                  w4.down_wsz, w4moe_yp.data(), inter, hidden_dim, top_k,
                                                  /*per_slot_a=*/true, s),
                     "grouped w4a16 down M1");
+    PfMark("moe.down");
     qwen4moe::Check(kCtx,
                     qwen4moe::GroupedW4a16CombineRows(w4moe_yp.data(), nullptr, w4moe_weights.data(),
                                                      w4moe_shared_y.data(), w4moe_shared_gate_logit.data(),
                                                      blkr, 1, top_k, hidden_dim, s),
                     "grouped w4a16 combine M1");
+    PfMark("moe.combine");
   } else {
     // A verify window sorts in one workgroup; a prefill chunk takes the multi-block plan, which splits an expert with
     // more than 16 pairs into consecutive groups (each re-reads that expert's weights).
@@ -1306,6 +1361,7 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t r
 void Qwen4MoeStage::Impl::RunMlpDecode(LayerRt& L) {
   const hipStream_t s = stream.get();
   L.hc_mlp->Prep(s, arena, h.data(), 1, x.data(), inj.data());
+  PfMark("hc");
   arena.Reset();
   if (L.grouped_w4a16) {
     RunMoeGroupedW4a16(L, 1);
@@ -1313,8 +1369,10 @@ void Qwen4MoeStage::Impl::RunMlpDecode(LayerRt& L) {
     RunMoeGroupedDecode(L);
   }
   AllReduceBlock(1);
+  PfMark("allreduce");
   arena.Reset();
   L.hc_mlp->Inject(s, h.data(), blk.data(), inj.data(), 1, h.data());
+  PfMark("hc");
 }
 
 void Qwen4MoeStage::Impl::RunMoe(LayerRt& L, const Qwen4MoeChunk& c) {
@@ -1378,7 +1436,10 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
   int64_t unit_layers = bounded ? tp::UnitLayersForContext(m.submit_layers, c.first_pos + T) : 0;
   if (bounded && T > 64) unit_layers = std::max<int64_t>(1, unit_layers * 64 / T);
   if (bounded) m.submit.Reset();
-  m.pf_active = m.pf_on && c.is_prefill && !m.capture && c.only_layer < 0;
+  const bool is_pf = m.pf_on && c.is_prefill && !m.capture && c.only_layer < 0;
+  const bool is_dp = m.dp_on && !c.is_prefill && !m.capture && c.only_layer < 0;
+  m.pf_active = is_pf || is_dp;
+  m.mark_sync = is_dp ? m.dp_sync : m.pf_sync;
   m.PfMark("start");
   qwen4moe::HcMarkHook() = m.pf_active ? std::function<void(const char*)>([&m](const char* p) { m.PfMark(p); }) : nullptr;
   if (m.has_qsa) {
@@ -1432,7 +1493,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
 
     // Steady-state decode fast path for GDN layers: capture & launch full layer graph (TP=1, non-speculative only)
     const bool layer_grouped_m1 = L.grouped || L.grouped_w4a16;
-    if (is_decode && m.spec_window == 1 && m.comm == nullptr && !L.ple && !L.qsa && layer_grouped_m1) {
+    if (is_decode && !m.pf_active && m.spec_window == 1 && m.comm == nullptr && !L.ple && !L.qsa && layer_grouped_m1) {
       if (L.decode_graph_exec == nullptr && m.decode_steps_seen > 1) {
         CaptureDecodeGraph(s, &L.decode_graph_exec, [&] {
           L.hc_attn->Prep(s, m.arena, m.h.data(), 1, m.x.data(), m.inj.data());
@@ -1471,7 +1532,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
     m.CapBf16(L.index, "residual_attn", m.h.data(), T, m.wide, c.first_pos);
 
     // ---- MoE block ----
-    if (is_decode && m.spec_window == 1 && m.comm == nullptr && layer_grouped_m1) {
+    if (is_decode && !m.pf_active && m.spec_window == 1 && m.comm == nullptr && layer_grouped_m1) {
       if (L.moe_graph_exec == nullptr && m.decode_steps_seen > 1) {
         CaptureDecodeGraph(s, &L.moe_graph_exec, [&] { m.RunMlpDecode(L); });
       }
@@ -1511,10 +1572,14 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
     R4DX_HIP_CHECK(hipEventRecord(m.ev_end, s));
     m.profile_recorded = true;
   }
-  if (!is_decode && !(c.verify && !m.capture)) m.stream.Synchronize();
+  if ((!is_decode && !(c.verify && !m.capture)) || m.pf_active) m.stream.Synchronize();
   m.last_run_ms = MsSince(t0);
   if (m.pf_active) {
-    m.PfCollect(T, m.last_run_ms);
+    if (is_dp) {
+      m.DpCollect(T, m.last_run_ms);
+    } else {
+      m.PfCollect(T, m.last_run_ms);
+    }
     m.pf_active = false;
   }
 }
@@ -1881,6 +1946,7 @@ void Qwen4MoeStage::Reset() {
   Impl& m = *impl_;
   Qwen4MoeDeviceScope dev(m.device);
   m.PfReport();
+  m.DpReport();
   const hipStream_t s = m.stream.get();
   for (auto& lp : m.layers) {
     LayerRt& L = *lp;

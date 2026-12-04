@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "async_uploader.h"
 #include "container_load_util.h"
 #include "r4dx/core/direct_storage.hpp"
 #include "tp/tp_shard.h"
@@ -309,7 +310,27 @@ class ShardLoader {
   // The fp16 bytes `runs` of `name`, gathered and widened to fp32 (trellis suh / svh).
   core::DeviceBuffer<float> WidenedF16(const std::string& name,
                                        const std::vector<tp::ByteRun>& runs, bool sharded) {
-    const std::vector<uint8_t> bytes = tp::Gather(r_.Data(name), Span(name), runs);
+    std::vector<uint8_t> bytes;
+    if (AsyncUploadScope::Current() != nullptr) {
+      const uint64_t span = Span(name);
+      const uint64_t base_off = r_.FileOffset(name);
+      size_t total = 0;
+      for (const tp::ByteRun& run : runs) {
+        if (run.src_off > span || run.bytes > span - run.src_off) {
+          throw std::out_of_range("r4dx::model::Container: a byte run of '" + name +
+                                  "' reaches past its " + std::to_string(span) + " bytes");
+        }
+        total += run.bytes;
+      }
+      bytes.resize(total);
+      size_t o = 0;
+      for (const tp::ByteRun& run : runs) {
+        r_.ReadRange(base_off + run.src_off, run.bytes, bytes.data() + o);
+        o += run.bytes;
+      }
+    } else {
+      bytes = tp::Gather(r_.Data(name), Span(name), runs);
+    }
     if (bytes.empty() || bytes.size() % 2 != 0) {
       throw std::runtime_error("r4dx::model::Container: this rank's slice of '" + name + "' is " +
                                std::to_string(bytes.size()) + " bytes, not whole fp16 values");
@@ -343,7 +364,6 @@ class ShardLoader {
   core::DeviceBuffer<T> Upload(const std::string& name, const std::vector<tp::ByteRun>& runs,
                                bool sharded) {
     const uint64_t span = Span(name);
-    const uint8_t* src = r_.Data(name);
     size_t total = 0;
     for (const tp::ByteRun& run : runs) {
       if (run.src_off > span || run.bytes > span - run.src_off) {
@@ -359,12 +379,43 @@ class ShardLoader {
     }
     const size_t count = total / sizeof(T);
     core::DeviceBuffer<T> buf(count);
-    if (ReadRunsDirect(name, runs, buf.data())) {
+    if (AsyncUploader* u = AsyncUploadScope::Current()) {
+      const uint64_t base_off = r_.FileOffset(name);
+      if (runs.size() == 1) {
+        u->UploadFromFile(r_.Path(), base_off + runs[0].src_off, runs[0].bytes, buf.data());
+      } else {
+        const uint64_t lo = runs.front().src_off;
+        const uint64_t hi = runs.back().src_off + runs.back().bytes;
+        const uint64_t span_read = hi - lo;
+        if (span_read <= (64ull << 20)) {
+          if (staging_.size() < span_read) staging_.resize(static_cast<size_t>(span_read));
+          r_.ReadRange(base_off + lo, span_read, staging_.data());
+          if (gather_buf_.size() < total) gather_buf_.resize(total);
+          size_t o = 0;
+          for (const tp::ByteRun& run : runs) {
+            std::memcpy(gather_buf_.data() + o, staging_.data() + (run.src_off - lo), run.bytes);
+            o += run.bytes;
+          }
+          u->UploadFromHost(gather_buf_.data(), total, buf.data());
+        } else {
+          if (staging_.size() < total) staging_.resize(total);
+          size_t o = 0;
+          for (const tp::ByteRun& run : runs) {
+            r_.ReadRange(base_off + run.src_off, run.bytes, staging_.data() + o);
+            o += run.bytes;
+          }
+          u->UploadFromHost(staging_.data(), total, buf.data());
+        }
+        stats_.staged_bytes += total;
+      }
+    } else if (ReadRunsDirect(name, runs, buf.data())) {
       // The bytes went file -> VRAM through DirectStorage: no mapping read, no staging copy.
     } else if (runs.size() == 1) {
       // One contiguous range: straight from the mmap, no staging copy.
+      const uint8_t* src = r_.Data(name);
       buf.CopyFromHost(reinterpret_cast<const T*>(src + runs[0].src_off), count);
     } else {
+      const uint8_t* src = r_.Data(name);
       if (staging_.size() < total) staging_.resize(total);
       size_t o = 0;
       for (const tp::ByteRun& run : runs) {
@@ -404,7 +455,8 @@ class ShardLoader {
   int world_, rank_;
   const LinearLoadMeta& meta_;
   const W4a16LoadGroups& w4a16_;
-  std::vector<uint8_t> staging_;  // grown to the largest gathered tensor; freed with the loader
+  std::vector<uint8_t> staging_;     // grown to the largest gathered tensor; freed with the loader
+  std::vector<uint8_t> gather_buf_;  // reusable non-zeroed gather target for AsyncUploader path
   ShardLoadStats stats_;
 };
 

@@ -114,6 +114,7 @@ set_source_files_properties(tp/tp_group.cpp tp/tp_comm_host_mailbox.cpp tp/tp_co
 
 # ---- r4dx_model: the layer graph itself -------------------------------------------------------
 set(R4DX_MODEL_SOURCES
+  async_uploader.cpp
   container.cpp
   # M1-19: helpers shared by Container::Load and GemmaContainer::Load (moved verbatim out of container.cpp).
   container_load_util.cpp

@@ -15,6 +15,7 @@
 #include <string>
 #include <utility>
 
+#include "async_uploader.h"
 #include "r4dx/core/device_buffer.hpp"
 #include "r4dx/core/error.hpp"
 #include "r4dx/kernels/summary_sampler.hpp"
@@ -187,13 +188,19 @@ Qwen4MoeMtpRefs MtpRefs(const Qwen4MoeContainer& c) {
 // ---- load -----------------------------------------------------------------------------------------------------------
 
 std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& options) {
+  const bool load_prof = LoadProfileEnabled();
+  const auto t_load0 = Clock::now();
   std::unique_ptr<Qwen4MoeModel> mp(new Qwen4MoeModel());
   Qwen4MoeModel& m = *mp;
   m.opt_ = options;
   m.prompt_checkpoint_ = options.prompt_checkpoint;
 
-  const Qwen4MoeContainerInfo info =
-      Qwen4MoeContainer::Inspect(options.container_path, options.layout, options.lm_head_layout);
+  const auto t_insp0 = Clock::now();
+  const Qwen4MoeContainerInfo info = options.pre_inspected != nullptr
+                                         ? *options.pre_inspected
+                                         : Qwen4MoeContainer::Inspect(options.container_path, options.layout,
+                                                                      options.lm_head_layout);
+  const double inspect_ms = MsSince(t_insp0);
   if (options.mtp_draft_k < 0 || options.spec_window < 1) {
     throw std::invalid_argument("Qwen4MoeModel::Load: mtp_draft_k >= 0 and spec_window >= 1 required");
   }
@@ -315,7 +322,8 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
   } else {
     ranges.push_back({devices[0], 0, L, true, true});
   }
-  for (const Range& r : ranges) {
+  const auto t_cont0 = Clock::now();
+  const auto make_load_opts = [&](const Range& r) {
     Qwen4MoeLoadOptions lo;
     lo.layout = options.layout;
     lo.lm_head_layout = options.lm_head_layout;
@@ -328,8 +336,37 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     lo.tp_world = options.tp_world;
     lo.tp_rank = options.tp_rank;
     lo.shared_embed_host = options.shared_embed_host;
-    m.containers_.push_back(std::make_unique<Qwen4MoeContainer>(Qwen4MoeContainer::Load(options.container_path, lo)));
+    lo.pre_inspected = &info;
+    lo.tp_expert_share = options.tp_expert_share;
+    return lo;
+  };
+  if (ranges.size() == 2 && FastLoadEnabled()) {
+    const Qwen4MoeLoadOptions lo0 = make_load_opts(ranges[0]);
+    const Qwen4MoeLoadOptions lo1 = make_load_opts(ranges[1]);
+    auto fut1 = std::async(std::launch::async, [&] {
+      return std::make_unique<Qwen4MoeContainer>(Qwen4MoeContainer::Load(options.container_path, lo1));
+    });
+    std::unique_ptr<Qwen4MoeContainer> c0;
+    try {
+      c0 = std::make_unique<Qwen4MoeContainer>(Qwen4MoeContainer::Load(options.container_path, lo0));
+    } catch (...) {
+      try {
+        (void)fut1.get();
+      } catch (...) {
+      }
+      throw;
+    }
+    auto c1 = fut1.get();
+    m.containers_.push_back(std::move(c0));
+    m.containers_.push_back(std::move(c1));
+  } else {
+    for (const Range& r : ranges) {
+      m.containers_.push_back(
+          std::make_unique<Qwen4MoeContainer>(Qwen4MoeContainer::Load(options.container_path, make_load_opts(r))));
+    }
   }
+  const double containers_ms = MsSince(t_cont0);
+  const auto t_stages0 = Clock::now();
   for (size_t s = 0; s < ranges.size(); ++s) {
     const Range& r = ranges[s];
     const Qwen4MoeContainer& c = *m.containers_[s];
@@ -365,12 +402,16 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
                  static_cast<double>(c.DeviceBytes()) / (1024.0 * 1024.0 * 1024.0), r.embed ? ", host embedding" : "",
                  r.head ? ", final mixer + lm_head" : "");
   }
+  const double stages_ms = MsSince(t_stages0);
   if (const char* e = std::getenv("R4DX_Q4_PROFILE"); e != nullptr && *e != '\0' && std::string(e) != "0") {
     m.profile_ = true;
     for (auto& st : m.stages_) st->SetProfile(true);
   }
   if (const char* e = std::getenv("R4DX_Q4_PREFILL_PROFILE"); e != nullptr && *e != '\0' && std::string(e) != "0") {
     m.pf_profile_ = true;
+  }
+  if (const char* e = std::getenv("R4DX_Q4_PREFILL_TRACE"); e != nullptr && *e != '\0' && std::string(e) != "0") {
+    m.pf_trace_ = true;
   }
 
   // ---- host buffers -----------------------------------------------------------------------------------------------
@@ -382,6 +423,7 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     }
   }
   if (const char* e = std::getenv("R4DX_Q4_PREFILL_PIPELINE"); e != nullptr && std::string(e) == "0") m.pipeline_on_ = false;
+  const auto t_ngram0 = Clock::now();
   // ---- the n-gram table -------------------------------------------------------------------------------------------
   m.ple_enabled_ = !cfg.ple_layer_indices.empty();
   if (m.ple_enabled_) {
@@ -436,6 +478,13 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
       m.ngram_prefetch_on_ = false;
     }
   }
+  const double ngram_ms = MsSince(t_ngram0);
+  if (load_prof) {
+    std::fprintf(stderr,
+                 "[r4dx::load_profile] Qwen4MoeModel::Load (tp=%d): total %.1f ms | inspect %.1f | containers %.1f | "
+                 "stages %.1f | ngram %.1f\n",
+                 options.tp_world, MsSince(t_load0), inspect_ms, containers_ms, stages_ms, ngram_ms);
+  }
   return mp;
 }
 
@@ -487,19 +536,38 @@ void Qwen4MoeModel::ProfileDecodeStep() {
 }
 
 void Qwen4MoeModel::ReportDecodeProfile() noexcept {
-  if (!profile_ || profile_steps_ == 0) return;
-  const double n = static_cast<double>(profile_steps_);
-  const Timings& s = profile_sum_;
-  const double spans = s.gpu_ms[0] + s.gpu_ms[1] + s.head_gpu_ms;
-  std::fprintf(stderr,
-               "[r4dx::model::Qwen4MoeModel] decode profile, mean of %lld steps (ms): total %.3f | embed %.3f | "
-               "stage0 host enqueue %.3f (GPU span %.3f) | PLE wait %.3f | handoff %.3f | stage1 host enqueue %.3f "
-               "(GPU span %.3f) | head %.3f (GPU span %.3f) | outside the GPU spans %.3f\n",
-               static_cast<long long>(profile_steps_), s.total_ms / n, s.embed_ms / n, s.stage_ms[0] / n, s.gpu_ms[0] / n,
-               s.ple_wait_ms / n, s.handoff_ms / n, s.stage_ms[1] / n, s.gpu_ms[1] / n, s.head_ms / n, s.head_gpu_ms / n,
-               (s.total_ms - spans) / n);
-  profile_steps_ = 0;
-  profile_sum_ = Timings{};
+  if (!profile_ || (profile_steps_ == 0 && mtp_rounds_ == 0)) return;
+  if (profile_steps_ > 0) {
+    const double n = static_cast<double>(profile_steps_);
+    const Timings& s = profile_sum_;
+    const double spans = s.gpu_ms[0] + s.gpu_ms[1] + s.head_gpu_ms;
+    std::fprintf(stderr,
+                 "[r4dx::model::Qwen4MoeModel] decode profile, mean of %lld steps (ms): total %.3f | embed %.3f | "
+                 "stage0 host enqueue %.3f (GPU span %.3f) | PLE wait %.3f | handoff %.3f | stage1 host enqueue %.3f "
+                 "(GPU span %.3f) | head %.3f (GPU span %.3f) | outside the GPU spans %.3f\n",
+                 static_cast<long long>(profile_steps_), s.total_ms / n, s.embed_ms / n, s.stage_ms[0] / n, s.gpu_ms[0] / n,
+                 s.ple_wait_ms / n, s.handoff_ms / n, s.stage_ms[1] / n, s.gpu_ms[1] / n, s.head_ms / n, s.head_gpu_ms / n,
+                 (s.total_ms - spans) / n);
+    profile_steps_ = 0;
+    profile_sum_ = Timings{};
+  }
+  if (mtp_rounds_ > 0) {
+    const double r = static_cast<double>(mtp_rounds_);
+    std::fprintf(stderr,
+                 "[r4dx::model::Qwen4MoeModel] MTP profile, mean of %lld rounds (%.2f tok/round, ms): total %.3f | "
+                 "draft %.3f | verify wall %.3f (GPU s0 %.3f, s1 %.3f) | head %.3f | commit+prime %.3f\n",
+                 static_cast<long long>(mtp_rounds_), static_cast<double>(mtp_committed_) / r, mtp_total_ms_ / r,
+                 mtp_draft_ms_ / r, mtp_verify_ms_ / r, mtp_verify_gpu_ms_[0] / r, mtp_verify_gpu_ms_[1] / r,
+                 mtp_head_ms_ / r, mtp_commit_ms_ / r);
+    mtp_rounds_ = 0;
+    mtp_committed_ = 0;
+    mtp_draft_ms_ = 0;
+    mtp_verify_ms_ = 0;
+    mtp_verify_gpu_ms_[0] = mtp_verify_gpu_ms_[1] = 0;
+    mtp_head_ms_ = 0;
+    mtp_commit_ms_ = 0;
+    mtp_total_ms_ = 0;
+  }
 }
 
 // ---- n-gram plumbing --------------------------------------------------------------------------------------------------
@@ -791,7 +859,7 @@ std::vector<float> Qwen4MoeModel::Prefill(const std::vector<int32_t>& token_ids)
 // RunChunk's. Chunk k uses embed_rows_host_[k & 1] / handoff_host_[k & 1]; chunk k + 2 reuses them only after job k ended.
 std::vector<float> Qwen4MoeModel::PrefillPipelined(const std::vector<int32_t>& token_ids) {
   struct JobResult {
-    double stage_ms = 0, handoff_ms = 0, head_ms = 0;
+    double stage_ms = 0, handoff_ms = 0, head_ms = 0, load_ms = 0;
     std::vector<float> logits;
   };
   const Qwen4MoeHeadRequest req{Qwen4MoeHeadRequest::Kind::kLogits, 0.0f};
@@ -800,12 +868,15 @@ std::vector<float> Qwen4MoeModel::PrefillPipelined(const std::vector<int32_t>& t
   Qwen4MoeStage& st1 = *stages_[1];
   std::future<JobResult> job;
   std::vector<float> logits;
+  double prev_st1_load = 0, prev_st1 = 0;
   const auto collect = [&] {
     if (!job.valid()) return;
     JobResult r = job.get();
     last_.stage_ms[1] += r.stage_ms;
     last_.handoff_ms += r.handoff_ms;
     last_.head_ms += r.head_ms;
+    prev_st1_load = r.load_ms;
+    prev_st1 = r.stage_ms;
     if (!r.logits.empty()) logits = std::move(r.logits);
   };
   try {
@@ -882,7 +953,8 @@ std::vector<float> Qwen4MoeModel::PrefillPipelined(const std::vector<int32_t>& t
       chunk.gdn_prefill_recurrent = gdn_recurrent_;
       chunk.ple_rows = [this]() { return WaitNgramRows(); };
       st0.LoadEmbedding(embed_rows_host_[b].data(), n);
-      last_.embed_ms += MsSince(t_start);
+      const double embed_chunk_ms = MsSince(t_start);
+      last_.embed_ms += embed_chunk_ms;
       st0.RunLayers(chunk);
       last_.stage_ms[0] += st0.LastRunMs();
       last_.ple_wait_ms += st0.LastPleWaitMs();
@@ -890,10 +962,21 @@ std::vector<float> Qwen4MoeModel::PrefillPipelined(const std::vector<int32_t>& t
       ngram_next_ = nullptr;
       const auto t_store = Clock::now();
       st0.StoreResidual(handoff_host_[b].data(), n);
-      last_.handoff_ms += MsSince(t_store);
+      const double store_chunk_ms = MsSince(t_store);
+      last_.handoff_ms += store_chunk_ms;
 
       // ---- stage 1, the worker: after the previous chunk's job (stage 1 runs the chunks in order) ----
+      const auto t_collect = Clock::now();
       collect();
+      const double collect_wait_ms = MsSince(t_collect);
+      if (pf_trace_) {
+        std::fprintf(stderr,
+                     "[r4dx::q4::pf_trace] chunk=%lld pos=%lld rows=%lld embed=%.1f st0=%.1f ple=%.1f store=%.1f "
+                     "collect_wait=%.1f prev_st1_load=%.1f prev_st1=%.1f wall=%.1f\n",
+                     static_cast<long long>(k), static_cast<long long>(pos_), static_cast<long long>(n),
+                     embed_chunk_ms, st0.LastRunMs(), st0.LastPleWaitMs(), store_chunk_ms, collect_wait_ms,
+                     prev_st1_load, prev_st1, MsSince(t_start));
+      }
       Qwen4MoeChunk chunk1 = chunk;
       chunk1.ple_rows = nullptr;  // the PLE layer is in stage 0
       const int64_t first_pos = pos_;
@@ -903,6 +986,7 @@ std::vector<float> Qwen4MoeModel::PrefillPipelined(const std::vector<int32_t>& t
         const auto t0 = Clock::now();
         st1.LoadResidual(handoff_host_[b].data(), n);
         r.handoff_ms = MsSince(t0);
+        r.load_ms = r.handoff_ms;
         st1.RunLayers(chunk1);
         r.stage_ms = st1.LastRunMs();
         if (mtp) {
@@ -928,7 +1012,12 @@ std::vector<float> Qwen4MoeModel::PrefillPipelined(const std::vector<int32_t>& t
       ++last_.chunks;
       off += static_cast<size_t>(n);
     }
+    const auto t_final_collect = Clock::now();
     collect();
+    if (pf_trace_) {
+      std::fprintf(stderr, "[r4dx::q4::pf_trace] drain_final collect_wait=%.1f last_st1_load=%.1f last_st1=%.1f\n",
+                   MsSince(t_final_collect), prev_st1_load, prev_st1);
+    }
   } catch (...) {
     if (job.valid()) {
       try {
@@ -1019,6 +1108,7 @@ std::vector<int32_t> Qwen4MoeModel::DecodeStepMtpImpl(int32_t token_id, int64_t 
   last_ = Timings{};
   at_prefill_end_ = false;
 
+  const auto t_draft0 = Clock::now();
   std::vector<int32_t> drafts;
   if (k > 0) {
     drafts = stages_.back()->MtpDraft(pos_ - 1, k, token_id, containers_.front()->EmbedTokensHost(), cfg_.vocab_size);
@@ -1032,6 +1122,7 @@ std::vector<int32_t> Qwen4MoeModel::DecodeStepMtpImpl(int32_t token_id, int64_t 
                 embed_rows_host_[0].data());
     stages_.back()->MtpPrimeKv(pos_ - 1, 0, 1, embed_rows_host_[0].data(), /*from_seed=*/true, /*staging_offset=*/0);
   }
+  const double draft_ms = MsSince(t_draft0);
 
   std::vector<int32_t> candidates;
   candidates.reserve(drafts.size() + 1);
@@ -1042,8 +1133,11 @@ std::vector<int32_t> Qwen4MoeModel::DecodeStepMtpImpl(int32_t token_id, int64_t 
   qwen4moe::NgramIds::State verify_ngram_pre;
   if (ple_enabled_) verify_ngram_pre = ngram_ids_->Snapshot();
 
+  const auto t_verify0 = Clock::now();
   RunChunk(candidates.data(), T, /*is_prefill=*/false, nullptr, nullptr, nullptr, /*verify=*/true);
+  const double verify_ms = MsSince(t_verify0);
 
+  const auto t_head0 = Clock::now();
   const bool sampled = (params != nullptr && params->temperature > 0.0f);
   const float inv_t = sampled ? SummaryInvTemperature(*params) : 0.0f;
   const bool use_summaries = sampled && inv_t > 0.0f;
@@ -1054,6 +1148,7 @@ std::vector<int32_t> Qwen4MoeModel::DecodeStepMtpImpl(int32_t token_id, int64_t 
   } else {
     preds = stages_.back()->HeadRows(T);
   }
+  const double head_ms = MsSince(t_head0);
 
   const int64_t vocab = cfg_.vocab_size;
   const int64_t m = static_cast<int64_t>(drafts.size());
@@ -1085,6 +1180,7 @@ std::vector<int32_t> Qwen4MoeModel::DecodeStepMtpImpl(int32_t token_id, int64_t 
   const int64_t num_accepted = i;
   const int64_t num_committed = num_accepted + 1;
 
+  const auto t_commit0 = Clock::now();
   for (auto& st : stages_) st->CommitVerified(num_committed, pos_);
   if (ple_enabled_) {
     ngram_ids_->Restore(verify_ngram_pre);
@@ -1099,9 +1195,22 @@ std::vector<int32_t> Qwen4MoeModel::DecodeStepMtpImpl(int32_t token_id, int64_t 
   }
   last.SaveMtpSeed(num_accepted);
   last.SyncStream();
+  const double commit_ms = MsSince(t_commit0);
   pos_ += num_committed;
   at_prefill_end_ = false;
   last_.total_ms = MsSince(t0);
+  if (profile_) {
+    ++mtp_rounds_;
+    mtp_committed_ += num_committed;
+    mtp_draft_ms_ += draft_ms;
+    mtp_verify_ms_ += verify_ms;
+    for (size_t s = 0; s < stages_.size(); ++s) {
+      mtp_verify_gpu_ms_[std::min<size_t>(s, 1)] += stages_[s]->LastGpuMs();
+    }
+    mtp_head_ms_ += head_ms;
+    mtp_commit_ms_ += commit_ms;
+    mtp_total_ms_ += last_.total_ms;
+  }
   return round;
 }
 

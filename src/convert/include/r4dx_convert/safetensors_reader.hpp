@@ -13,13 +13,17 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -83,8 +87,294 @@ class SafetensorsReader {
     if (mapping_) CloseHandle(mapping_);
     if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
     view_ = nullptr;
+    view_atomic_.store(nullptr, std::memory_order_relaxed);
     mapping_ = nullptr;
     file_ = INVALID_HANDLE_VALUE;
+  }
+
+  void EnsureMapped() const {
+    if (view_atomic_.load(std::memory_order_acquire) != nullptr) return;
+    std::lock_guard<std::mutex> lk(map_mu_);
+    if (view_atomic_.load(std::memory_order_relaxed) != nullptr) return;
+    mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mapping_) throw std::runtime_error("safetensors: CreateFileMappingW failed");
+    view_ = static_cast<const uint8_t*>(MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0));
+    if (!view_) throw std::runtime_error("safetensors: MapViewOfFile failed");
+    view_atomic_.store(view_, std::memory_order_release);
+  }
+
+  void ValidateAndInsert(const std::string& key, TensorMeta m) {
+    if (m.end < m.begin) {
+      throw std::runtime_error("safetensors: tensor '" + key + "' in " + path_display_ +
+                                " has data_offsets end < begin (" + std::to_string(m.end) + " < " +
+                                std::to_string(m.begin) + ")");
+    }
+    if (m.end > file_size_ - data_start_) {
+      throw std::runtime_error(
+          "safetensors: tensor '" + key + "' in " + path_display_ + " needs bytes [" +
+          std::to_string(data_start_ + m.begin) + "," + std::to_string(data_start_ + m.end) +
+          ") but the file is only " + std::to_string(file_size_) +
+          " bytes -- shard is truncated or still downloading");
+    }
+    for (int64_t d : m.shape) {
+      if (d < 0) {
+        throw std::runtime_error("safetensors: tensor '" + key + "' in " + path_display_ +
+                                  " has a negative shape dimension");
+      }
+    }
+    const uint64_t dsize = SafetensorsDtypeSize(m.dtype);
+    if (dsize != 0) {
+      const uint64_t expected = static_cast<uint64_t>(m.ElemCount()) * dsize;
+      if (m.end - m.begin != expected) {
+        throw std::runtime_error(
+            "safetensors: tensor '" + key + "' in " + path_display_ + " has byte span " +
+            std::to_string(m.end - m.begin) + " but shape*dtype implies " +
+            std::to_string(expected) + " bytes (dtype " + m.dtype + ")");
+      }
+    }
+    tensors_.emplace(key, std::move(m));
+  }
+
+  static void SkipWs(const char*& p, const char* end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
+  }
+
+  static bool ParsePlainString(const char*& p, const char* end, std::string_view& out) {
+    if (p >= end || *p != '"') return false;
+    ++p;
+    const char* start = p;
+    while (p < end) {
+      const unsigned char c = static_cast<unsigned char>(*p);
+      if (c == '"') {
+        out = std::string_view(start, static_cast<size_t>(p - start));
+        ++p;
+        return true;
+      }
+      if (c == '\\' || c < 0x20) return false;
+      ++p;
+    }
+    return false;
+  }
+
+  static bool SkipJsonString(const char*& p, const char* end) {
+    if (p >= end || *p != '"') return false;
+    ++p;
+    while (p < end) {
+      const char c = *p++;
+      if (c == '"') return true;
+      if (c == '\\') {
+        if (p >= end) return false;
+        ++p;
+      }
+    }
+    return false;
+  }
+
+  static bool SkipJsonValue(const char*& p, const char* end) {
+    SkipWs(p, end);
+    if (p >= end) return false;
+    const char c = *p;
+    if (c == '"') return SkipJsonString(p, end);
+    if (c == '{' || c == '[') {
+      int depth = 0;
+      while (p < end) {
+        const char ch = *p;
+        if (ch == '"') {
+          if (!SkipJsonString(p, end)) return false;
+          continue;
+        }
+        if (ch == '{' || ch == '[') {
+          ++depth;
+        } else if (ch == '}' || ch == ']') {
+          --depth;
+          if (depth == 0) {
+            ++p;
+            return true;
+          }
+        }
+        ++p;
+      }
+      return false;
+    }
+    while (p < end) {
+      const char ch = *p;
+      if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') break;
+      ++p;
+    }
+    return true;
+  }
+
+  static bool ParseU64(const char*& p, const char* end, uint64_t& out) {
+    SkipWs(p, end);
+    if (p >= end || *p < '0' || *p > '9') return false;
+    uint64_t v = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+      const uint64_t d = static_cast<uint64_t>(*p - '0');
+      if (v > (UINT64_MAX - d) / 10) return false;
+      v = v * 10 + d;
+      ++p;
+    }
+    if (p < end && (*p == '.' || *p == 'e' || *p == 'E')) return false;
+    out = v;
+    return true;
+  }
+
+  static bool ParseI64(const char*& p, const char* end, int64_t& out) {
+    SkipWs(p, end);
+    if (p >= end) return false;
+    bool neg = false;
+    if (*p == '-') {
+      neg = true;
+      ++p;
+    }
+    if (p >= end || *p < '0' || *p > '9') return false;
+    uint64_t v = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+      const uint64_t d = static_cast<uint64_t>(*p - '0');
+      if (v > (UINT64_MAX - d) / 10) return false;
+      v = v * 10 + d;
+      ++p;
+    }
+    if (p < end && (*p == '.' || *p == 'e' || *p == 'E')) return false;
+    if (neg) {
+      if (v > static_cast<uint64_t>(INT64_MAX) + 1) return false;
+      out = v == static_cast<uint64_t>(INT64_MAX) + 1 ? INT64_MIN : -static_cast<int64_t>(v);
+    } else {
+      if (v > static_cast<uint64_t>(INT64_MAX)) return false;
+      out = static_cast<int64_t>(v);
+    }
+    return true;
+  }
+
+  bool ParseHeaderFast() {
+    tensors_.clear();
+    metadata_json_.clear();
+    tensors_.reserve(std::max<size_t>(64, header_json_.size() / 110));
+    const char* p = header_json_.data();
+    const char* const end = p + header_json_.size();
+    SkipWs(p, end);
+    if (p >= end || *p != '{') return false;
+    ++p;
+    SkipWs(p, end);
+    if (p < end && *p == '}') {
+      ++p;
+      SkipWs(p, end);
+      return p == end;
+    }
+    while (p < end) {
+      std::string_view key;
+      if (!ParsePlainString(p, end, key)) return false;
+      SkipWs(p, end);
+      if (p >= end || *p != ':') return false;
+      ++p;
+      SkipWs(p, end);
+      if (key == "__metadata__") {
+        const char* const val_start = p;
+        if (!SkipJsonValue(p, end)) return false;
+        metadata_json_.assign(val_start, static_cast<size_t>(p - val_start));
+      } else {
+        if (p >= end || *p != '{') return false;
+        ++p;
+        SkipWs(p, end);
+        TensorMeta m;
+        bool has_dtype = false, has_shape = false, has_offsets = false;
+        if (p < end && *p == '}') return false;
+        while (p < end) {
+          std::string_view field;
+          if (!ParsePlainString(p, end, field)) return false;
+          SkipWs(p, end);
+          if (p >= end || *p != ':') return false;
+          ++p;
+          SkipWs(p, end);
+          if (field == "dtype") {
+            std::string_view dt;
+            if (!ParsePlainString(p, end, dt)) return false;
+            m.dtype.assign(dt.data(), dt.size());
+            has_dtype = true;
+          } else if (field == "shape") {
+            if (p >= end || *p != '[') return false;
+            ++p;
+            SkipWs(p, end);
+            m.shape.clear();
+            if (p < end && *p != ']') {
+              while (p < end) {
+                int64_t dim = 0;
+                if (!ParseI64(p, end, dim)) return false;
+                m.shape.push_back(dim);
+                SkipWs(p, end);
+                if (p < end && *p == ',') {
+                  ++p;
+                  continue;
+                }
+                break;
+              }
+            }
+            if (p >= end || *p != ']') return false;
+            ++p;
+            has_shape = true;
+          } else if (field == "data_offsets") {
+            if (p >= end || *p != '[') return false;
+            ++p;
+            if (!ParseU64(p, end, m.begin)) return false;
+            SkipWs(p, end);
+            if (p >= end || *p != ',') return false;
+            ++p;
+            if (!ParseU64(p, end, m.end)) return false;
+            SkipWs(p, end);
+            if (p >= end || *p != ']') return false;
+            ++p;
+            has_offsets = true;
+          } else {
+            if (!SkipJsonValue(p, end)) return false;
+          }
+          SkipWs(p, end);
+          if (p < end && *p == ',') {
+            ++p;
+            SkipWs(p, end);
+            continue;
+          }
+          if (p < end && *p == '}') {
+            ++p;
+            break;
+          }
+          return false;
+        }
+        if (!has_dtype || !has_shape || !has_offsets) return false;
+        ValidateAndInsert(std::string(key), std::move(m));
+      }
+      SkipWs(p, end);
+      if (p < end && *p == ',') {
+        ++p;
+        SkipWs(p, end);
+        continue;
+      }
+      if (p < end && *p == '}') {
+        ++p;
+        SkipWs(p, end);
+        return p == end;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  void ParseHeaderSlow() {
+    tensors_.clear();
+    metadata_json_.clear();
+    nlohmann::json j = nlohmann::json::parse(header_json_);
+    for (auto it = j.begin(); it != j.end(); ++it) {
+      if (it.key() == "__metadata__") {
+        metadata_json_ = it.value().dump();
+        continue;
+      }
+      TensorMeta m;
+      m.dtype = it.value().at("dtype").get<std::string>();
+      for (auto& d : it.value().at("shape")) m.shape.push_back(d.get<int64_t>());
+      auto off = it.value().at("data_offsets");
+      m.begin = off.at(0).get<uint64_t>();
+      m.end = off.at(1).get<uint64_t>();
+      ValidateAndInsert(it.key(), std::move(m));
+    }
   }
 
   void Open(const std::wstring& path) {
@@ -97,70 +387,65 @@ class SafetensorsReader {
     GetFileSizeEx(file_, &sz);
     file_size_ = static_cast<uint64_t>(sz.QuadPart);
 
-    mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    if (!mapping_) throw std::runtime_error("safetensors: CreateFileMappingW failed");
-    view_ = static_cast<const uint8_t*>(MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0));
-    if (!view_) throw std::runtime_error("safetensors: MapViewOfFile failed");
-
     if (file_size_ < 8) throw std::runtime_error("safetensors: file too small for header");
     uint64_t header_len = 0;
-    std::memcpy(&header_len, view_, 8);
+    ReadAt(file_, 0, 8, &header_len);
     if (header_len > file_size_ - 8) throw std::runtime_error("safetensors: header length overruns file");
 
-    std::string header_json(reinterpret_cast<const char*>(view_ + 8), static_cast<size_t>(header_len));
+    header_json_.resize(static_cast<size_t>(header_len));
+    if (header_len > 0) ReadAt(file_, 8, header_len, header_json_.data());
     data_start_ = 8 + header_len;
-    nlohmann::json j = nlohmann::json::parse(header_json);
-    for (auto it = j.begin(); it != j.end(); ++it) {
-      if (it.key() == "__metadata__") continue;
-      TensorMeta m;
-      m.dtype = it.value().at("dtype").get<std::string>();
-      for (auto& d : it.value().at("shape")) m.shape.push_back(d.get<int64_t>());
-      auto off = it.value().at("data_offsets");
-      m.begin = off.at(0).get<uint64_t>();
-      m.end = off.at(1).get<uint64_t>();
-
-      // Review finding (major): this shard may be a partially-downloaded checkpoint (the task's
-      // own working situation), and the header comment above advertises "streaming per-tensor
-      // reads over a partially-downloaded checkpoint" as a design goal. Without this check, a
-      // truncated shard reads garbage/zeros (bytes in the final mapped page past EOF) or crashes
-      // with an unhelpful access violation, and either way the resulting container looks valid
-      // (correct header, correct config_sha256) with silently wrong weight data baked in.
-      if (m.end < m.begin) {
-        throw std::runtime_error("safetensors: tensor '" + it.key() + "' in " + path_display_ +
-                                  " has data_offsets end < begin (" + std::to_string(m.end) + " < " +
-                                  std::to_string(m.begin) + ")");
-      }
-      if (m.end > file_size_ - data_start_) {
-        throw std::runtime_error(
-            "safetensors: tensor '" + it.key() + "' in " + path_display_ + " needs bytes [" +
-            std::to_string(data_start_ + m.begin) + "," + std::to_string(data_start_ + m.end) +
-            ") but the file is only " + std::to_string(file_size_) +
-            " bytes -- shard is truncated or still downloading");
-      }
-      for (int64_t d : m.shape) {
-        if (d < 0) {
-          throw std::runtime_error("safetensors: tensor '" + it.key() + "' in " + path_display_ +
-                                    " has a negative shape dimension");
-        }
-      }
-      const uint64_t dsize = SafetensorsDtypeSize(m.dtype);
-      if (dsize != 0) {
-        const uint64_t expected = static_cast<uint64_t>(m.ElemCount()) * dsize;
-        if (m.end - m.begin != expected) {
-          throw std::runtime_error(
-              "safetensors: tensor '" + it.key() + "' in " + path_display_ + " has byte span " +
-              std::to_string(m.end - m.begin) + " but shape*dtype implies " +
-              std::to_string(expected) + " bytes (dtype " + m.dtype + ")");
-        }
-      }
-      tensors_.emplace(it.key(), m);
-    }
+    if (!ParseHeaderFast()) ParseHeaderSlow();
   }
 
  public:
+  static HANDLE OpenSequentialHandle(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+      throw std::runtime_error("safetensors: cannot open shard for sequential read (" + WideToUtf8(path) + ")");
+    }
+    return h;
+  }
+
+  static void ReadAt(HANDLE h, uint64_t file_offset, uint64_t bytes, void* dst) {
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    uint64_t done = 0;
+    while (done < bytes) {
+      const uint64_t rem = bytes - done;
+      const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(rem, 64ull << 20));
+      const uint64_t off = file_offset + done;
+      OVERLAPPED ov{};
+      ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFFu);
+      ov.OffsetHigh = static_cast<DWORD>(off >> 32);
+      DWORD got = 0;
+      if (!ReadFile(h, out + done, chunk, &got, &ov) || got != chunk) {
+        throw std::runtime_error("safetensors: ReadFile failed or hit unexpected EOF at offset " +
+                                 std::to_string(off));
+      }
+      done += got;
+    }
+  }
+
+  void ReadRange(uint64_t file_offset, uint64_t bytes, void* dst) const {
+    if (bytes == 0) return;
+    std::lock_guard<std::mutex> lk(read_mu_);
+    ReadAt(file_, file_offset, bytes, dst);
+  }
+
+  void ReadTensor(const std::string& name, void* dst) const {
+    const auto& m = tensors_.at(name);
+    ReadRange(data_start_ + m.begin, m.end - m.begin, dst);
+  }
+
   bool Has(const std::string& name) const { return tensors_.count(name) != 0; }
   const TensorMeta& Meta(const std::string& name) const { return tensors_.at(name); }
+  uint64_t ByteSpan(const std::string& name) const {
+    const auto& m = tensors_.at(name);
+    return m.end - m.begin;
+  }
   const uint8_t* Data(const std::string& name) const {
+    EnsureMapped();
     const auto& m = tensors_.at(name);
     return view_ + data_start_ + m.begin;
   }
@@ -168,11 +453,11 @@ class SafetensorsReader {
   // that reads the file itself (DirectStorage, docs/direct-storage.md) needs instead of Data().
   const std::wstring& Path() const { return path_; }
   uint64_t FileOffset(const std::string& name) const { return data_start_ + tensors_.at(name).begin; }
-  // The JSON header's bytes exactly as in the file (from the mapping, so the same bytes the tensor
-  // directory was parsed from).
-  std::string HeaderJson() const {
-    return std::string(reinterpret_cast<const char*>(view_ + 8), static_cast<size_t>(data_start_ - 8));
-  }
+  // The JSON header's bytes exactly as in the file.
+  const std::string& HeaderJson() const { return header_json_; }
+  bool HasMetadata() const { return !metadata_json_.empty(); }
+  const std::string& MetadataJson() const { return metadata_json_; }
+  const std::unordered_map<std::string, TensorMeta>& Tensors() const { return tensors_; }
   // Every tensor name in the file (no particular order; __metadata__ excluded).
   std::vector<std::string> Names() const {
     std::vector<std::string> out;
@@ -185,10 +470,15 @@ class SafetensorsReader {
   std::wstring path_;
   std::string path_display_;
   HANDLE file_ = INVALID_HANDLE_VALUE;
-  HANDLE mapping_ = nullptr;
-  const uint8_t* view_ = nullptr;
+  mutable std::mutex map_mu_;
+  mutable std::mutex read_mu_;
+  mutable HANDLE mapping_ = nullptr;
+  mutable const uint8_t* view_ = nullptr;
+  mutable std::atomic<const uint8_t*> view_atomic_{nullptr};
   uint64_t file_size_ = 0;
   uint64_t data_start_ = 0;
+  std::string header_json_;
+  std::string metadata_json_;
   std::unordered_map<std::string, TensorMeta> tensors_;
 };
 

@@ -8,8 +8,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 
+#include "async_uploader.h"
 #include "container_load_util.h"
 #include "qwen35moe_tp_shard.h"
 #include "qwen4moe_container.h"
@@ -62,7 +64,23 @@ uint64_t SpanOf(const SafetensorsReader& r, const std::string& name) {
 }
 
 void CopyToDevice(void* dst, const void* src, size_t bytes) {
-  if (bytes != 0) R4DX_HIP_CHECK(hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice));
+  if (bytes == 0) return;
+  if (AsyncUploader* u = AsyncUploadScope::Current()) {
+    u->UploadFromHost(src, bytes, dst);
+    return;
+  }
+  R4DX_HIP_CHECK(hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice));
+}
+
+void GatherRunsFromSpan(const uint8_t* src, uint64_t span, const std::vector<tp::ByteRun>& plan, uint8_t* dst) {
+  size_t o = 0;
+  for (const tp::ByteRun& run : plan) {
+    if (run.src_off > span || run.bytes > span - run.src_off) {
+      throw std::out_of_range(kWho + "a byte run reaches past its " + std::to_string(span) + " bytes");
+    }
+    std::memcpy(dst + o, src + run.src_off, run.bytes);
+    o += run.bytes;
+  }
 }
 
 void WidenF16(const uint8_t* src, size_t elems, float* dst) {
@@ -256,22 +274,254 @@ void LoadExpertClassSharded(const SafetensorsReader& r, const LinearLoadMeta& me
   }
 }
 
+void LoadLayerExpertsShardedW4a16Fast(
+    const SafetensorsReader& r, const LinearLoadMeta& meta, const ModelConfig& gm, const Qwen4MoeConfig& c, int world,
+    int rank, const std::string& prefix, int64_t gu_N, int64_t gu_K, int64_t dn_N, int64_t dn_K,
+    ExpertClassStorage& gu_store, ExpertClassStorage& dn_store, std::vector<ExpertLinears>& experts,
+    AsyncUploader& uploader, TpExpertBatchShare* expert_share, uint64_t* share_seq) {
+  const int64_t E = c.num_experts;
+  const std::string gu_base0 = ExpertBase(prefix, 0, "gate_up");
+  const std::string dn_base0 = ExpertBase(prefix, 0, "down");
+  const tp::ShardRule gu_rule = tp::RuleFor(gu_base0, gm);
+  const tp::ShardRule dn_rule = tp::RuleFor(dn_base0, gm);
+
+  const auto shard_dims = [&](const tp::ShardRule& rule, int64_t N, int64_t K, int64_t* rn, int64_t* rk,
+                              std::vector<tp::Range>* rows, tp::Range* cols) {
+    *rn = N;
+    *rk = K;
+    *cols = tp::Range{0, K};
+    if (rule.split == tp::Split::kRows) {
+      *rows = tp::RankRows(rule, world, rank);
+      *rn = 0;
+      for (const tp::Range& g : *rows) *rn += g.count;
+    } else {
+      *cols = tp::RankCols(rule, world, rank);
+      *rk = cols->count;
+    }
+  };
+  const auto make_shape = [](tp::Part p, int64_t N, int64_t K, int group) {
+    tp::PartShape s;
+    s.part = p;
+    s.N = N;
+    s.K = K;
+    s.group = group;
+    return s;
+  };
+
+  int64_t gu_rn = 0, gu_rk = 0, dn_rn = 0, dn_rk = 0;
+  std::vector<tp::Range> gu_rows, dn_rows;
+  tp::Range gu_cols{0, gu_K}, dn_cols{0, dn_K};
+  shard_dims(gu_rule, gu_N, gu_K, &gu_rn, &gu_rk, &gu_rows, &gu_cols);
+  shard_dims(dn_rule, dn_N, dn_K, &dn_rn, &dn_rk, &dn_rows, &dn_cols);
+
+  const int gu_group = meta.w4a16.Resolve(gu_base0);
+  const int gu_kgroup = meta.w4a16.KernelGroup(gu_base0);
+  const int dn_group = meta.w4a16.Resolve(dn_base0);
+  const int dn_kgroup = meta.w4a16.KernelGroup(dn_base0);
+
+  const auto plan_of = [&](const tp::ShardRule& rule, const std::vector<tp::Range>& rows, tp::Range cols,
+                           const tp::PartShape& sh) {
+    return rule.split == tp::Split::kRows ? tp::PlanRows(sh, rows) : tp::PlanCols(sh, cols);
+  };
+  const std::vector<tp::ByteRun> gu_pq = plan_of(gu_rule, gu_rows, gu_cols, make_shape(tp::Part::kW4Wq, gu_N, gu_K, 0));
+  const std::vector<tp::ByteRun> gu_pz =
+      plan_of(gu_rule, gu_rows, gu_cols, make_shape(tp::Part::kW4a16Wsz, gu_N, gu_K, gu_kgroup));
+  const std::vector<tp::ByteRun> dn_pq = plan_of(dn_rule, dn_rows, dn_cols, make_shape(tp::Part::kW4Wq, dn_N, dn_K, 0));
+  const std::vector<tp::ByteRun> dn_pz =
+      plan_of(dn_rule, dn_rows, dn_cols, make_shape(tp::Part::kW4a16Wsz, dn_N, dn_K, dn_kgroup));
+
+  const size_t gu_perq = RunsBytes(gu_pq), gu_perz = RunsBytes(gu_pz);
+  const size_t dn_perq = RunsBytes(dn_pq), dn_perz = RunsBytes(dn_pz);
+
+  gu_store.layout = Layout::kW4a16;
+  gu_store.experts = E;
+  gu_store.bits = 0;
+  gu_store.N = gu_rn;
+  gu_store.K = gu_rk;
+  gu_store.w4a16_group = gu_kgroup;
+  gu_store.wq = core::DeviceBuffer<uint8_t>(static_cast<size_t>(E) * gu_perq);
+  gu_store.wsz = core::DeviceBuffer<uint32_t>(static_cast<size_t>(E) * (gu_perz / 4));
+
+  dn_store.layout = Layout::kW4a16;
+  dn_store.experts = E;
+  dn_store.bits = 0;
+  dn_store.N = dn_rn;
+  dn_store.K = dn_rk;
+  dn_store.w4a16_group = dn_kgroup;
+  dn_store.wq = core::DeviceBuffer<uint8_t>(static_cast<size_t>(E) * dn_perq);
+  dn_store.wsz = core::DeviceBuffer<uint32_t>(static_cast<size_t>(E) * (dn_perz / 4));
+
+  for (int64_t e = 0; e < E; ++e) {
+    const std::string gub = ExpertBase(prefix, e, "gate_up");
+    const std::string dnb = ExpertBase(prefix, e, "down");
+    CheckW4a16Shape(r, gub, meta.w4a16.groups.WszName(gub), gu_N, gu_K, gu_kgroup);
+    CheckW4a16Shape(r, dnb, meta.w4a16.groups.WszName(dnb), dn_N, dn_K, dn_kgroup);
+
+    QuantLinear qg;
+    qg.layout = Layout::kW4a16;
+    qg.N = gu_rn;
+    qg.K = gu_rk;
+    qg.w4a16_group = gu_group;
+    qg.wq = core::DeviceBuffer<uint8_t>::View(gu_store.wq.data() + static_cast<size_t>(e) * gu_perq, gu_perq);
+    qg.w4a16_wsz =
+        core::DeviceBuffer<uint32_t>::View(gu_store.wsz.data() + static_cast<size_t>(e) * (gu_perz / 4), gu_perz / 4);
+    experts[static_cast<size_t>(e)].gate_up = std::move(qg);
+
+    QuantLinear qd;
+    qd.layout = Layout::kW4a16;
+    qd.N = dn_rn;
+    qd.K = dn_rk;
+    qd.w4a16_group = dn_group;
+    qd.wq = core::DeviceBuffer<uint8_t>::View(dn_store.wq.data() + static_cast<size_t>(e) * dn_perq, dn_perq);
+    qd.w4a16_wsz =
+        core::DeviceBuffer<uint32_t>::View(dn_store.wsz.data() + static_cast<size_t>(e) * (dn_perz / 4), dn_perz / 4);
+    experts[static_cast<size_t>(e)].down = std::move(qd);
+  }
+
+  const uint64_t gu_wq_disk = static_cast<uint64_t>(gu_N) * static_cast<uint64_t>(gu_K) / 2;
+  const uint64_t gu_wsz_disk = static_cast<uint64_t>(gu_N) * (static_cast<uint64_t>(gu_K) / gu_kgroup) * 4;
+  const uint64_t dn_wq_disk = static_cast<uint64_t>(dn_N) * static_cast<uint64_t>(dn_K) / 2;
+  const uint64_t dn_wsz_disk = static_cast<uint64_t>(dn_N) * (static_cast<uint64_t>(dn_K) / dn_kgroup) * 4;
+  const uint64_t per_expert_disk = gu_wq_disk + gu_wsz_disk + dn_wq_disk + dn_wsz_disk;
+
+  const size_t per_expert_out = gu_perq + gu_perz + dn_perq + dn_perz;
+  const int64_t batch_e =
+      std::max<int64_t>(1, std::min<int64_t>(E, static_cast<int64_t>(AsyncUploader::kSlotBytes / per_expert_out)));
+  const hipStream_t s = uploader.Stream();
+
+  for (int64_t e0 = 0; e0 < E; e0 += batch_e) {
+    const int64_t n = std::min(batch_e, E - e0);
+    uint8_t* slot = nullptr;
+    size_t cap = 0;
+    const int slot_idx = uploader.AcquireFullSlot(&slot, &cap);
+    uint8_t* const p_gu_wq = slot;
+    uint8_t* const p_gu_wsz = p_gu_wq + static_cast<size_t>(n) * gu_perq;
+    uint8_t* const p_dn_wq = p_gu_wsz + static_cast<size_t>(n) * gu_perz;
+    uint8_t* const p_dn_wsz = p_dn_wq + static_cast<size_t>(n) * dn_perq;
+
+    const uint64_t base_off = r.FileOffset(ExpertBase(prefix, e0, "gate_up") + ".w4a16.wq");
+    bool contiguous = true;
+    for (int64_t j = 0; j < n; ++j) {
+      const uint64_t exp_off = base_off + static_cast<uint64_t>(j) * per_expert_disk;
+      const std::string gub = ExpertBase(prefix, e0 + j, "gate_up");
+      const std::string dnb = ExpertBase(prefix, e0 + j, "down");
+      if (r.FileOffset(gub + ".w4a16.wq") != exp_off ||
+          r.FileOffset(meta.w4a16.groups.WszName(gub)) != exp_off + gu_wq_disk ||
+          r.FileOffset(dnb + ".w4a16.wq") != exp_off + gu_wq_disk + gu_wsz_disk ||
+          r.FileOffset(meta.w4a16.groups.WszName(dnb)) != exp_off + gu_wq_disk + gu_wsz_disk + dn_wq_disk) {
+        contiguous = false;
+        break;
+      }
+    }
+
+    if (contiguous && expert_share != nullptr && world == 2) {
+      const uint64_t seq = ++(*share_seq);
+      const uint64_t total_disk = static_cast<uint64_t>(n) * per_expert_disk;
+      const uint8_t* const raw = rank == 0
+                                     ? expert_share->LeaderReadAndPublish(seq, uploader, r.Path(), base_off, total_disk)
+                                     : expert_share->FollowerWait(seq);
+      const int64_t n_parts = std::min<int64_t>(uploader.NumWorkers(), n);
+      uploader.ParallelFor(n_parts, [&](int /*wid*/, int64_t p) {
+        const int64_t j0 = (n * p) / n_parts;
+        const int64_t j1 = (n * (p + 1)) / n_parts;
+        for (int64_t j = j0; j < j1; ++j) {
+          const uint8_t* src = raw + static_cast<size_t>(j) * static_cast<size_t>(per_expert_disk);
+          GatherRunsFromSpan(src, gu_wq_disk, gu_pq, p_gu_wq + static_cast<size_t>(j) * gu_perq);
+          GatherRunsFromSpan(src + gu_wq_disk, gu_wsz_disk, gu_pz, p_gu_wsz + static_cast<size_t>(j) * gu_perz);
+          GatherRunsFromSpan(src + gu_wq_disk + gu_wsz_disk, dn_wq_disk, dn_pq,
+                             p_dn_wq + static_cast<size_t>(j) * dn_perq);
+          GatherRunsFromSpan(src + gu_wq_disk + gu_wsz_disk + dn_wq_disk, dn_wsz_disk, dn_pz,
+                             p_dn_wsz + static_cast<size_t>(j) * dn_perz);
+        }
+      });
+      if (rank != 0) expert_share->FollowerConsumed(seq);
+    } else if (contiguous) {
+      const int64_t n_parts = std::min<int64_t>(uploader.NumWorkers(), n);
+      uploader.ParallelFor(n_parts, [&](int wid, int64_t p) {
+        const int64_t j0 = (n * p) / n_parts;
+        const int64_t j1 = (n * (p + 1)) / n_parts;
+        const int64_t cnt = j1 - j0;
+        if (cnt <= 0) return;
+        std::vector<uint8_t>& scratch = uploader.WorkerScratch(wid);
+        const size_t total_bytes = static_cast<size_t>(cnt) * static_cast<size_t>(per_expert_disk);
+        if (scratch.size() < total_bytes) scratch.resize(total_bytes);
+        uploader.ReadFileWorker(wid, r.Path(), base_off + static_cast<uint64_t>(j0) * per_expert_disk, total_bytes,
+                                scratch.data());
+        for (int64_t k = 0; k < cnt; ++k) {
+          const int64_t j = j0 + k;
+          const uint8_t* src = scratch.data() + static_cast<size_t>(k) * static_cast<size_t>(per_expert_disk);
+          GatherRunsFromSpan(src, gu_wq_disk, gu_pq, p_gu_wq + static_cast<size_t>(j) * gu_perq);
+          GatherRunsFromSpan(src + gu_wq_disk, gu_wsz_disk, gu_pz, p_gu_wsz + static_cast<size_t>(j) * gu_perz);
+          GatherRunsFromSpan(src + gu_wq_disk + gu_wsz_disk, dn_wq_disk, dn_pq,
+                             p_dn_wq + static_cast<size_t>(j) * dn_perq);
+          GatherRunsFromSpan(src + gu_wq_disk + gu_wsz_disk + dn_wq_disk, dn_wsz_disk, dn_pz,
+                             p_dn_wsz + static_cast<size_t>(j) * dn_perz);
+        }
+      });
+    } else {
+      uploader.ParallelFor(n, [&](int wid, int64_t j) {
+        std::vector<uint8_t>& scratch = uploader.WorkerScratch(wid);
+        const size_t max_disk =
+            static_cast<size_t>(std::max({gu_wq_disk, gu_wsz_disk, dn_wq_disk, dn_wsz_disk}));
+        if (scratch.size() < max_disk) scratch.resize(max_disk);
+        const std::string gub = ExpertBase(prefix, e0 + j, "gate_up");
+        const std::string dnb = ExpertBase(prefix, e0 + j, "down");
+
+        uploader.ReadFileWorker(wid, r.Path(), r.FileOffset(gub + ".w4a16.wq"), gu_wq_disk, scratch.data());
+        GatherRunsFromSpan(scratch.data(), gu_wq_disk, gu_pq, p_gu_wq + static_cast<size_t>(j) * gu_perq);
+
+        uploader.ReadFileWorker(wid, r.Path(), r.FileOffset(meta.w4a16.groups.WszName(gub)), gu_wsz_disk, scratch.data());
+        GatherRunsFromSpan(scratch.data(), gu_wsz_disk, gu_pz, p_gu_wsz + static_cast<size_t>(j) * gu_perz);
+
+        uploader.ReadFileWorker(wid, r.Path(), r.FileOffset(dnb + ".w4a16.wq"), dn_wq_disk, scratch.data());
+        GatherRunsFromSpan(scratch.data(), dn_wq_disk, dn_pq, p_dn_wq + static_cast<size_t>(j) * dn_perq);
+
+        uploader.ReadFileWorker(wid, r.Path(), r.FileOffset(meta.w4a16.groups.WszName(dnb)), dn_wsz_disk, scratch.data());
+        GatherRunsFromSpan(scratch.data(), dn_wsz_disk, dn_pz, p_dn_wsz + static_cast<size_t>(j) * dn_perz);
+      });
+    }
+
+    R4DX_HIP_CHECK(hipMemcpyAsync(gu_store.wq.data() + static_cast<size_t>(e0) * gu_perq, p_gu_wq,
+                                  static_cast<size_t>(n) * gu_perq, hipMemcpyHostToDevice, s));
+    R4DX_HIP_CHECK(hipMemcpyAsync(gu_store.wsz.data() + static_cast<size_t>(e0) * (gu_perz / 4), p_gu_wsz,
+                                  static_cast<size_t>(n) * gu_perz, hipMemcpyHostToDevice, s));
+    R4DX_HIP_CHECK(hipMemcpyAsync(dn_store.wq.data() + static_cast<size_t>(e0) * dn_perq, p_dn_wq,
+                                  static_cast<size_t>(n) * dn_perq, hipMemcpyHostToDevice, s));
+    R4DX_HIP_CHECK(hipMemcpyAsync(dn_store.wsz.data() + static_cast<size_t>(e0) * (dn_perz / 4), p_dn_wsz,
+                                  static_cast<size_t>(n) * dn_perz, hipMemcpyHostToDevice, s));
+    uploader.CommitFullSlot(slot_idx);
+  }
+}
+
 }  // namespace
 
 std::shared_ptr<const core::PinnedBuffer<uint16_t>> Qwen4MoeContainer::LoadEmbeddingHost(const std::string& path) {
   SafetensorsReader reader(Utf8ToWide(path));
   const int64_t n = ElemCountBySize(reader, "text.embed_tokens", 2);
   auto buf = std::make_shared<core::PinnedBuffer<uint16_t>>(static_cast<size_t>(n), hipHostMallocPortable);
-  std::memcpy(buf->data(), reader.Data("text.embed_tokens"), static_cast<size_t>(n) * 2);
+  if (FastLoadEnabled()) {
+    ParallelReadFile(reader.Path(), reader.FileOffset("text.embed_tokens"), static_cast<uint64_t>(n) * 2, buf->data(),
+                     LoadThreadCount(8));
+  } else {
+    std::memcpy(buf->data(), reader.Data("text.embed_tokens"), static_cast<size_t>(n) * 2);
+  }
   return buf;
 }
 
 Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qwen4MoeLoadOptions& o) {
-  const core::DirectLoadScope direct_load;
-  if (o.tp_world != 2 && o.tp_world != 1) throw std::invalid_argument(kWho + "tp_world must be 1 or 2");
-  if (o.tp_rank < 0 || o.tp_rank >= o.tp_world) throw std::invalid_argument(kWho + "tp_rank out of range");
-  Qwen4MoeContainer c;
-  c.info_ = Inspect(path, o.layout, o.lm_head_layout);
+  try {
+    struct TransportScope {
+      std::optional<AsyncUploadScope> async_scope;
+      std::optional<core::DirectLoadScope> direct_scope;
+      TransportScope() {
+        if (FastLoadEnabled()) async_scope.emplace();
+        else direct_scope.emplace();
+      }
+    } transport_scope;
+    if (o.tp_world != 2 && o.tp_world != 1) throw std::invalid_argument(kWho + "tp_world must be 1 or 2");
+    if (o.tp_rank < 0 || o.tp_rank >= o.tp_world) throw std::invalid_argument(kWho + "tp_rank out of range");
+    Qwen4MoeContainer c;
+    c.info_ = o.pre_inspected != nullptr ? *o.pre_inspected : Inspect(path, o.layout, o.lm_head_layout);
   const Qwen4MoeConfig& cfg = c.info_.config;  // GLOBAL
   c.local_config_ = Qwen4MoeConfig::Shard(cfg, o.tp_world, o.tp_rank);
   const int64_t last = o.layer_last < 0 ? c.info_.layers_present : o.layer_last;
@@ -311,6 +561,8 @@ Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qw
   const int64_t conv_dim = cfg.ConvDim();
   const int64_t qdim = cfg.num_attention_heads * cfg.head_dim, kvdim = cfg.num_key_value_heads * cfg.head_dim;
 
+  uint64_t share_seq = 0;
+  TpExpertBatchShare* const expert_share = (o.tp_world == 2 && TpSharedReadEnabled()) ? o.tp_expert_share.get() : nullptr;
   const auto load_layer = [&](const std::string& b, bool is_qsa, bool has_ple) {
     qwen4moe::LayerWeights lw;
     lw.qsa = is_qsa;
@@ -350,10 +602,19 @@ Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qw
     m.shared.up = L.Linear(b + "moe.shared.up", Layout::kBf16, Si, H, &fallbacks);
     m.shared.down = L.Linear(b + "moe.shared.down", Layout::kBf16, H, Si, &fallbacks);
     m.experts.resize(static_cast<size_t>(cfg.num_experts));
-    LoadExpertClassSharded(reader, meta, gm, body, cfg, o.tp_world, o.tp_rank, b, "gate_up", 2 * I, H, m.gate_up_store,
-                           m.experts, &ExpertLinears::gate_up, &fallbacks);
-    LoadExpertClassSharded(reader, meta, gm, body, cfg, o.tp_world, o.tp_rank, b, "down", H, I, m.down_store, m.experts,
-                           &ExpertLinears::down, &fallbacks);
+    AsyncUploader* uploader = AsyncUploadScope::Current();
+    const bool fast_w4 = uploader != nullptr && body == Layout::kW4a16 &&
+                         HasLayout(reader, meta, ExpertBase(b, 0, "gate_up"), Layout::kW4a16) &&
+                         HasLayout(reader, meta, ExpertBase(b, 0, "down"), Layout::kW4a16);
+    if (fast_w4) {
+      LoadLayerExpertsShardedW4a16Fast(reader, meta, gm, cfg, o.tp_world, o.tp_rank, b, 2 * I, H, H, I,
+                                       m.gate_up_store, m.down_store, m.experts, *uploader, expert_share, &share_seq);
+    } else {
+      LoadExpertClassSharded(reader, meta, gm, body, cfg, o.tp_world, o.tp_rank, b, "gate_up", 2 * I, H,
+                             m.gate_up_store, m.experts, &ExpertLinears::gate_up, &fallbacks);
+      LoadExpertClassSharded(reader, meta, gm, body, cfg, o.tp_world, o.tp_rank, b, "down", H, I, m.down_store,
+                             m.experts, &ExpertLinears::down, &fallbacks);
+    }
     if (has_ple) {
       PleWeights p;
       p.key_proj = L.Raw<uint16_t>(b + "ple.key_proj");
@@ -398,7 +659,12 @@ Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qw
       c.embed_host_ = o.shared_embed_host;
     } else {
       auto buf = std::make_shared<core::PinnedBuffer<uint16_t>>(static_cast<size_t>(n), hipHostMallocPortable);
-      std::memcpy(buf->data(), reader.Data("text.embed_tokens"), static_cast<size_t>(n) * 2);
+      if (FastLoadEnabled()) {
+        ParallelReadFile(reader.Path(), reader.FileOffset("text.embed_tokens"), static_cast<uint64_t>(n) * 2,
+                         buf->data(), LoadThreadCount(8));
+      } else {
+        std::memcpy(buf->data(), reader.Data("text.embed_tokens"), static_cast<size_t>(n) * 2);
+      }
       c.embed_host_ = std::move(buf);
     }
   }
@@ -413,6 +679,10 @@ Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qw
                o.tp_rank, o.tp_world, st.sharded, st.replicated,
                static_cast<double>(st.uploaded_bytes) / (1024.0 * 1024.0 * 1024.0));
   return c;
+  } catch (...) {
+    if (o.tp_expert_share) o.tp_expert_share->Fail();
+    throw;
+  }
 }
 
 }  // namespace r4dx::model

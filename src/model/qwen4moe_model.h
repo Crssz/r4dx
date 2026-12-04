@@ -145,6 +145,10 @@ struct Qwen4MoeModelOptions {
   int tp_max_inflight_units = 0;
   // Both ranks of a TP group get the same share: rank 0 reads the n-gram rows, rank 1 copies them (null = own reader).
   std::shared_ptr<Qwen4MoeNgramShare> ngram_share;
+  // Optional pre-inspected container info (avoids re-parsing the header across ranks).
+  const Qwen4MoeContainerInfo* pre_inspected = nullptr;
+  // Optional TP=2 shared expert batch reader.
+  std::shared_ptr<TpExpertBatchShare> tp_expert_share;
 };
 
 class Qwen4MoeModel {
@@ -258,6 +262,7 @@ class Qwen4MoeModel {
   // stages print their own per-phase GPU breakdown next to it).
   void ReportPrefillProfile() noexcept;
   bool pf_profile_ = false;
+  bool pf_trace_ = false;  // R4DX_Q4_PREFILL_TRACE=1: per-chunk pipelined prefill timing trace
   // Prefill chunk rows: R4DX_Q4_PREFILL_CHUNK (1..kStageMaxRows), default kPrefillChunkRows. Decode / verify are unaffected.
   int64_t chunk_rows_ = kPrefillChunkRows;
   Timings pf_sum_;
@@ -333,6 +338,14 @@ class Qwen4MoeModel {
   bool profile_ = false;  // R4DX_Q4_PROFILE=1 at Load
   int64_t profile_steps_ = 0;
   Timings profile_sum_;
+  int64_t mtp_rounds_ = 0;
+  int64_t mtp_committed_ = 0;
+  double mtp_draft_ms_ = 0;
+  double mtp_verify_ms_ = 0;
+  double mtp_verify_gpu_ms_[2] = {0, 0};
+  double mtp_head_ms_ = 0;
+  double mtp_commit_ms_ = 0;
+  double mtp_total_ms_ = 0;
 };
 
 }  // namespace r4dx::model

@@ -43,6 +43,8 @@
 
 namespace r4dx::model {
 
+class TpExpertBatchShare;
+
 // The per-card weight budget of plan Q14 (the model's own `--q4-weight-cap`-style override is a ChooseSplit arg).
 inline constexpr int64_t kQwen4MoeDefaultWeightCapBytes = 26LL << 30;
 
@@ -133,6 +135,10 @@ struct Qwen4MoeLoadOptions {
   int tp_rank = 0;
   // Optional pre-loaded pinned copy of text.embed_tokens (owned by the facade so --tp 2 does not duplicate it across ranks).
   std::shared_ptr<const core::PinnedBuffer<uint16_t>> shared_embed_host;
+  // Optional pre-inspected container info (avoids re-parsing the header across stages/ranks).
+  const Qwen4MoeContainerInfo* pre_inspected = nullptr;
+  // Optional TP=2 shared expert batch reader (rank 0 reads once, rank 1 consumes from host ping-pong buffers).
+  std::shared_ptr<TpExpertBatchShare> tp_expert_share;
 };
 
 class Qwen4MoeContainer {

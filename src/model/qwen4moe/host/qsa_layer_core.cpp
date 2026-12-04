@@ -18,9 +18,9 @@ namespace {
 constexpr int kTileTokens = 256;
 constexpr size_t kScoreScratchBytes = size_t{16} << 20;  // target size of the score scratch
 
-bool QsaScalarOnly() {
+bool QsaWmmaEnabled() {
   static const bool v = [] {
-    const char* e = std::getenv("R4DX_Q4_QSA_SCALAR");
+    const char* e = std::getenv("R4DX_Q4_QSA_WMMA");
     return e != nullptr && e[0] != '0' && e[0] != 0;
   }();
   return v;
@@ -261,8 +261,8 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
   // heads of each kv head over four workgroups (three heads each; bit-identical, see qsa_attn.hip; 4 measured best of
   // 1 / 2 / 3 / 4 / 6 / 12 at 243 and 2000 tokens). R4DX_Q4_FUSE_QSA=0 keeps one workgroup per kv head.
   at.head_split = (T == 1 && (FuseMask() & kFuseQsa) != 0) ? 4 : 1;
-  // WMMA prefill kernel for chunks that run one split per (query, kv head) (T > 64); R4DX_Q4_QSA_SCALAR=1 keeps the scalar kernel.
-  at.wmma = (T > 64 && !QsaScalarOnly() && static_cast<uint64_t>(kv.KvBlockStride()) * static_cast<uint64_t>(kv.MaxBlocks()) < (uint64_t{1} << 32)) ? 1 : 0;
+  // WMMA prefill kernel for chunks that run one split per (query, kv head) (T > 64); opt-in with R4DX_Q4_QSA_WMMA=1 (default: scalar, bit-exact vs the fp32 reference path).
+  at.wmma = (T > 64 && QsaWmmaEnabled() && static_cast<uint64_t>(kv.KvBlockStride()) * static_cast<uint64_t>(kv.MaxBlocks()) < (uint64_t{1} << 32)) ? 1 : 0;
   at.kv_block_stride = kv.KvBlockStride();
   at.kv_head_stride = kv.KvHeadStride();
   R4DX_HIP_CHECK(r4dx_q4_qsa_attn(&at, stream));

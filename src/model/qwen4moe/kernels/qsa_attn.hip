@@ -408,9 +408,13 @@ __global__ __launch_bounds__(kWmmaWaves * 32) void AttnWmmaKernel(Q4QsaAttnArgs 
     union {
       unsigned u[4];
       v8h v;
-    } pf;
+    } pf, pl;  // p = p_hi + p_lo, both f16 (~22 bits): two PV products into the same fp32 accumulator
 #pragma unroll
-    for (int i = 0; i < 4; ++i) pf.u[i] = PkHalfRne(pr[2 * i], pr[2 * i + 1]);
+    for (int i = 0; i < 4; ++i) {
+      const _Float16 h0 = static_cast<_Float16>(pr[2 * i]), h1 = static_cast<_Float16>(pr[2 * i + 1]);
+      pf.u[i] = static_cast<unsigned>(__builtin_bit_cast(unsigned short, h0)) | (static_cast<unsigned>(__builtin_bit_cast(unsigned short, h1)) << 16);
+      pl.u[i] = PkHalfRne(pr[2 * i] - static_cast<float>(h0), pr[2 * i + 1] - static_cast<float>(h1));
+    }
 
 #pragma unroll
     for (int jp = 0; jp < 8; ++jp) {
@@ -431,6 +435,8 @@ __global__ __launch_bounds__(kWmmaWaves * 32) void AttnWmmaKernel(Q4QsaAttnArgs 
       }
       acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(f0.v, pf.v, acc[j]);
       acc[j + 1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(f1.v, pf.v, acc[j + 1]);
+      acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(f0.v, pl.v, acc[j]);
+      acc[j + 1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(f1.v, pl.v, acc[j + 1]);
     }
   }
 

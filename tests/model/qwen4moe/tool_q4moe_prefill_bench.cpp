@@ -57,6 +57,7 @@ struct Args {
   int32_t id_lo = 1000;
   int32_t id_hi = 150000;
   std::string tokens_json;
+  int64_t repeat = 0;  // --repeat N: after the decode, Reset and prefill the same prompt again (n-gram cache best case)
   std::string json_out;
   std::string dump_logits;     // float32 [segments][vocab]: the logits at the end of every segment
   std::string compare_logits;  // a --dump-logits file of the same prompt/segments: per-segment KL(base || this), top-1
@@ -94,6 +95,7 @@ Args ParseArgs(int argc, char** argv) {
     else if (k == "--id-lo") a.id_lo = std::stoi(next());
     else if (k == "--id-hi") a.id_hi = std::stoi(next());
     else if (k == "--tokens-json") a.tokens_json = next();
+    else if (k == "--repeat") a.repeat = std::stoll(next());
     else if (k == "--json") a.json_out = next();
     else if (k == "--dump-logits") a.dump_logits = next();
     else if (k == "--compare-logits") a.compare_logits = next();
@@ -171,7 +173,8 @@ int main(int argc, char** argv) {
 
     if (a.warmup > 0) {  // first-touch allocations, kernel module loads, TP warm-up -- kept out of the numbers
       const auto tw = Clock::now();
-      m->Prefill(std::vector<int32_t>(prompt.begin(), prompt.begin() + std::min(a.tokens, a.warmup_tokens)));
+      const int64_t wn = std::min(a.tokens, a.warmup_tokens);  // the prompt's tail: disjoint from the measured head, so the n-gram cache starts cold for it
+      m->Prefill(std::vector<int32_t>(prompt.end() - wn, prompt.end()));
       m->DecodeStepGreedy(prompt[0]);
       m->Reset();
       std::printf("[bench] warm-up %.2f s\n", Sec(tw));
@@ -271,6 +274,25 @@ int main(int argc, char** argv) {
       std::printf("[bench] greedy tokens:%s\n", toks.c_str());
     }
     PrintVram(*m);
+    for (int64_t rep = 0; rep < a.repeat; ++rep) {
+      m->Reset();
+      double rep_s = 0;
+      std::vector<float> rl;
+      for (int64_t p0 = 0; p0 < a.tokens; p0 += a.segment) {
+        const std::vector<int32_t> seg(prompt.begin() + p0, prompt.begin() + std::min(a.tokens, p0 + a.segment));
+        const auto t0 = Clock::now();
+        rl = m->Prefill(seg);
+        rep_s += Sec(t0);
+      }
+      uint64_t rh = 1469598103934665603ull;
+      for (const float v : rl) {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        for (int i = 0; i < 4; ++i) rh = (rh ^ ((u >> (8 * i)) & 0xFF)) * 1099511628211ull;
+      }
+      std::printf("[bench] repeat %lld TTFT (same prompt after Reset): %.2f s = %.1f tok/s, logits fnv1a %016llx\n",
+                  static_cast<long long>(rep + 1), rep_s, static_cast<double>(a.tokens) / rep_s, static_cast<unsigned long long>(rh));
+    }
 
     if (!a.json_out.empty()) {
       const char* host_moe = std::getenv("R4DX_Q4_PREFILL_HOST_MOE");

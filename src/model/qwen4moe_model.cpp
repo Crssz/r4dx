@@ -423,7 +423,11 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     m.ngram_share_ = options.ngram_share;
     m.ngram_comm_ = options.tp_comm;
     m.ngram_follower_ = m.ngram_share_ && options.tp_rank != 0;
-    if (!m.ngram_follower_) m.ngram_reader_ = std::make_unique<qwen4moe::NgramReader>(sidecar, ro);
+    size_t cache_mb = 0;  // R4DX_Q4_NGRAM_CACHE_MB: host-RAM row cache in front of the disk reader (default off: it costs ~3-5% of a cold TP1 prefill)
+    if (const char* e = std::getenv("R4DX_Q4_NGRAM_CACHE_MB"); e != nullptr && *e != '\0') cache_mb = std::stoul(e);
+    if (!m.ngram_follower_) {
+      m.ngram_reader_ = std::make_unique<qwen4moe::NgramCachedReader>(sidecar, ro, cache_mb << 20);
+    }
     for (int b = 0; b < 2; ++b) {
       m.ngram_ids_host_[b] = core::PinnedBuffer<int64_t>(R * qwen4moe::NgramIds::kHeads);
       m.ngram_rows_host_[b] = core::PinnedBuffer<uint16_t>(R * static_cast<size_t>(cfg.ple_embed_dim));
@@ -439,6 +443,12 @@ Qwen4MoeModel::~Qwen4MoeModel() {
   DrainNgram();  // reads in flight write into the pinned buffers below
   ngram_next_ = nullptr;
   DropNgramPrefetch();
+  if (ngram_reader_ && pf_profile_ && ngram_reader_->hits() + ngram_reader_->misses() > 0) {
+    const double n = static_cast<double>(ngram_reader_->hits() + ngram_reader_->misses());
+    std::fprintf(stderr, "[r4dx::model::Qwen4MoeModel] n-gram row cache: %llu hits, %llu misses (hit rate %.1f%%), %zu rows capacity\n",
+                 static_cast<unsigned long long>(ngram_reader_->hits()), static_cast<unsigned long long>(ngram_reader_->misses()),
+                 100.0 * static_cast<double>(ngram_reader_->hits()) / n, ngram_reader_->capacity_rows());
+  }
   ReportDecodeProfile();
   ReportPrefillProfile();
 }
@@ -506,7 +516,7 @@ const uint16_t* Qwen4MoeModel::WaitNgramRows() {
     ngram_wait_ms_ += MsSince(t0);
   } else if (ngram_pending_) {
     const auto t0 = Clock::now();
-    const qwen4moe::NgramReader::Handle h = *ngram_pending_;
+    const qwen4moe::NgramCachedReader::Handle h = *ngram_pending_;
     ngram_pending_.reset();  // Wait consumes the handle, also when it throws
     try {
       ngram_reader_->Wait(h);
@@ -528,7 +538,7 @@ const uint16_t* Qwen4MoeModel::WaitNgramRows() {
 
 void Qwen4MoeModel::DrainNgram() noexcept {
   if (!ngram_pending_ || !ngram_reader_) return;
-  const qwen4moe::NgramReader::Handle h = *ngram_pending_;
+  const qwen4moe::NgramCachedReader::Handle h = *ngram_pending_;
   ngram_pending_.reset();
   try {
     ngram_reader_->Wait(h);
@@ -546,7 +556,7 @@ void Qwen4MoeModel::PrefetchNgram(const int32_t* tokens, int64_t rows, int64_t p
   try {
     ngram_ids_->Generate(tokens, static_cast<size_t>(rows), ngram_ids_host_[buf].data());
     const uint64_t serial = ngram_serial_ + 1;
-    qwen4moe::NgramReader::Handle h = 0;
+    qwen4moe::NgramCachedReader::Handle h = 0;
     if (ngram_reader_) {
       if (ngram_share_) ngram_share_->WaitConsumed(ngram_buf_serial_[buf], ngram_comm_);
       h = ngram_reader_->Submit(ngram_ids_host_[buf].data(), static_cast<size_t>(rows) * qwen4moe::NgramIds::kHeads,
@@ -799,9 +809,57 @@ std::vector<float> Qwen4MoeModel::PrefillPipelined(const std::vector<int32_t>& t
     if (!r.logits.empty()) logits = std::move(r.logits);
   };
   try {
+    // Chunk plan: small chunks first (stage 1 starts sooner) and last (stage 0 idles for less while stage 1 drains), full
+    // chunks between. R4DX_Q4_PREFILL_RAMP="256,512/512,256" = head sizes / tail sizes in rows (unset = uniform). The bytes do
+    // not depend on the chunk sizes.
+    std::vector<int64_t> plan;
+    {
+      std::vector<int64_t> head, tail;  // default: uniform (measured: every ramp tried was slower)
+      if (const char* e = std::getenv("R4DX_Q4_PREFILL_RAMP"); e != nullptr) {
+        const auto parse = [](const std::string& s) {
+          std::vector<int64_t> v;
+          size_t p = 0;
+          while (p < s.size()) {
+            size_t q = s.find(',', p);
+            if (q == std::string::npos) q = s.size();
+            if (q > p) v.push_back(std::stoll(s.substr(p, q - p)));
+            p = q + 1;
+          }
+          return v;
+        };
+        const std::string s = e;
+        const size_t slash = s.find('/');
+        head = parse(s.substr(0, slash));
+        tail = slash == std::string::npos ? std::vector<int64_t>{} : parse(s.substr(slash + 1));
+      }
+      int64_t reserved = 0;
+      for (int64_t v : head) reserved += v;
+      for (int64_t v : tail) reserved += v;
+      const int64_t total = static_cast<int64_t>(token_ids.size());
+      for (int64_t v : head) {
+        if (v < 1 || v > chunk_rows_) Fail("R4DX_Q4_PREFILL_RAMP sizes must be in [1, chunk rows]");
+      }
+      for (int64_t v : tail) {
+        if (v < 1 || v > chunk_rows_) Fail("R4DX_Q4_PREFILL_RAMP sizes must be in [1, chunk rows]");
+      }
+      if (reserved + chunk_rows_ > total) {  // too short for a ramp: uniform chunks
+        head.clear();
+        tail.clear();
+      }
+      int64_t left = total;
+      for (int64_t v : head) {
+        plan.push_back(v);
+        left -= v;
+      }
+      int64_t tail_sum = 0;
+      for (int64_t v : tail) tail_sum += v;
+      left -= tail_sum;
+      for (; left > 0; left -= chunk_rows_) plan.push_back(std::min(chunk_rows_, left));
+      for (int64_t v : tail) plan.push_back(v);
+    }
     int64_t k = 0;
     for (size_t off = 0; off < token_ids.size(); ++k) {
-      const int64_t n = std::min<int64_t>(chunk_rows_, static_cast<int64_t>(token_ids.size() - off));
+      const int64_t n = plan[static_cast<size_t>(k)];
       const bool last_chunk = off + static_cast<size_t>(n) == token_ids.size();
       if (pos_ + n > opt_.max_ctx) {
         Fail("position " + std::to_string(pos_ + n) + " exceeds max_ctx " + std::to_string(opt_.max_ctx));
@@ -809,7 +867,7 @@ std::vector<float> Qwen4MoeModel::PrefillPipelined(const std::vector<int32_t>& t
       const int b = static_cast<int>(k & 1);
       if (!last_chunk && ple_enabled_ && ngram_prefetch_on_) {
         const size_t next_off = off + static_cast<size_t>(n);
-        const int64_t next_n = std::min<int64_t>(chunk_rows_, static_cast<int64_t>(token_ids.size() - next_off));
+        const int64_t next_n = plan[static_cast<size_t>(k + 1)];
         const int32_t* next_tokens = token_ids.data() + next_off;
         ngram_next_ = [this, next_tokens, next_n, n] { PrefetchNgram(next_tokens, next_n, pos_ + n); };
       }

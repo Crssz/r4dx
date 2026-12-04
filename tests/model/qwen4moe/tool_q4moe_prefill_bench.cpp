@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "model.h"
+#include "mtp_adaptive.hpp"
 #include "nlohmann/json.hpp"
 #include "text_model.h"
 
@@ -275,8 +276,13 @@ int main(int argc, char** argv) {
       std::string toks;
       const auto td = Clock::now();
       if (a.mtp > 0) {
+        r4dx::model::MtpAdaptiveController adaptive(a.mtp);
+        int64_t drafted_sum = 0;
         while (decode_generated < a.decode) {
-          const std::vector<int32_t> round = m->DecodeStepMtpGreedy(tok, a.mtp);
+          const int64_t k_step = adaptive.NextK();
+          const std::vector<int32_t> round = m->DecodeStepMtpGreedy(tok, k_step);
+          adaptive.RecordRound(k_step, static_cast<int64_t>(round.size()) - 1);
+          drafted_sum += k_step;
           ++mtp_rounds;
           for (const int32_t t : round) {
             toks += " " + std::to_string(t);
@@ -285,8 +291,10 @@ int main(int argc, char** argv) {
           tok = round.back();
         }
         decode_s = Sec(td);
-        std::printf("[bench] decode (mtp=%lld) at ctx %lld: %lld tok in %lld rounds (%.2f tok/round), %.2f s = %.2f tok/s\n",
-                    static_cast<long long>(a.mtp), static_cast<long long>(a.tokens),
+        std::printf("[bench] decode (mtp=%lld, adaptive=%s, mean_k=%.2f) at ctx %lld: %lld tok in %lld rounds (%.2f tok/round), %.2f s = %.2f tok/s\n",
+                    static_cast<long long>(a.mtp), adaptive.Enabled() ? "on" : "off",
+                    mtp_rounds > 0 ? static_cast<double>(drafted_sum) / static_cast<double>(mtp_rounds) : 0.0,
+                    static_cast<long long>(a.tokens),
                     static_cast<long long>(decode_generated), static_cast<long long>(mtp_rounds),
                     static_cast<double>(decode_generated) / static_cast<double>(mtp_rounds), decode_s,
                     static_cast<double>(decode_generated) / decode_s);

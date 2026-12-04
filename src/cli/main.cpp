@@ -29,6 +29,7 @@
 #include "image_decode.h"  // src/vision: DecodeImageFile (docs/vision.md, --image)
 #include "image_prompt.h"  // src/vision: ExpandImagePlaceholders (docs/vision.md, --image)
 #include "model.h"         // ModelOptions, LayoutFromName
+#include "mtp_adaptive.hpp"
 #include "mtp_round.hpp"
 #include "pp_model.h"  // r4dx::model::PpModel::StatsLine (--stats with --pp 2, docs/pp-prefill.md)
 #include "preprocess.h"  // src/vision: ImageProcessorConfig (docs/vision.md "Large images")
@@ -324,14 +325,18 @@ TurnResult RunTurn(r4dx::model::TextModel& model, const r4dx::Tokenizer& tok,
                 result.generated_text += piece0;
             }
         }
+        r4dx::model::MtpAdaptiveController adaptive(args.mtp);
         while (!stopped && static_cast<int64_t>(result.generated_tokens.size()) < args.max_tokens) {
+            const int64_t remaining = args.max_tokens - static_cast<int64_t>(result.generated_tokens.size());
+            const int64_t k_step = std::min(adaptive.NextK(), remaining - 1);
             const std::vector<int32_t> round =
-                greedy ? model.DecodeStepMtpGreedy(next, args.mtp)
-                       : model.DecodeStepMtpSampled(next, args.mtp, sp, rng);
+                greedy ? model.DecodeStepMtpGreedy(next, k_step)
+                       : model.DecodeStepMtpSampled(next, k_step, sp, rng);
+            const int64_t accepted = static_cast<int64_t>(round.size()) - 1;  // last token is never a draft
+            adaptive.RecordRound(k_step, accepted);
             result.mtp_rounds += 1;
-            result.mtp_drafted += args.mtp;
-            result.mtp_accepted +=
-                static_cast<int64_t>(round.size()) - 1;  // last token is never a draft
+            result.mtp_drafted += k_step;
+            result.mtp_accepted += accepted;
             // `next` (this call's own token_id argument) is now committed by the call above;
             // ProcessMtpRound (src/model/mtp_round.hpp) computes the rest of `round` that is ALSO
             // unconditionally committed atomically by that same call, independent of how far the

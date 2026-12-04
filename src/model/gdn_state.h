@@ -151,6 +151,7 @@ class GdnStateManager {
   // FlipParity() once per such launch (GdnLayer::Forward).
   const float* LogIn() { return log_[static_cast<size_t>(ring_.In())].data(); }
   float* LogOut() { return log_[static_cast<size_t>(ring_.Out())].data(); }
+  int Parity() const { return ring_.In(); }
   void FlipParity() { ring_.Flip(); }
   size_t LogBytes() const { return log_[0].bytes() + log_[1].bytes(); }
   // Applies the first n rows of LogIn() to sequence `seq_id`'s state, in place (n = the committed count of

@@ -155,15 +155,27 @@ struct LayerRt {
   core::DeviceBuffer<uint16_t> ple_spec_pre;
   core::DeviceBuffer<uint16_t> ple_spec_gvn;
 
-  // Steady-state decode HIP Graphs (M=1, zero CPU driver overhead)
+  // Steady-state decode & speculative verify HIP Graphs
+  struct VerifyGraphSlot {
+    hipGraphExec_t exec = nullptr;
+    uint32_t fuse_mask = 0;
+  };
+  static constexpr int kMaxVerifyGraphT = 8;
   hipGraphExec_t decode_graph_exec = nullptr;
   hipGraphExec_t moe_graph_exec = nullptr;
   uint32_t graph_fuse_mask = 0;  // qwen4moe::FuseMask() the two graphs were captured under
-
+  VerifyGraphSlot verify_decode_exec[kMaxVerifyGraphT + 1][2] = {};
+  VerifyGraphSlot verify_moe_exec[kMaxVerifyGraphT + 1][2] = {};
 
   ~LayerRt() {
     if (decode_graph_exec) (void)hipGraphExecDestroy(decode_graph_exec);
     if (moe_graph_exec) (void)hipGraphExecDestroy(moe_graph_exec);
+    for (int t = 0; t <= kMaxVerifyGraphT; ++t) {
+      for (int p = 0; p < 2; ++p) {
+        if (verify_decode_exec[t][p].exec) (void)hipGraphExecDestroy(verify_decode_exec[t][p].exec);
+        if (verify_moe_exec[t][p].exec) (void)hipGraphExecDestroy(verify_moe_exec[t][p].exec);
+      }
+    }
   }
 };
 
@@ -191,6 +203,7 @@ struct Qwen4MoeStage::Impl {
   core::DeviceBuffer<uint16_t> x;        // block input [max_rows, hidden]
   core::DeviceBuffer<uint16_t> blk;      // block output [max_rows, hidden]
   core::DeviceBuffer<uint16_t> inj;      // injection weights [max_rows, hc]
+  core::DeviceBuffer<uint16_t> hc_norm_buf;  // fused InjectAndNorm output [<=64, hc * hidden]
   core::DeviceBuffer<uint16_t> emb_in;   // embedding rows [max_rows, hidden]
   core::DeviceBuffer<int32_t> iota;      // 0 .. max_rows - 1
   core::DeviceBuffer<uint16_t> ple_emb;  // n-gram rows [max_rows, ple_embed_dim]
@@ -203,6 +216,12 @@ struct Qwen4MoeStage::Impl {
   std::vector<std::unique_ptr<LayerRt>> layers;
   bool has_ple = false, has_qsa = false;
   int64_t decode_steps_seen = 0;
+  int64_t mtp_draft_steps_seen = 0;
+  int verify_seen_count[LayerRt::kMaxVerifyGraphT + 1][2] = {};
+  hipGraphExec_t mtp_tail_graph_exec = nullptr;
+  uint32_t mtp_tail_fuse_mask = 0;
+  core::DeviceBuffer<uint16_t> mtp_logits_bf16;
+  core::DeviceBuffer<int32_t> argmax_tok_dev;  // [spec_window] TP device argmax output
   // head
   std::optional<Qwen4MoeHeadRefs> head_refs;
   std::unique_ptr<qwen4moe::HyperConn> hc_final;
@@ -290,6 +309,10 @@ struct Qwen4MoeStage::Impl {
   void RunMoeGroupedDecode(LayerRt& L);
   void RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t row0 = 0);
   void RunMlpDecode(LayerRt& L);  // MLP-side Prep -> grouped MoE -> Inject for one decode token
+  void RunMlpSmall(LayerRt& L, int64_t T, bool pre_normed, const uint16_t* next_norm_w, float next_norm_eps);
+  bool UseHcInjNorm(int64_t T) const {
+    return !capture && T >= 1 && T <= 64 && (qwen4moe::FuseMask() & qwen4moe::kFuseHcInjNorm) != 0;
+  }
 
   Qwen4MoeCaptureFn capture;
   double last_run_ms = 0, last_head_ms = 0, last_ple_wait_ms = 0;
@@ -408,6 +431,7 @@ struct Qwen4MoeStage::Impl {
   }
 
   ~Impl() {
+    if (mtp_tail_graph_exec) static_cast<void>(hipGraphExecDestroy(mtp_tail_graph_exec));
     for (hipEvent_t e : {ev_begin, ev_end, hev_begin, hev_end}) {
       if (e != nullptr) static_cast<void>(hipEventDestroy(e));
     }
@@ -777,6 +801,7 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     if (m.comm != nullptr) m.argmax_pair_dev = core::DeviceBuffer<int32_t>(2);
     m.argmax_dev = core::DeviceBuffer<int32_t>(1);
     m.greedy_host = core::PinnedBuffer<int32_t>(1);
+    if (m.comm != nullptr) m.argmax_tok_dev = core::DeviceBuffer<int32_t>(static_cast<size_t>(std::max<int64_t>(1, m.spec_window)));
     m.summary_ids_dev = core::DeviceBuffer<int32_t>(R4DX_TOPK_LSE_K);
     m.summary_vals_dev = core::DeviceBuffer<float>(R4DX_TOPK_LSE_K);
     m.summary_lse_dev = core::DeviceBuffer<float>(1);
@@ -820,6 +845,7 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     m.mtp_emb_host = core::PinnedBuffer<uint16_t>(static_cast<size_t>(R * m.hidden));
     m.mtp_pos_dev = core::DeviceBuffer<int32_t>(static_cast<size_t>(R));
     m.mtp_pos_host = core::PinnedBuffer<int32_t>(static_cast<size_t>(R));
+    m.mtp_logits_bf16 = core::DeviceBuffer<uint16_t>(static_cast<size_t>(m.vocab_local));
     bump(2 * Padded(static_cast<size_t>(R * m.hidden) * 2) + 2 * Padded(static_cast<size_t>(R * m.wide) * 2));
     bump(m.mtp_hc_final->ArenaBytes(R));
   }
@@ -829,6 +855,7 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
   m.x = core::DeviceBuffer<uint16_t>(static_cast<size_t>(R * m.hidden));
   m.blk = core::DeviceBuffer<uint16_t>(static_cast<size_t>(R * m.hidden));
   m.inj = core::DeviceBuffer<uint16_t>(static_cast<size_t>(R * m.hc));
+  m.hc_norm_buf = core::DeviceBuffer<uint16_t>(static_cast<size_t>(std::min<int64_t>(R, 64) * m.wide));
   m.emb_in = core::DeviceBuffer<uint16_t>(static_cast<size_t>(R * m.hidden));
   m.iota = core::DeviceBuffer<int32_t>(static_cast<size_t>(R));
   {
@@ -1129,6 +1156,16 @@ int32_t Qwen4MoeStage::Impl::ArgmaxFromLogitsBf16(const uint16_t* logits_bf16, b
                         reinterpret_cast<int64_t>(argmax_pair_dev.data()),
                         reinterpret_cast<int64_t>(argmax_pair_dev.data() + 1), vocab_local,
                         reinterpret_cast<int64_t>(s));
+    if (qwen4moe::FuseEnvOn("R4DX_Q4_TP_DEV_ARGMAX") &&
+        comm->AllReduceArgmaxPair(argmax_pair_dev.data(), static_cast<int32_t>(vocab_offset), argmax_dev.data(), s)) {
+      R4DX_HIP_CHECK(hipMemcpyAsync(greedy_host.data(), argmax_dev.data(), sizeof(int32_t), hipMemcpyDeviceToHost, s));
+      if (record_head_event && hev_end != nullptr) {
+        R4DX_HIP_CHECK(hipEventRecord(hev_end, s));
+        head_profile_recorded = true;
+      }
+      stream.Synchronize();
+      return greedy_host[0];
+    }
     if (record_head_event && hev_end != nullptr) {
       R4DX_HIP_CHECK(hipEventRecord(hev_end, s));
       head_profile_recorded = true;
@@ -1358,21 +1395,39 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t r
   }
 }
 
-void Qwen4MoeStage::Impl::RunMlpDecode(LayerRt& L) {
+void Qwen4MoeStage::Impl::RunMlpSmall(LayerRt& L, int64_t T, bool pre_normed, const uint16_t* next_norm_w,
+                                      float next_norm_eps) {
   const hipStream_t s = stream.get();
-  L.hc_mlp->Prep(s, arena, h.data(), 1, x.data(), inj.data());
+  if (pre_normed) {
+    L.hc_mlp->PrepFromNormed(s, arena, hc_norm_buf.data(), T, x.data(), inj.data());
+  } else {
+    L.hc_mlp->Prep(s, arena, h.data(), T, x.data(), inj.data());
+  }
   PfMark("hc");
   arena.Reset();
-  if (L.grouped_w4a16) {
-    RunMoeGroupedW4a16(L, 1);
-  } else {
+  if (T == 1 && L.grouped && !capture) {
     RunMoeGroupedDecode(L);
+  } else {
+    RunMoeGroupedW4a16(L, T);
   }
-  AllReduceBlock(1);
+  AllReduceBlock(T);
   PfMark("allreduce");
   arena.Reset();
-  L.hc_mlp->Inject(s, h.data(), blk.data(), inj.data(), 1, h.data());
-  PfMark("hc");
+  if (next_norm_w != nullptr) {
+    qwen4moe::Check(kCtx,
+                    q4x_hc_inject_and_norm_bf16(h.data(), blk.data(), inj.data(), next_norm_w, h.data(),
+                                                hc_norm_buf.data(), T, static_cast<int>(hc), static_cast<int>(hidden),
+                                                next_norm_eps, s),
+                    "hc inject and norm (mlp)");
+    PfMark("hc.norm");
+  } else {
+    L.hc_mlp->Inject(s, h.data(), blk.data(), inj.data(), T, h.data());
+    PfMark("hc");
+  }
+}
+
+void Qwen4MoeStage::Impl::RunMlpDecode(LayerRt& L) {
+  RunMlpSmall(L, 1, /*pre_normed=*/false, nullptr, 0.0f);
 }
 
 void Qwen4MoeStage::Impl::RunMoe(LayerRt& L, const Qwen4MoeChunk& c) {
@@ -1449,21 +1504,53 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
   }
 
   const uint32_t fuse_mask = qwen4moe::FuseMask();
+  bool synced_for_inval = false;
+  auto destroy_exec = [&](hipGraphExec_t& e) {
+    if (e != nullptr) {
+      if (!synced_for_inval) {
+        R4DX_HIP_CHECK(hipStreamSynchronize(s));
+        synced_for_inval = true;
+      }
+      static_cast<void>(hipGraphExecDestroy(e));
+      e = nullptr;
+    }
+  };
   for (auto& lp : m.layers) {
     LayerRt& L = *lp;
-    if (is_decode && (L.decode_graph_exec != nullptr || L.moe_graph_exec != nullptr) && L.graph_fuse_mask != fuse_mask) {
-      // a fusion switch (R4DX_Q4_FUSE_*) flipped since the graphs were captured: drop them, the next step captures under the new mask
-      R4DX_HIP_CHECK(hipStreamSynchronize(s));
-      if (L.decode_graph_exec) static_cast<void>(hipGraphExecDestroy(L.decode_graph_exec));
-      if (L.moe_graph_exec) static_cast<void>(hipGraphExecDestroy(L.moe_graph_exec));
-      L.decode_graph_exec = nullptr;
-      L.moe_graph_exec = nullptr;
+    if (L.graph_fuse_mask != fuse_mask) {
+      destroy_exec(L.decode_graph_exec);
+      destroy_exec(L.moe_graph_exec);
+      for (int vt = 0; vt <= LayerRt::kMaxVerifyGraphT; ++vt) {
+        for (int vp = 0; vp < 2; ++vp) {
+          if (L.verify_decode_exec[vt][vp].fuse_mask != fuse_mask) destroy_exec(L.verify_decode_exec[vt][vp].exec);
+          if (L.verify_moe_exec[vt][vp].fuse_mask != fuse_mask) destroy_exec(L.verify_moe_exec[vt][vp].exec);
+        }
+      }
+      L.graph_fuse_mask = fuse_mask;
     }
-    L.graph_fuse_mask = fuse_mask;
   }
 
-  for (auto& lp : m.layers) {
-    LayerRt& L = *lp;
+  int gdn_parity = 0;
+  for (const auto& lp : m.layers) {
+    if (lp->gdn_states && lp->gdn_states->WriteOnce()) {
+      gdn_parity = lp->gdn_states->Parity();
+      break;
+    }
+  }
+  const bool graph_on = qwen4moe::FuseEnvOn("R4DX_Q4_GRAPH");
+  const bool graph_comm_ok = (m.comm == nullptr || m.comm->IsGraphCapturable());
+  const bool norm_fused = m.UseHcInjNorm(T) && c.only_layer < 0;
+  const bool try_decode_graph = graph_on && is_decode && !m.pf_active && !m.capture && graph_comm_ok &&
+                                c.only_layer < 0 && !m.book.Pending() &&
+                                (m.spec_window == 1 || m.num_accepted_valid);
+  const bool try_verify_graph = graph_on && c.verify && !m.pf_active && !m.capture && graph_comm_ok &&
+                                c.only_layer < 0 && T >= 2 && T <= LayerRt::kMaxVerifyGraphT && m.book.Pending() &&
+                                m.num_accepted_valid;
+  const bool can_capture_decode = try_decode_graph && m.decode_steps_seen > 1;
+  const bool can_capture_verify = try_verify_graph && m.verify_seen_count[T][gdn_parity] >= 1;
+
+  for (size_t li = 0; li < m.layers.size(); ++li) {
+    LayerRt& L = *m.layers[li];
     if (c.only_layer >= 0 && L.index != c.only_layer) continue;
     if (bounded && L.index > m.first && (L.index - m.first) % unit_layers == 0) {
       m.submit.EndUnit(s);
@@ -1491,27 +1578,87 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
       m.CapBf16(L.index, "residual_ple", m.h.data(), T, m.wide, c.first_pos);
     }
 
-    // Steady-state decode fast path for GDN layers: capture & launch full layer graph (TP=1, non-speculative only)
+    // Steady-state decode & verify fast path for GDN layers (multi-layer super-graph when !L.ple, post-PLE graph when L.ple).
     const bool layer_grouped_m1 = L.grouped || L.grouped_w4a16;
-    if (is_decode && !m.pf_active && m.spec_window == 1 && m.comm == nullptr && !L.ple && !L.qsa && layer_grouped_m1) {
-      if (L.decode_graph_exec == nullptr && m.decode_steps_seen > 1) {
-        CaptureDecodeGraph(s, &L.decode_graph_exec, [&] {
-          L.hc_attn->Prep(s, m.arena, m.h.data(), 1, m.x.data(), m.inj.data());
-          m.arena.Reset();
-          m.RunGdn(L, c);
-          m.arena.Reset();
-          L.hc_attn->Inject(s, m.h.data(), m.blk.data(), m.inj.data(), 1, m.h.data());
-          m.RunMlpDecode(L);
-        });
+    const bool graph_mode = (try_decode_graph || try_verify_graph) && layer_grouped_m1;
+    const bool can_cap_here = try_verify_graph ? can_capture_verify : can_capture_decode;
+    if (graph_mode && !L.qsa) {
+      size_t run_end = li + 1;
+      if (!L.ple) {
+        while (run_end < m.layers.size()) {
+          const LayerRt& nl = *m.layers[run_end];
+          if (nl.qsa || nl.ple || !(nl.grouped || nl.grouped_w4a16)) break;
+          ++run_end;
+        }
       }
-      if (L.decode_graph_exec != nullptr) {
-        R4DX_HIP_CHECK(hipGraphLaunch(L.decode_graph_exec, s));
+      LayerRt::VerifyGraphSlot* vslot = try_verify_graph ? &L.verify_decode_exec[T][gdn_parity] : nullptr;
+      hipGraphExec_t& gexec = try_verify_graph ? vslot->exec : L.decode_graph_exec;
+      bool just_captured = false;
+      auto record_gdn_run = [&] {
+        for (size_t idx = li; idx < run_end; ++idx) {
+          LayerRt& GL = *m.layers[idx];
+          const bool gl_normed = (norm_fused && idx > 0 && !GL.ple);
+          const uint16_t* next_norm_w =
+              (norm_fused && idx + 1 < m.layers.size() && !m.layers[idx + 1]->ple)
+                  ? m.layers[idx + 1]->hc_attn->NormWeight()
+                  : nullptr;
+          const float next_norm_eps = next_norm_w != nullptr ? m.layers[idx + 1]->hc_attn->Eps() : 0.0f;
+          m.arena.Reset();
+          if (gl_normed) {
+            GL.hc_attn->PrepFromNormed(s, m.arena, m.hc_norm_buf.data(), T, m.x.data(), m.inj.data());
+          } else {
+            GL.hc_attn->Prep(s, m.arena, m.h.data(), T, m.x.data(), m.inj.data());
+          }
+          m.arena.Reset();
+          m.RunGdn(GL, c);
+          m.AllReduceBlock(T);
+          m.arena.Reset();
+          if (norm_fused) {
+            qwen4moe::Check(kCtx,
+                            q4x_hc_inject_and_norm_bf16(m.h.data(), m.blk.data(), m.inj.data(),
+                                                        GL.hc_mlp->NormWeight(), m.h.data(), m.hc_norm_buf.data(), T,
+                                                        static_cast<int>(m.hc), static_cast<int>(m.hidden),
+                                                        GL.hc_mlp->Eps(), s),
+                            "hc inject and norm (gdn)");
+            m.arena.Reset();
+          } else {
+            GL.hc_attn->Inject(s, m.h.data(), m.blk.data(), m.inj.data(), T, m.h.data());
+          }
+          m.RunMlpSmall(GL, T, norm_fused, next_norm_w, next_norm_eps);
+        }
+        m.arena.Reset();
+      };
+      if (gexec == nullptr && can_cap_here) {
+        if (CaptureDecodeGraph(s, &gexec, record_gdn_run)) {
+          just_captured = true;
+          if (vslot != nullptr) vslot->fuse_mask = fuse_mask;
+        }
+      }
+      if (gexec != nullptr) {
+        R4DX_HIP_CHECK(hipGraphLaunch(gexec, s));
+        if (!just_captured) {
+          if (try_verify_graph) {
+            for (size_t idx = li; idx < run_end; ++idx) {
+              LayerRt& GL = *m.layers[idx];
+              if (GL.gdn_states && GL.gdn_states->WriteOnce()) GL.gdn_states->FlipParity();
+            }
+          }
+          if (m.comm != nullptr) {
+            m.comm->NoteGraphReplay(static_cast<size_t>(T * m.hidden) * 2, static_cast<int64_t>(2 * (run_end - li)));
+          }
+        }
+        li = run_end - 1;
         continue;
       }
     }
 
     // ---- mixer block ----
-    L.hc_attn->Prep(s, m.arena, m.h.data(), T, m.x.data(), m.inj.data());
+    m.arena.Reset();
+    if (norm_fused && li > 0 && !L.ple) {
+      L.hc_attn->PrepFromNormed(s, m.arena, m.hc_norm_buf.data(), T, m.x.data(), m.inj.data());
+    } else {
+      L.hc_attn->Prep(s, m.arena, m.h.data(), T, m.x.data(), m.inj.data());
+    }
     m.arena.Reset();
     m.PfMark("hc");
     m.CapBf16(L.index, "attn_mix", m.x.data(), T, m.hidden, c.first_pos);
@@ -1527,22 +1674,53 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
     m.PfMark("allreduce");
     m.arena.Reset();
     m.CapBf16(L.index, "attn_out", m.blk.data(), T, m.hidden, c.first_pos);
-    L.hc_attn->Inject(s, m.h.data(), m.blk.data(), m.inj.data(), T, m.h.data());
-    m.PfMark("hc");
+    if (norm_fused) {
+      qwen4moe::Check(kCtx,
+                      q4x_hc_inject_and_norm_bf16(m.h.data(), m.blk.data(), m.inj.data(), L.hc_mlp->NormWeight(),
+                                                  m.h.data(), m.hc_norm_buf.data(), T, static_cast<int>(m.hc),
+                                                  static_cast<int>(m.hidden), L.hc_mlp->Eps(), s),
+                      "hc inject and norm (attn)");
+      m.PfMark("hc.norm");
+    } else {
+      L.hc_attn->Inject(s, m.h.data(), m.blk.data(), m.inj.data(), T, m.h.data());
+      m.PfMark("hc");
+    }
     m.CapBf16(L.index, "residual_attn", m.h.data(), T, m.wide, c.first_pos);
 
     // ---- MoE block ----
-    if (is_decode && !m.pf_active && m.spec_window == 1 && m.comm == nullptr && layer_grouped_m1) {
-      if (L.moe_graph_exec == nullptr && m.decode_steps_seen > 1) {
-        CaptureDecodeGraph(s, &L.moe_graph_exec, [&] { m.RunMlpDecode(L); });
+    const uint16_t* next_norm_w =
+        (norm_fused && li + 1 < m.layers.size() && !m.layers[li + 1]->ple) ? m.layers[li + 1]->hc_attn->NormWeight()
+                                                                           : nullptr;
+    const float next_norm_eps = next_norm_w != nullptr ? m.layers[li + 1]->hc_attn->Eps() : 0.0f;
+    if (graph_mode) {
+      LayerRt::VerifyGraphSlot* mvslot = try_verify_graph ? &L.verify_moe_exec[T][gdn_parity] : nullptr;
+      hipGraphExec_t& mexec = try_verify_graph ? mvslot->exec : L.moe_graph_exec;
+      bool just_captured = false;
+      auto record_moe = [&] {
+        m.arena.Reset();
+        m.RunMlpSmall(L, T, norm_fused, next_norm_w, next_norm_eps);
+        m.arena.Reset();
+      };
+      if (mexec == nullptr && can_cap_here) {
+        if (CaptureDecodeGraph(s, &mexec, record_moe)) {
+          just_captured = true;
+          if (mvslot != nullptr) mvslot->fuse_mask = fuse_mask;
+        }
       }
-      if (L.moe_graph_exec != nullptr) {
-        R4DX_HIP_CHECK(hipGraphLaunch(L.moe_graph_exec, s));
+      if (mexec != nullptr) {
+        R4DX_HIP_CHECK(hipGraphLaunch(mexec, s));
+        if (!just_captured && m.comm != nullptr) {
+          m.comm->NoteGraphReplay(static_cast<size_t>(T * m.hidden) * 2, 1);
+        }
       } else {
-        m.RunMlpDecode(L);
+        m.RunMlpSmall(L, T, norm_fused, next_norm_w, next_norm_eps);
       }
     } else {
-      L.hc_mlp->Prep(s, m.arena, m.h.data(), T, m.x.data(), m.inj.data());
+      if (norm_fused) {
+        L.hc_mlp->PrepFromNormed(s, m.arena, m.hc_norm_buf.data(), T, m.x.data(), m.inj.data());
+      } else {
+        L.hc_mlp->Prep(s, m.arena, m.h.data(), T, m.x.data(), m.inj.data());
+      }
       m.arena.Reset();
       m.PfMark("hc");
       m.CapBf16(L.index, "mlp_mix", m.x.data(), T, m.hidden, c.first_pos);
@@ -1552,12 +1730,22 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
       m.PfMark("allreduce");
       m.arena.Reset();
       m.CapBf16(L.index, "moe_out", m.blk.data(), T, m.hidden, c.first_pos);
-      L.hc_mlp->Inject(s, m.h.data(), m.blk.data(), m.inj.data(), T, m.h.data());
-      m.PfMark("hc");
+      if (next_norm_w != nullptr) {
+        qwen4moe::Check(kCtx,
+                        q4x_hc_inject_and_norm_bf16(m.h.data(), m.blk.data(), m.inj.data(), next_norm_w, m.h.data(),
+                                                    m.hc_norm_buf.data(), T, static_cast<int>(m.hc),
+                                                    static_cast<int>(m.hidden), next_norm_eps, s),
+                        "hc inject and norm (mlp)");
+        m.PfMark("hc.norm");
+      } else {
+        L.hc_mlp->Inject(s, m.h.data(), m.blk.data(), m.inj.data(), T, m.h.data());
+        m.PfMark("hc");
+      }
     }
     m.CapBf16(L.index, "residual_out", m.h.data(), T, m.wide, c.first_pos);
   }
   qwen4moe::HcMarkHook() = nullptr;
+  if (try_verify_graph) ++m.verify_seen_count[T][gdn_parity];
   if (m.spec_window > 1 && !c.is_prefill && c.only_layer < 0) {
     if (c.verify) {
       m.book.OnVerifyLaunched(T);
@@ -1729,6 +1917,16 @@ std::vector<int32_t> Qwen4MoeStage::HeadRows(int64_t rows) {
                          reinterpret_cast<int64_t>(m.argmax_rows_dev.data()),
                          reinterpret_cast<int64_t>(m.argmax_rows_dev.data() + 1), /*out_stride=*/2, rows, m.vocab_local,
                          reinterpret_cast<int64_t>(s));
+    if (qwen4moe::FuseEnvOn("R4DX_Q4_TP_DEV_ARGMAX") &&
+        m.comm->AllReduceArgmaxRows(m.argmax_rows_dev.data(), static_cast<int32_t>(m.vocab_offset),
+                                    static_cast<int>(rows), m.argmax_tok_dev.data(), s)) {
+      R4DX_HIP_CHECK(hipMemcpyAsync(m.argmax_rows_host.data(), m.argmax_tok_dev.data(),
+                                    static_cast<size_t>(rows) * sizeof(int32_t), hipMemcpyDeviceToHost, s));
+      m.stream.Synchronize();
+      m.arena.Reset();
+      m.last_head_ms = MsSince(t0);
+      return std::vector<int32_t>(m.argmax_rows_host.data(), m.argmax_rows_host.data() + rows);
+    }
     R4DX_HIP_CHECK(hipMemcpyAsync(m.argmax_rows_host.data(), m.argmax_rows_dev.data(),
                                   static_cast<size_t>(rows) * sizeof(tp::ArgmaxPair), hipMemcpyDeviceToHost, s));
     m.stream.Synchronize();
@@ -1872,7 +2070,12 @@ void Qwen4MoeStage::MtpPrimeKv(int64_t base_pos, int64_t h_row_offset, int64_t n
   m.arena.Reset();
   m.mtp_layer->hc_attn->Prep(s, m.arena, m.mtp_h.data(), n, m.x.data(), m.inj.data());
   m.arena.Reset();
-  m.RunQsaOn(*m.mtp_layer, base_pos, n, m.mtp_pos_dev.data(), /*run_o_proj=*/false);
+  constexpr int64_t kPiece = qwen4moe::QsaLayerCore::kMaxChunk;
+  for (int64_t r0 = 0; r0 < n; r0 += kPiece) {
+    if (r0 > 0) m.arena.Reset();
+    const int64_t piece = std::min<int64_t>(kPiece, n - r0);
+    m.RunQsaOn(*m.mtp_layer, base_pos + r0, piece, m.mtp_pos_dev.data() + r0, /*run_o_proj=*/false, r0);
+  }
   m.arena.Reset();
 }
 
@@ -1906,25 +2109,80 @@ std::vector<int32_t> Qwen4MoeStage::MtpDraft(int64_t base_pos, int64_t k, int32_
     m.mtp_layer->hc_attn->Prep(s, m.arena, m.mtp_h.data(), 1, m.x.data(), m.inj.data());
     m.arena.Reset();
     m.RunQsaOn(*m.mtp_layer, base_pos + step, 1, m.mtp_pos_dev.data(), /*run_o_proj=*/true);
-    m.AllReduceBlock(1);
-    m.arena.Reset();
-    m.mtp_layer->hc_attn->Inject(s, m.mtp_h.data(), m.blk.data(), m.inj.data(), 1, m.mtp_h.data());
 
-    m.mtp_layer->hc_mlp->Prep(s, m.arena, m.mtp_h.data(), 1, m.x.data(), m.inj.data());
-    m.arena.Reset();
-    Qwen4MoeChunk mc;
-    mc.rows = 1;
-    mc.first_pos = base_pos + step;
-    mc.is_prefill = false;
-    m.RunMoe(*m.mtp_layer, mc);
-    m.AllReduceBlock(1);
-    m.arena.Reset();
-    m.mtp_layer->hc_mlp->Inject(s, m.mtp_h.data(), m.blk.data(), m.inj.data(), 1, m.mtp_h.data());
-
-    m.mtp_hc_final->Mix(s, m.arena, m.mtp_h.data(), 1, m.x.data());
-    uint16_t* logits_bf16 = m.arena.Alloc<uint16_t>(static_cast<size_t>(m.vocab_local));
-    qwen4moe::ApplyBf16Linear(s, m.arena, *m.head_refs->lm_head, m.x.data(), logits_bf16, 1);
-    const int32_t next_tok = m.ArgmaxFromLogitsBf16(logits_bf16, /*record_head_event=*/false);
+    ++m.mtp_draft_steps_seen;
+    const uint32_t fuse_mask = qwen4moe::FuseMask();
+    if (m.mtp_tail_graph_exec != nullptr && m.mtp_tail_fuse_mask != fuse_mask) {
+      R4DX_HIP_CHECK(hipStreamSynchronize(s));
+      static_cast<void>(hipGraphExecDestroy(m.mtp_tail_graph_exec));
+      m.mtp_tail_graph_exec = nullptr;
+    }
+    m.mtp_tail_fuse_mask = fuse_mask;
+    const bool mtp_norm_fused = m.UseHcInjNorm(1);
+    const bool mtp_grouped = m.mtp_layer->grouped || m.mtp_layer->grouped_w4a16;
+    auto run_mtp_tail = [&] {
+      m.AllReduceBlock(1);
+      m.arena.Reset();
+      if (mtp_norm_fused) {
+        qwen4moe::Check(kCtx,
+                        q4x_hc_inject_and_norm_bf16(m.mtp_h.data(), m.blk.data(), m.inj.data(),
+                                                    m.mtp_layer->hc_mlp->NormWeight(), m.mtp_h.data(),
+                                                    m.hc_norm_buf.data(), 1, static_cast<int>(m.hc),
+                                                    static_cast<int>(m.hidden), m.mtp_layer->hc_mlp->Eps(), s),
+                        "mtp hc inject and norm (attn)");
+        m.arena.Reset();
+        m.mtp_layer->hc_mlp->PrepFromNormed(s, m.arena, m.hc_norm_buf.data(), 1, m.x.data(), m.inj.data());
+      } else {
+        m.mtp_layer->hc_attn->Inject(s, m.mtp_h.data(), m.blk.data(), m.inj.data(), 1, m.mtp_h.data());
+        m.mtp_layer->hc_mlp->Prep(s, m.arena, m.mtp_h.data(), 1, m.x.data(), m.inj.data());
+      }
+      m.arena.Reset();
+      if (m.mtp_layer->grouped_w4a16) {
+        m.RunMoeGroupedW4a16(*m.mtp_layer, 1);
+      } else if (m.mtp_layer->grouped) {
+        m.RunMoeGroupedDecode(*m.mtp_layer);
+      } else {
+        Qwen4MoeChunk mc;
+        mc.rows = 1;
+        mc.first_pos = base_pos + step;
+        mc.is_prefill = false;
+        m.RunMoe(*m.mtp_layer, mc);
+      }
+      m.AllReduceBlock(1);
+      m.arena.Reset();
+      if (mtp_norm_fused) {
+        qwen4moe::Check(kCtx,
+                        q4x_hc_inject_and_norm_bf16(m.mtp_h.data(), m.blk.data(), m.inj.data(),
+                                                    m.mtp_hc_final->NormWeight(), m.mtp_h.data(),
+                                                    m.hc_norm_buf.data(), 1, static_cast<int>(m.hc),
+                                                    static_cast<int>(m.hidden), m.mtp_hc_final->Eps(), s),
+                        "mtp hc inject and norm (mlp)");
+        m.arena.Reset();
+        m.mtp_hc_final->PrepFromNormed(s, m.arena, m.hc_norm_buf.data(), 1, m.x.data(), nullptr);
+      } else {
+        m.mtp_layer->hc_mlp->Inject(s, m.mtp_h.data(), m.blk.data(), m.inj.data(), 1, m.mtp_h.data());
+        m.mtp_hc_final->Mix(s, m.arena, m.mtp_h.data(), 1, m.x.data());
+      }
+      qwen4moe::ApplyBf16Linear(s, m.arena, *m.head_refs->lm_head, m.x.data(), m.mtp_logits_bf16.data(), 1);
+    };
+    const bool mtp_graph_elig = qwen4moe::FuseEnvOn("R4DX_Q4_GRAPH") && !m.pf_on && !m.dp_on && !m.capture &&
+                                mtp_grouped && (m.comm == nullptr || m.comm->IsGraphCapturable());
+    bool launched_mtp_graph = false;
+    bool just_captured_mtp = false;
+    if (mtp_graph_elig && m.mtp_draft_steps_seen > 1) {
+      if (m.mtp_tail_graph_exec == nullptr && CaptureDecodeGraph(s, &m.mtp_tail_graph_exec, run_mtp_tail)) {
+        just_captured_mtp = true;
+      }
+      if (m.mtp_tail_graph_exec != nullptr) {
+        R4DX_HIP_CHECK(hipGraphLaunch(m.mtp_tail_graph_exec, s));
+        launched_mtp_graph = true;
+        if (!just_captured_mtp && m.comm != nullptr) {
+          m.comm->NoteGraphReplay(static_cast<size_t>(m.hidden) * 2, 2);
+        }
+      }
+    }
+    if (!launched_mtp_graph) run_mtp_tail();
+    const int32_t next_tok = m.ArgmaxFromLogitsBf16(m.mtp_logits_bf16.data(), /*record_head_event=*/false);
     m.arena.Reset();
     drafts.push_back(next_tok);
     cur_tok = next_tok;

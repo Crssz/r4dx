@@ -54,6 +54,13 @@ class HyperConn {
   void Prep(hipStream_t stream, core::Arena& arena, const uint16_t* h, int64_t rows, uint16_t* x_out,
             uint16_t* inj_out) const;
 
+  // Same as Prep, given already-normed `n_in` [rows, hc * hidden] bf16 (e.g. produced by q4x_hc_inject_and_norm_bf16).
+  void PrepFromNormed(hipStream_t stream, core::Arena& arena, const uint16_t* n_in, int64_t rows, uint16_t* x_out,
+                      uint16_t* inj_out) const;
+
+  const uint16_t* NormWeight() const { return w_.norm; }
+  float Eps() const { return cfg_.eps; }
+
   // h_out = h + broadcast(block_out) * inj (h_out may alias h). block_out [rows, hidden].
   void Inject(hipStream_t stream, const uint16_t* h, const uint16_t* block_out, const uint16_t* inj, int64_t rows,
               uint16_t* h_out) const;

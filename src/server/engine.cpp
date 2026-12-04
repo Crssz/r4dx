@@ -12,6 +12,7 @@
 #include "arch.h"  // r4dx::model::Arch / ReadContainerMetadata / DetectArch (dialect selection)
 #include "audio_frames.h"  // src/audio: ExpandAudioPlaceholders (docs/gemma4-audio.md)
 #include "image_prompt.h"  // src/vision: ExpandImagePlaceholders (docs/vision.md)
+#include "mtp_adaptive.hpp"
 #include "mtp_round.hpp"
 #include "r4dx/kernels/rep_penalty.hpp"
 #include "r4dx/kernels/sampler.hpp"
@@ -1235,7 +1236,8 @@ void Engine::RunRequest(PendingRequest& req, r4dx::model::TextModel* port) {
         }
       }
     } else if (use_mtp) {
-      const int64_t draft_k = opts_.model_opts.mtp_draft_k;
+      const int64_t draft_k_max = opts_.model_opts.mtp_draft_k;
+      r4dx::model::MtpAdaptiveController adaptive(draft_k_max);
       int32_t next = greedy
                           ? r4dx::kernels::Argmax(logits.data(), static_cast<int64_t>(logits.size()))
                           : r4dx::kernels::Sample(logits.data(), static_cast<int64_t>(logits.size()),
@@ -1257,16 +1259,20 @@ void Engine::RunRequest(PendingRequest& req, r4dx::model::TextModel* port) {
           finish_reason = "cancelled";
           break;
         }
+        const int64_t remaining = max_tokens - static_cast<int64_t>(generated_tokens.size());
+        const int64_t k_step = std::min(adaptive.NextK(), remaining - 1);
         // Greedy: DecodeStepMtpGreedy, byte-identical to before this stage. Sampled: sample-and-match
         // rejection sampling (DecodeStepMtpSampled, docs/sampling.md section 9).
-        const std::vector<int32_t> round = greedy ? model->DecodeStepMtpGreedy(next, draft_k)
-                                                   : model->DecodeStepMtpSampled(next, draft_k, sp, rng);
+        const std::vector<int32_t> round = greedy ? model->DecodeStepMtpGreedy(next, k_step)
+                                                   : model->DecodeStepMtpSampled(next, k_step, sp, rng);
+        const int64_t accepted = static_cast<int64_t>(round.size()) - 1;  // last token is never a draft
+        adaptive.RecordRound(k_step, accepted);
         ++mtp_rounds;
-        mtp_drafted += draft_k;
-        mtp_accepted += static_cast<int64_t>(round.size()) - 1;  // last token is never a draft
+        mtp_drafted += k_step;
+        mtp_accepted += accepted;
         if (toks != nullptr) {
-          toks->round_drafted.push_back(static_cast<int32_t>(draft_k));
-          toks->round_accepted.push_back(static_cast<int32_t>(round.size()) - 1);
+          toks->round_drafted.push_back(static_cast<int32_t>(k_step));
+          toks->round_accepted.push_back(static_cast<int32_t>(accepted));
         }
         // `next` (this call's own token_id argument) is now committed -- see prefix_state.h/
         // model.h's Reset() comment. ProcessMtpRound (src/model/mtp_round.hpp) computes the rest

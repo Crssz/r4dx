@@ -283,7 +283,7 @@ struct Qwen4MoeStage::Impl {
   core::DeviceBuffer<uint16_t> w4moe_shared_gate_logit;
 
   void RunMoeGroupedDecode(LayerRt& L);
-  void RunMoeGroupedW4a16(LayerRt& L, int64_t rows);
+  void RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t row0 = 0);
   void RunMlpDecode(LayerRt& L);  // MLP-side Prep -> grouped MoE -> Inject for one decode token
 
   Qwen4MoeCaptureFn capture;
@@ -1142,8 +1142,11 @@ void Qwen4MoeStage::Impl::RunMoeGroupedDecode(LayerRt& L) {
                   "grouped combine");
 }
 
-void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows) {
+void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t row0) {
   const hipStream_t s = stream.get();
+  // rows [row0, row0 + rows) of x / blk: a chunk larger than the scratch (w4moe_prefill_rows) runs in pieces
+  const uint16_t* const xr = x.data() + row0 * cfg.hidden_size;
+  uint16_t* const blkr = blk.data() + row0 * cfg.hidden_size;
   const Qwen4MoeMoeRefs& e = *L.moe_refs;
   const Qwen4MoeMoeW4a16Pointers& w4 = e.w4a16_ptrs;
   const int top_k = static_cast<int>(cfg.num_experts_per_tok);
@@ -1154,25 +1157,25 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows) {
   const int r = static_cast<int>(rows);
   const int pairs = r * top_k;
 
-  qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.router, x.data(), w4moe_logits.data(), rows);
+  qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.router, xr, w4moe_logits.data(), rows);
   qwen4moe::Check(kCtx,
                   q4x_moe_route_bf16(w4moe_logits.data(), w4moe_ids.data(), w4moe_weights.data(), nullptr, rows,
                                      num_experts, top_k, cfg.norm_topk_prob ? 1 : 0, s),
                   "grouped w4a16 route");
   PfMark("moe.router");
 
-  qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_gate_proj, x.data(), w4moe_shared_g.data(), rows);
-  qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_up_proj, x.data(), w4moe_shared_u.data(), rows);
+  qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_gate_proj, xr, w4moe_shared_g.data(), rows);
+  qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_up_proj, xr, w4moe_shared_u.data(), rows);
   qwen4moe::Check(kCtx,
                   q4x_moe_silu_mul_bf16(w4moe_shared_g.data(), w4moe_shared_u.data(), w4moe_shared_h.data(), rows,
                                         shared_inter, shared_inter, shared_inter, s),
                   "grouped w4a16 shared silu_mul");
   qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_down_proj, w4moe_shared_h.data(), w4moe_shared_y.data(), rows);
-  qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_gate, x.data(), w4moe_shared_gate_logit.data(), rows);
+  qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_gate, xr, w4moe_shared_gate_logit.data(), rows);
   PfMark("moe.shared");
 
   qwen4moe::Check(kCtx,
-                  qwen4moe::GroupedW4a16CastBf16ToF16(x.data(), w4moe_x_f16.data(), rows * hidden_dim, s),
+                  qwen4moe::GroupedW4a16CastBf16ToF16(xr, w4moe_x_f16.data(), rows * hidden_dim, s),
                   "grouped w4a16 cast input");
 
   if (rows == 1) {
@@ -1191,7 +1194,7 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows) {
     qwen4moe::Check(kCtx,
                     qwen4moe::GroupedW4a16CombineRows(w4moe_yp.data(), nullptr, w4moe_weights.data(),
                                                      w4moe_shared_y.data(), w4moe_shared_gate_logit.data(),
-                                                     blk.data(), 1, top_k, hidden_dim, s),
+                                                     blkr, 1, top_k, hidden_dim, s),
                     "grouped w4a16 combine M1");
   } else {
     // A verify window sorts in one workgroup; a prefill chunk takes the multi-block plan, which splits an expert with
@@ -1226,7 +1229,7 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows) {
     qwen4moe::Check(kCtx,
                     qwen4moe::GroupedW4a16CombineRows(w4moe_yp.data(), w4moe_plan.data() + qwen4moe::kMoePlanPosOfSrc,
                                                      w4moe_weights.data(), w4moe_shared_y.data(),
-                                                     w4moe_shared_gate_logit.data(), blk.data(), r, top_k, hidden_dim,
+                                                     w4moe_shared_gate_logit.data(), blkr, r, top_k, hidden_dim,
                                                      s),
                     "grouped w4a16 combine rows");
     PfMark("moe.combine");
@@ -1256,6 +1259,14 @@ void Qwen4MoeStage::Impl::RunMoe(LayerRt& L, const Qwen4MoeChunk& c) {
   }
   if (L.grouped_w4a16 && !capture && c.rows >= 1 && c.rows <= std::max(w4moe_max_rows, w4moe_prefill_rows)) {
     RunMoeGroupedW4a16(L, c.rows);
+    return;
+  }
+  if (L.grouped_w4a16 && !capture && w4moe_prefill_rows > 0) {
+    // a chunk over the plan's pair cap: pieces of w4moe_prefill_rows rows (the scratch is reused in stream order)
+    for (int64_t r0 = 0; r0 < c.rows; r0 += w4moe_prefill_rows) {
+      if (r0 > 0) arena.Reset();
+      RunMoeGroupedW4a16(L, std::min<int64_t>(w4moe_prefill_rows, c.rows - r0), r0);
+    }
     return;
   }
   // One expert GEMM's ApplyLinear scratch comes from its own small arena, reset before each call: the experts' calls

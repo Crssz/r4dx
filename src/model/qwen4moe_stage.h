@@ -133,8 +133,9 @@ struct Qwen4MoeMtpRefs {
   Qwen4MoeHcRefs hc_final;                          // inject null
 };
 
-// The largest prefill chunk a stage takes: the grouped MoE plan's pair cap (kMoePlanMaxPairs = 8192) at top-8.
-inline constexpr int64_t kStageMaxRows = 1024;
+// The largest prefill chunk a stage takes. The grouped MoE runs a chunk over its plan's pair cap (kMoePlanMaxPairs = 8192,
+// 1024 rows at top-8) in 1024-row pieces, QSA in 256-row pieces.
+inline constexpr int64_t kStageMaxRows = 4096;
 
 struct Qwen4MoeStageOptions {
   int device = 0;

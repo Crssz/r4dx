@@ -37,7 +37,7 @@ from ngram_sidecar import HEADER_BYTES, SidecarHeader  # noqa: E402
 DEFAULT_SIDECAR = r"E:\models\r4dx\swift15-flash-next.r4dx-ngram"
 DEFAULT_CONFIG = r"E:\models\r4dx\Swift-1.5-Qwen3.8-Flash-Next-W4A16-AWQ\config.json"
 DEFAULT_OUT = r"E:\models\r4dx\q4moe-fixtures\NgramReader"
-ROW_BYTES = 320
+ROW_BYTES = 320  # default only; every function below takes header.row_bytes (the Qwen4 sidecar has 256-byte rows)
 HEADS = 16
 SECTOR = 4096
 
@@ -116,6 +116,7 @@ def write_ids(h: NGramHash, path: Path, rng: np.random.Generator):
 
 def write_rows(sidecar: Path, header: SidecarHeader, first_ids: np.ndarray, path: Path, rng: np.random.Generator):
     rows = header.rows
+    ROW_BYTES = header.row_bytes
     ids = [int(i) for i in first_ids[:24].reshape(-1)]
     ids += [int(i) for i in rng.integers(0, rows, size=200)]
     ids += [0, 1, rows - 1, rows - 2] + [int(o) for o in header.head_offsets] + [int(o + p - 1) for o, p in zip(header.head_offsets, header.head_primes)]
@@ -123,7 +124,7 @@ def write_rows(sidecar: Path, header: SidecarHeader, first_ids: np.ndarray, path
     straddle = [i for i in range(0, 100) if (HEADER_BYTES + ROW_BYTES * i) % SECTOR > SECTOR - ROW_BYTES][:6]
     straddle += [int(i) for i in rng.integers(0, rows - 20, size=40) if (HEADER_BYTES + ROW_BYTES * int(i)) % SECTOR > SECTOR - ROW_BYTES][:10]
     ids += straddle
-    assert straddle, "no straddling row picked"
+    assert straddle or SECTOR % ROW_BYTES == 0, "no straddling row picked"  # 256-byte rows never straddle
     out = [b"NGRW0001", struct.pack("<I", len(ids))]
     with open(sidecar, "rb") as f:
         for i in ids:
@@ -138,6 +139,7 @@ def write_rows(sidecar: Path, header: SidecarHeader, first_ids: np.ndarray, path
 
 def write_small(sidecar: Path, header: SidecarHeader, path: Path):
     n = 8
+    ROW_BYTES = header.row_bytes
     with open(sidecar, "rb") as f:
         f.seek(HEADER_BYTES)
         body = f.read(n * ROW_BYTES)

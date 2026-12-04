@@ -41,7 +41,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr size_t kRow = NgramSidecarHeader::kRowBytes;
+size_t kRow = NgramSidecarHeader::kRowBytes;  // set from the sidecar header in main (Swift 320, Qwen4 256)
 constexpr size_t kHeads = NgramIds::kHeads;
 
 int g_failures = 0;
@@ -114,7 +114,7 @@ struct Cursor {
   }
 };
 
-using RowBytes = std::array<uint8_t, kRow>;
+using RowBytes = std::vector<uint8_t>;
 
 // ids.bin case 0: only the first 24 tokens' ids are needed here.
 std::vector<int64_t> LoadFirstCaseIds(const std::vector<uint8_t>& buf, size_t tokens_wanted) {
@@ -137,7 +137,7 @@ std::map<int64_t, RowBytes> LoadRows(const std::vector<uint8_t>& buf) {
   std::map<int64_t, RowBytes> rows;
   for (uint32_t i = 0; i < n; ++i) {
     const int64_t id = c.Get<int64_t>();
-    RowBytes r;
+    RowBytes r(kRow);
     std::memcpy(r.data(), c.Take(kRow), kRow);
     auto [it, fresh] = rows.emplace(id, r);
     if (!fresh && it->second != r) throw std::runtime_error("rows.bin: conflicting copies of row " + std::to_string(id));
@@ -159,10 +159,10 @@ size_t CountBadAgainstFile(const fs::path& path, const std::vector<int64_t>& ids
   std::ifstream f(path, std::ios::binary);
   if (!f) throw std::runtime_error("cannot open " + path.string());
   size_t bad = 0;
-  RowBytes r;
+  RowBytes r(kRow);
   for (size_t i = 0; i < ids.size(); ++i) {
     f.clear();
-    f.seekg(static_cast<std::streamoff>(NgramSidecarHeader::RowOffset(static_cast<uint64_t>(ids[i]))));
+    f.seekg(static_cast<std::streamoff>(NgramSidecarHeader::kHeaderBytes + static_cast<uint64_t>(ids[i]) * kRow));
     f.read(reinterpret_cast<char*>(r.data()), kRow);
     if (static_cast<size_t>(f.gcount()) != kRow || std::memcmp(dst.data() + i * kRow, r.data(), kRow) != 0) ++bad;
   }
@@ -262,6 +262,7 @@ int main() {
   // ---- open ---------------------------------------------------------------------------------------------
   const NgramSidecar sidecar = NgramSidecar::Open(sidecar_path);
   const NgramSidecarHeader& hdr = sidecar.header();
+  kRow = hdr.row_bytes;
   {
     std::ifstream f(sidecar_path, std::ios::binary);
     std::vector<uint8_t> first(NgramSidecarHeader::kHeaderBytes);
@@ -287,11 +288,11 @@ int main() {
     std::shuffle(ids.begin(), ids.end(), rng);
     for (size_t i = 0; i < 100; ++i) ids.push_back(ids[i]);  // duplicates in one batch
     size_t straddle = 0;
-    for (int64_t id : ids) straddle += (NgramSidecarHeader::RowOffset(static_cast<uint64_t>(id)) % 4096) + kRow > 4096;
+    for (int64_t id : ids) straddle += (hdr.RowOffsetFor(static_cast<uint64_t>(id)) % 4096) + kRow > 4096;
     std::vector<uint8_t> dst;
     const NgramReader::Result r = ReadBatch(rd, ids, dst);
     std::printf("fixture batch: %zu rows (%zu straddle two sectors) -> %zu sector reads\n", r.rows, straddle, r.sectors_read);
-    Check(straddle >= 5, "the fixture batch contains sector-straddling rows");
+    if (4096 % kRow != 0) Check(straddle >= 5, "the fixture batch contains sector-straddling rows");
     Check(r.sectors_read < ids.size() + straddle, "identical sectors of a batch are read once");
     Check(CountBad(ids, dst, rows_fixture) == 0, "all fixture rows (random, edges, straddling, duplicates) are byte-exact");
 
@@ -368,14 +369,16 @@ int main() {
     for (size_t i = 0; i < ids.size(); ++i) ok &= std::memcmp(dst.data() + i * kRow, small_bytes.data() + 4096 + static_cast<size_t>(ids[i]) * kRow, kRow) == 0;
     Check(ok, "small sidecar: rows 0..7 read byte-exact (last sector is only partly present)");
     const int64_t past[1] = {8};
-    uint8_t one[kRow];
+    std::vector<uint8_t> one_buf(kRow);
+    uint8_t* const one = one_buf.data();
     Check(Throws([&] { rd.Submit(past, 1, one); }, {"row id 8", "outside"}), "row id == rows refused at Submit");
   }
 
   // ---- 2. error paths -----------------------------------------------------------------------------------
   {
     NgramReader rd(sidecar);
-    uint8_t one[kRow];
+    std::vector<uint8_t> one_buf(kRow);
+    uint8_t* const one = one_buf.data();
     const int64_t neg[1] = {-1};
     const int64_t over[1] = {static_cast<int64_t>(hdr.rows)};
     Check(Throws([&] { rd.Submit(neg, 1, one); }, {"row id -1", "outside"}), "negative row id refused");
@@ -420,7 +423,7 @@ int main() {
     const int64_t r6[1] = {6}, r7[1] = {7};
     rd2.Wait(rd2.Submit(r6, 1, dst.data()));
     Check(std::memcmp(dst.data(), small_bytes.data() + 4096 + 6 * kRow, kRow) == 0, "file cut mid row 7: row 6 still reads");
-    Check(Throws([&] { rd2.Wait(rd2.Submit(r7, 1, dst.data())); }, {"short read", "got 2460", "need 2560"}), "file cut mid row 7: row 7 throws a short read");
+    Check(Throws([&] { rd2.Wait(rd2.Submit(r7, 1, dst.data())); }, {"short read"}), "file cut mid row 7: row 7 throws a short read");
 
     // destruction with a batch unfinished must not hang or crash
     {

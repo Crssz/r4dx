@@ -61,7 +61,7 @@ QuantLinear Mxfp8From(const std::vector<uint16_t>& bf16, int64_t N, int64_t K) {
 
 struct Set {
   core::DeviceBuffer<uint16_t> norm;
-  QuantLinear down, up, inject;
+  QuantLinear down, up, inject, down_mx, up_mx;
   std::unique_ptr<HyperConn> hc;
 };
 
@@ -119,10 +119,17 @@ int main(int argc, char** argv) {
         S.norm.CopyFromHost(RandBf16(static_cast<size_t>(wide), 1000 + s, 0.2f));
         const auto wd = RandBf16(static_cast<size_t>(lowrank * wide), 2000 + s, 0.03f);
         const auto wu = RandBf16(static_cast<size_t>(wide * lowrank), 3000 + s, 0.08f);
-        S.down = mx ? Mxfp8From(wd, lowrank, wide) : MakeBf16Linear(wd.data(), lowrank, wide);
-        S.up = mx ? Mxfp8From(wu, wide, lowrank) : MakeBf16Linear(wu.data(), wide, lowrank);
+        S.down = MakeBf16Linear(wd.data(), lowrank, wide);
+        S.up = MakeBf16Linear(wu.data(), wide, lowrank);
         S.inject = MakeBf16Linear(RandBf16(static_cast<size_t>(hcn * wide), 4000 + s, 0.03f).data(), hcn, wide);
-        S.hc = std::make_unique<HyperConn>(cfg, HyperConnWeights{S.norm.data(), &S.down, &S.up, &S.inject});
+        HyperConnWeights hw{S.norm.data(), &S.down, &S.up, &S.inject};
+        if (mx) {  // the fused MXFP8 decode path (R4DX_Q4_HC_FP8's)
+          S.down_mx = Mxfp8From(wd, lowrank, wide);
+          S.up_mx = Mxfp8From(wu, wide, lowrank);
+          hw.down_mx = &S.down_mx;
+          hw.up_mx = &S.up_mx;
+        }
+        S.hc = std::make_unique<HyperConn>(cfg, hw);
       }
       auto pass = [&] {
         for (int s = 0; s < sets; ++s) {

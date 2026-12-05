@@ -31,6 +31,7 @@
 #include "r4dx/model/qwen4moe/fuse_flags.h"
 #include "r4dx/model/qwen4moe/hc_bf16_gemm.h"
 #include "r4dx/model/qwen4moe/hc_conn.h"
+#include "r4dx/model/qwen4moe/hc_fused.h"
 #include "r4dx/model/qwen4moe/hc_kernels.h"
 #include "r4dx/model/qwen4moe/moe_block.h"
 #include "r4dx/model/qwen4moe/moe_kernels.h"
@@ -651,6 +652,14 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
   // ---- per-layer objects (the borrowed views first) -------------------------------------------------------------
   const qwen4moe::HyperConnConfig hcc{static_cast<int>(cfg.hc_count), static_cast<int>(m.hidden),
                                       static_cast<int>(cfg.hc_lowrank), static_cast<float>(cfg.rms_norm_eps)};
+  // R4DX_Q4_HC_FP8=1 (docs/qwen4moe-radiance.md, after Radiance's RADIANCE_HC_QUANT_E4M3): load-time MXFP8 copies of every
+  // layer's HC down / up, read by the decode / verify rows only (prefill keeps bf16). Not bit-exact; opt-in.
+  const bool hc_fp8 = [] {
+    const char* e = std::getenv("R4DX_Q4_HC_FP8");
+    return e != nullptr && e[0] == '1' && e[1] == 0 &&
+           q4x_hc_fused_mx_supported(4, 2048, 256) != 0;
+  }() && cfg.hc_count == 4 && m.hidden == 2048 && cfg.hc_lowrank == 256;
+  size_t hc_fp8_bytes = 0;
   const auto make_hc = [&](LayerRt& L, const Qwen4MoeHcRefs& r, const char* what) {
     qwen4moe::HyperConnWeights w;
     w.norm = r.norm;
@@ -661,6 +670,25 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     if (r.inject != nullptr) {
       L.views.push_back(BorrowedBf16Linear(r.inject, cfg.hc_count, m.wide, what));
       w.inject = &L.views.back();
+    }
+    if (hc_fp8) {  // R4DX_Q4_HC_FP8=1: owned MXFP8 copies of down / up for the decode / verify path
+      const auto quant = [&](const uint16_t* src, int64_t N, int64_t K) {
+        QuantLinear q;
+        q.layout = Layout::kMxfp8;
+        q.N = N;
+        q.K = K;
+        q.mx_wq = core::DeviceBuffer<uint8_t>(static_cast<size_t>(N * K));
+        q.mx_ws = core::DeviceBuffer<uint8_t>(static_cast<size_t>(N * K / 32));
+        r4dx_inkling2_quantize_pack_mxfp8_bf16(reinterpret_cast<int64_t>(src), reinterpret_cast<int64_t>(q.mx_wq.data()),
+                                               reinterpret_cast<int64_t>(q.mx_ws.data()), static_cast<int>(N),
+                                               static_cast<int>(K), 0);
+        R4DX_HIP_CHECK(hipStreamSynchronize(nullptr));  // the stage's streams may not sync with the null stream
+        L.views.push_back(std::move(q));
+        return &L.views.back();
+      };
+      w.down_mx = quant(r.down, cfg.hc_lowrank, m.wide);
+      w.up_mx = quant(r.up, m.wide, cfg.hc_lowrank);
+      hc_fp8_bytes += static_cast<size_t>(2 * cfg.hc_lowrank * m.wide) * 33 / 32;
     }
     return std::make_unique<qwen4moe::HyperConn>(hcc, w);
   };
@@ -846,6 +874,11 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
   };
 
   for (const Qwen4MoeLayerRefs& r : m.layer_refs) m.layers.push_back(build_layer(r, /*is_mtp=*/false));
+  if (hc_fp8) {
+    std::fprintf(stderr, "[r4dx::model::Qwen4MoeStage] R4DX_Q4_HC_FP8=1: HC down/up of %zu layers quantized to MXFP8 for "
+                         "decode / verify (%.0f MiB on the device; prefill reads bf16)\n",
+                 m.layers.size(), static_cast<double>(hc_fp8_bytes) / (1 << 20));
+  }
 
   if (m.spec_window > 1) {
     m.num_accepted_dev = core::DeviceBuffer<int32_t>(1);

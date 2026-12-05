@@ -191,7 +191,7 @@ void Engine::LoadAndStart() {
   if (container_arch == r4dx::model::Arch::kQwen4Moe) {
     const std::string err = CheckQwen4MoeFlags(MakeQwen4MoeFlags(
         opts_.tp.world, opts_.model_opts.pp, opts_.model_opts.mtp_draft_k, !opts_.model_opts.dflash_container.empty(),
-        opts_.model_opts.vision == r4dx::model::ModelOptions::VisionMode::kOn, /*images=*/false));
+        opts_.model_opts.vision == r4dx::model::ModelOptions::VisionMode::kOn, /*images=*/false, opts_.model_opts.batch_slots));
     if (!err.empty()) throw std::invalid_argument(err);
   }
   tokenizer_dir_ = ResolveTokenizerDir(*dialect_, opts_.tokenizer_dir);
@@ -273,7 +273,7 @@ void Engine::LoadAndStart() {
     const int slots = opts_.model_opts.batch_slots;
     if (model_->BatchSlots() != slots) {
       throw std::runtime_error("--batch " + std::to_string(slots) +
-                               ": this model cannot decode in batches (its loader gave no batch slots; Gemma 4, LFM2 and qwen4_moe do not support --batch)");
+                               ": this model cannot decode in batches (its loader gave no batch slots; Gemma 4 and LFM2 do not support --batch)");
     }
     BatchExecutor::Options bo;
     bo.slots = slots;

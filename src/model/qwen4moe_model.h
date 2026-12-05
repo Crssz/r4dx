@@ -36,6 +36,8 @@
 #include <string>
 #include <vector>
 
+#include "batch_plan.h"  // batch::SlotTable (HIP-free slot bookkeeping)
+#include "batch_row.h"   // BatchDecodeRow
 #include "dflash_draft.h"
 #include "model_types.h"  // ImageSpan
 #include "qwen35moe_vision.h"  // the tower (same as Qwen3.5's; docs/qwen4moe-vision.md)
@@ -166,6 +168,12 @@ struct Qwen4MoeModelOptions {
   // Optional TP=2 shared expert batch reader.
   std::shared_ptr<TpExpertBatchShare> tp_expert_share;
 
+  // ---- batched decode (docs/qwen4moe-batch.md) ----
+  // 0 = off (nothing allocated, no code path differs). 1..16 sizes that many batch slots of `batch_ctx` tokens next to the single sequence on
+  // every stage: refused with MTP / DFlash2 / a speculative window. batch_ctx: a multiple of 16 in [16, max_ctx].
+  int batch_slots = 0;
+  int64_t batch_ctx = 32768;
+
   // ---- vision (docs/qwen4moe-vision.md) ----
   // -1 auto (load the tower iff the container has vision.*), 0 off, 1 on (throws without one). Under TP only the rank with
   // vision_on_rank == tp_rank loads it (-1 = rank 0); the others take host rows.
@@ -249,6 +257,27 @@ class Qwen4MoeModel {
   std::vector<float> PrefillMultimodal(const std::vector<int32_t>& token_ids, const std::vector<ImageSpan>& images);
   bool MropeActive() const { return mrope_active_; }
   int64_t MropeDelta() const { return mrope_delta_; }
+
+  // ---- batched decode (docs/qwen4moe-batch.md) ---------------------------------------------------------------------------
+  // The contract of TextModel::BatchImport / DecodeBatch for this architecture. BatchImport(slot) copies the state the last Prefill /
+  // PrefillMultimodal built (every stage's GDN + PLE conv state, the QSA KV prefix and key state, the n-gram history, the position and the
+  // M-RoPE delta) into slot `slot`; DecodeBatch feeds one token into each listed slot and returns each sequence's next token (greedy rows
+  // draw nothing, a sampled row exactly one draw from its own rng). The single-sequence state is never touched by either.
+  int BatchSlots() const { return batch_slots_.Slots(); }
+  int64_t BatchSlotCtx() const { return batch_slots_.SlotCtx(); }
+  bool BatchSlotActive(int slot) const { return batch_slots_.Active(slot); }
+  int64_t BatchSlotPosition(int slot) const { return batch_slots_.Pos(slot); }
+  void BatchImport(int slot);
+  void BatchRelease(int slot);
+  std::vector<int32_t> DecodeBatch(const std::vector<BatchDecodeRow>& rows);
+  // Device bytes of the batch state on this model's stages (0 when off).
+  int64_t BatchBytes() const;
+  // Every row count 1..N greedy, then one sampled step, on slots imported from the state the caller left (>= 2 * N + 4 positions
+  // of room): the first touch of the batch kernels / tunings happens here, not inside a request. Releases its slots; the single-sequence
+  // state is Reset() by the caller (TpWarmup does).
+  void BatchWarmup();
+  // The TP=1 start-up warm-up: Reset, prefill a short prompt, BatchWarmup, Reset (a TP rank does the same inside TpWarmup).
+  void BatchWarmupFromScratch();
 
   // ---- sequence state -----------------------------------------------------------------------------------------------
   void Reset();
@@ -390,7 +419,9 @@ class Qwen4MoeModel {
   bool pipeline_on_ = true;
   std::vector<float> PrefillPipelined(const std::vector<int32_t>& token_ids);
   // The host half of a chunk's start: embedding rows into `embed_dst` (validates the ids), n-gram ids + reads.
-  void PrepChunkHost(const int32_t* tokens, int64_t rows, uint16_t* embed_dst);
+  // `batch_slots` (DecodeBatch): row r is the next token of the sequence in that batch slot, so its n-gram ids come from the slot's own
+  // history (batch_ngram_) and the single-sequence history is left as it was.
+  void PrepChunkHost(const int32_t* tokens, int64_t rows, uint16_t* embed_dst, const int* batch_slots = nullptr);
 
   // ---- DFlash2 (the drafter and its staging are on the last stage's device) ----
   std::optional<DflashDraft> dflash_;
@@ -424,6 +455,10 @@ class Qwen4MoeModel {
   void SpliceImageRows(int64_t start, int64_t rows, uint16_t* embed_dst) const;
   // The chunk's rope rows (null for a text-only conversation) for sequence [start, start + rows), into scratch b.
   const int32_t* ChunkRope(int64_t start, int64_t rows, int b);
+
+  // batched decode: the slot table (positions, M-RoPE) and each slot's n-gram history (the last 2 tokens)
+  batch::SlotTable batch_slots_;
+  std::vector<qwen4moe::NgramIds::State> batch_ngram_;
 
   int64_t pos_ = 0;
   int64_t mtp_draft_k_ = 0;

@@ -268,6 +268,21 @@ void TestQwen4MoeFlags() {
   CHECK(CheckQwen4MoeFlags(f).empty());  // the DFlash2 drafter is served
   f.mtp = 2;
   CHECK(CheckQwen4MoeFlags(f).find("--dflash together with --mtp") != std::string::npos);
+  // --batch (docs/qwen4moe-batch.md): plain batched decode only
+  f = Qwen4MoeFlags{};
+  f.batch = 4;
+  CHECK(CheckQwen4MoeFlags(f).empty());
+  f.tp = 2;
+  CHECK(CheckQwen4MoeFlags(f).empty());
+  f.mtp = 2;
+  CHECK(CheckQwen4MoeFlags(f).find("--batch 4 together with --mtp") != std::string::npos);
+  f.mtp = 0;
+  f.dflash = true;
+  CHECK(CheckQwen4MoeFlags(f).find("--batch 4 together with --dflash") != std::string::npos);
+  {
+    const Qwen4MoeFlags g = MakeQwen4MoeFlags(1, 1, 0, false, false, false, 8);
+    CHECK(g.batch == 8 && CheckQwen4MoeFlags(g).empty());
+  }
   f = Qwen4MoeFlags{};
   f.images = true;  // vision is served (docs/qwen4moe-vision.md)
   CHECK(CheckQwen4MoeFlags(f).empty());

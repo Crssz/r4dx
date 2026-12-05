@@ -1,4 +1,4 @@
-﻿#include "qwen4moe_model.h"
+#include "qwen4moe_model.h"
 
 #include <hip/hip_runtime.h>
 
@@ -268,6 +268,20 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     }
     m.tap_mode_ = tap_mode;
   }
+  if (options.batch_slots != 0) {
+    // docs/qwen4moe-batch.md: plain batched decode only -- the verify window (MTP, DFlash2) and the batch slots do not mix
+    if (options.batch_slots < 1 || options.batch_slots > batch::kMaxSlots) {
+      throw std::invalid_argument("Qwen4MoeModel::Load: batch_slots must be in [1, " + std::to_string(batch::kMaxSlots) + "], got " +
+                                  std::to_string(options.batch_slots));
+    }
+    if (options.mtp_draft_k > 0 || !options.dflash_container.empty() || eff_spec > 1) {
+      throw std::invalid_argument("Qwen4MoeModel::Load: batched decode (batch_slots > 0) cannot be combined with MTP, DFlash2 or a speculative window");
+    }
+    if (options.batch_ctx < 16 || options.batch_ctx % 16 != 0 || options.batch_ctx > options.max_ctx) {
+      throw std::invalid_argument("Qwen4MoeModel::Load: batch_ctx must be a multiple of 16 in [16, max_ctx " + std::to_string(options.max_ctx) +
+                                  "], got " + std::to_string(options.batch_ctx));
+    }
+  }
   m.mtp_draft_k_ = options.mtp_draft_k;
   m.spec_window_ = eff_spec;
   m.global_cfg_ = info.config;
@@ -373,6 +387,7 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     }
     m.chunk_rows_ = v;
   }
+  if (options.batch_slots > 0) m.chunk_rows_ = std::max<int64_t>(m.chunk_rows_, options.batch_slots);  // a batch step is one chunk of its rows
 
   // ---- containers and stages ------------------------------------------------------------------------------------
   struct Range {
@@ -454,6 +469,8 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     so.max_rows = m.chunk_rows_;
     so.prompt_checkpoint = options.prompt_checkpoint;
     so.spec_window = eff_spec;
+    so.batch_slots = options.batch_slots;
+    so.batch_ctx = options.batch_slots > 0 ? options.batch_ctx : 0;
     so.tp_comm = options.tp_comm;
     so.tp_submit_layers = options.tp_submit_layers;
     so.tp_max_inflight_units = options.tp_max_inflight_units;
@@ -482,6 +499,13 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
                  r.head ? ", final mixer + lm_head" : "");
   }
   const double stages_ms = MsSince(t_stages0);
+  if (options.batch_slots > 0) {
+    m.batch_slots_ = batch::SlotTable(options.batch_slots, options.batch_ctx);
+    m.batch_ngram_.assign(static_cast<size_t>(options.batch_slots), qwen4moe::NgramIds::State{});
+    const double gib = static_cast<double>(m.BatchBytes()) / (1024.0 * 1024.0 * 1024.0);
+    std::fprintf(stderr, "[r4dx::model::Qwen4MoeModel] batched decode: %d slots x %lld tokens, %.3f GiB%s\n", options.batch_slots,
+                 static_cast<long long>(options.batch_ctx), gib, tp ? " on this rank (every rank holds its share)" : " (GDN + KV + QSA keys + PLE conv, all stages)");
+  }
   if (const char* e = std::getenv("R4DX_Q4_PROFILE"); e != nullptr && *e != '\0' && std::string(e) != "0") {
     m.profile_ = true;
     for (auto& st : m.stages_) st->SetProfile(true);
@@ -896,7 +920,7 @@ void Qwen4MoeModel::RunChunk(const int32_t* tokens, int64_t rows, bool is_prefil
   ++last_.chunks;
 }
 
-void Qwen4MoeModel::PrepChunkHost(const int32_t* tokens, int64_t rows, uint16_t* embed_dst) {
+void Qwen4MoeModel::PrepChunkHost(const int32_t* tokens, int64_t rows, uint16_t* embed_dst, const int* batch_slots) {
   const int64_t hidden = cfg_.hidden_size;
   // The embedding rows (host gather; a token outside the vocabulary throws here, before any state moves). A layer-isolated
   // chunk starts from the caller's residual and needs no embedding (embed_dst null).
@@ -916,7 +940,7 @@ void Qwen4MoeModel::PrepChunkHost(const int32_t* tokens, int64_t rows, uint16_t*
   DrainNgram();
   ngram_wait_ms_ = 0;
   if (ple_enabled_) {
-    if (ngram_prefetch_ && ngram_prefetch_->pos == pos_ && ngram_prefetch_->rows == rows) {
+    if (batch_slots == nullptr && ngram_prefetch_ && ngram_prefetch_->pos == pos_ && ngram_prefetch_->rows == rows) {
       // Prefill's look-ahead already generated this chunk's ids and has its reads in flight
       if (ngram_reader_) ngram_pending_ = ngram_prefetch_->handle;
       ngram_cur_ = ngram_prefetch_->buf;
@@ -924,8 +948,20 @@ void Qwen4MoeModel::PrepChunkHost(const int32_t* tokens, int64_t rows, uint16_t*
     } else {
       DropNgramPrefetch();
       const qwen4moe::NgramIds::State snapshot = ngram_ids_->Snapshot();
+      const std::vector<qwen4moe::NgramIds::State> saved_batch = batch_slots != nullptr ? batch_ngram_ : std::vector<qwen4moe::NgramIds::State>{};
       try {
-        ngram_ids_->Generate(tokens, static_cast<size_t>(rows), ngram_ids_host_[ngram_cur_].data());
+        if (batch_slots != nullptr) {
+          // one token per row, each from its own slot's history; the single sequence's history is put back afterwards
+          for (int64_t r = 0; r < rows; ++r) {
+            qwen4moe::NgramIds::State& slot_state = batch_ngram_[static_cast<size_t>(batch_slots[r])];
+            ngram_ids_->Restore(slot_state);
+            ngram_ids_->Generate(tokens + r, 1, ngram_ids_host_[ngram_cur_].data() + r * qwen4moe::NgramIds::kHeads);
+            slot_state = ngram_ids_->Snapshot();
+          }
+          ngram_ids_->Restore(snapshot);
+        } else {
+          ngram_ids_->Generate(tokens, static_cast<size_t>(rows), ngram_ids_host_[ngram_cur_].data());
+        }
         if (ngram_reader_) {
           if (ngram_share_) ngram_share_->WaitConsumed(ngram_buf_serial_[ngram_cur_], ngram_comm_);
           ngram_pending_ = ngram_reader_->Submit(ngram_ids_host_[ngram_cur_].data(),
@@ -935,6 +971,7 @@ void Qwen4MoeModel::PrepChunkHost(const int32_t* tokens, int64_t rows, uint16_t*
         }
       } catch (...) {
         ngram_ids_->Restore(snapshot);
+        if (batch_slots != nullptr) batch_ngram_ = saved_batch;
         throw;
       }
     }
@@ -1816,6 +1853,171 @@ std::vector<VramReport> Qwen4MoeModel::Vram() const {
   return out;
 }
 
+// ---- batched decode (docs/qwen4moe-batch.md) -----------------------------------------------------------------------------
+
+int64_t Qwen4MoeModel::BatchBytes() const {
+  int64_t b = 0;
+  for (const auto& st : stages_) b += st->BatchBytes();
+  return b;
+}
+
+void Qwen4MoeModel::BatchImport(int slot) {
+  if (batch_slots_.Slots() == 0) {
+    throw std::runtime_error("Qwen4MoeModel::BatchImport: this model was loaded without Qwen4MoeModelOptions::batch_slots");
+  }
+  if (slot < 0 || slot >= batch_slots_.Slots()) {
+    throw std::invalid_argument("Qwen4MoeModel::BatchImport: slot " + std::to_string(slot) + " outside [0, " +
+                                std::to_string(batch_slots_.Slots()) + ")");
+  }
+  if (pos_ < 1) throw std::runtime_error("Qwen4MoeModel::BatchImport: nothing to import (Prefill first)");
+  if (pos_ >= batch_slots_.SlotCtx()) {
+    throw std::runtime_error("Qwen4MoeModel::BatchImport: a " + std::to_string(pos_) + "-token sequence leaves no room in a " +
+                             std::to_string(batch_slots_.SlotCtx()) + "-token batch slot (raise the batch context)");
+  }
+  DrainNgram();
+  DropNgramPrefetch();
+  for (auto& st : stages_) st->BatchImport(slot, pos_);
+  if (ngram_ids_) batch_ngram_[static_cast<size_t>(slot)] = ngram_ids_->Snapshot();
+  batch_slots_.Activate(slot, pos_, mrope_active_, mrope_active_ ? mrope_delta_ : 0);
+}
+
+void Qwen4MoeModel::BatchRelease(int slot) {
+  if (batch_slots_.Slots() == 0) {
+    throw std::runtime_error("Qwen4MoeModel::BatchRelease: this model was loaded without Qwen4MoeModelOptions::batch_slots");
+  }
+  batch_slots_.Release(slot);  // host only: the device state is overwritten by the next import
+}
+
+std::vector<int32_t> Qwen4MoeModel::DecodeBatch(const std::vector<BatchDecodeRow>& rows) {
+  if (batch_slots_.Slots() == 0) {
+    throw std::runtime_error("Qwen4MoeModel::DecodeBatch: this model was loaded without Qwen4MoeModelOptions::batch_slots");
+  }
+  const int T = static_cast<int>(rows.size());
+  std::vector<int> slots(static_cast<size_t>(T));
+  std::vector<int32_t> tokens(static_cast<size_t>(T));
+  for (int r = 0; r < T; ++r) {
+    slots[static_cast<size_t>(r)] = rows[static_cast<size_t>(r)].slot;
+    tokens[static_cast<size_t>(r)] = rows[static_cast<size_t>(r)].token;
+  }
+  const std::string why = batch::CheckStep(batch_slots_, slots.data(), T);
+  if (!why.empty()) throw std::invalid_argument("Qwen4MoeModel::DecodeBatch: " + why);
+  // per row: greedy (no draw), a device row summary (inv_t > 0) or the full-row path (a temperature so small the summary is skipped)
+  std::vector<float> inv_t(static_cast<size_t>(T), 0.0f);
+  for (int r = 0; r < T; ++r) {
+    const BatchDecodeRow& row = rows[static_cast<size_t>(r)];
+    if (!(row.params.temperature > 0.0f)) continue;
+    if (row.rng == nullptr) throw std::invalid_argument("Qwen4MoeModel::DecodeBatch: a sampled row needs its rng");
+    inv_t[static_cast<size_t>(r)] = SummaryInvTemperature(row.params);
+  }
+
+  const auto t0 = Clock::now();
+  last_ = Timings{};
+  at_prefill_end_ = false;
+  PrepChunkHost(tokens.data(), T, embed_rows_host_[0].data(), slots.data());
+  last_.embed_ms += MsSince(t0);
+
+  std::vector<int64_t> pos(static_cast<size_t>(T)), delta(static_cast<size_t>(T));
+  for (int r = 0; r < T; ++r) {
+    const batch::SlotState& st = batch_slots_.State(slots[static_cast<size_t>(r)]);
+    pos[static_cast<size_t>(r)] = st.pos;
+    delta[static_cast<size_t>(r)] = st.mrope ? st.mrope_delta : 0;
+  }
+  Qwen4MoeBatchRows br;
+  br.rows = T;
+  br.slots = slots.data();
+  br.pos = pos.data();
+  br.rope_delta = delta.data();
+  Qwen4MoeChunk chunk;
+  chunk.rows = T;
+  chunk.first_pos = 0;
+  chunk.is_prefill = false;
+  chunk.batch = &br;
+  chunk.ple_rows = [this]() { return WaitNgramRows(); };
+
+  stages_.front()->LoadEmbedding(embed_rows_host_[0].data(), T);
+  for (size_t s = 0; s < stages_.size(); ++s) {
+    Qwen4MoeStage& st = *stages_[s];
+    if (s > 0) {
+      const auto th = Clock::now();
+      st.LoadResidual(handoff_host_[0].data(), T);
+      last_.handoff_ms += MsSince(th);
+    }
+    st.RunLayers(chunk);
+    last_.stage_ms[std::min<size_t>(s, 1)] += st.LastRunMs();
+    last_.ple_wait_ms += st.LastPleWaitMs();
+    if (s + 1 < stages_.size()) {
+      const auto th = Clock::now();
+      st.StoreResidual(handoff_host_[0].data(), T);
+      last_.handoff_ms += MsSince(th);
+    }
+  }
+  DrainNgram();
+
+  Qwen4MoeStage& last = *stages_.back();
+  Qwen4MoeBatchHead head = last.HeadBatch(T, inv_t);
+  last_.head_ms += last.LastHeadMs();
+  std::vector<int32_t> out = std::move(head.tokens);
+
+  // Sampled rows: exactly one draw each from the row's own rng, in row order. A resolved summary gives the token; otherwise the row's
+  // full fp32 logits (this step's, still on the device) go to the canonical sampler with the SAME draw -- DecodeStepSampled's rule.
+  const int64_t vocab = cfg_.vocab_size;
+  for (int r = 0; r < T; ++r) {
+    const BatchDecodeRow& row = rows[static_cast<size_t>(r)];
+    if (!(row.params.temperature > 0.0f)) continue;
+    const double u = kernels::DrawUniform01(*row.rng);
+    if (inv_t[static_cast<size_t>(r)] > 0.0f) {
+      const kernels::SummarySampleResult res = kernels::SampleFromSummary(head.summaries[static_cast<size_t>(r)], row.params, u);
+      if (res.resolved) {
+        out[static_cast<size_t>(r)] = res.token;
+        continue;
+      }
+      ++sampled_fallback_rows_;
+    }
+    const std::vector<float> full = last.LastHeadRowsLogitsRow(r);
+    out[static_cast<size_t>(r)] = kernels::SampleCanonical(full.data(), vocab, row.params, u);
+  }
+
+  for (int s : slots) batch_slots_.Advance(s);
+  last_.rows = T;
+  ++last_.chunks;
+  last_.total_ms = MsSince(t0);
+  return out;
+}
+
+void Qwen4MoeModel::BatchWarmup() {
+  const int n = batch_slots_.Slots();
+  if (n == 0) return;
+  if (batch_slots_.SlotCtx() <= pos_ + 2 * n + 4) {
+    std::fprintf(stderr, "[r4dx::model::Qwen4MoeModel] batched decode: batch context %lld is too small to warm up on; the first batched "
+                         "steps will pay the first-use costs\n", static_cast<long long>(batch_slots_.SlotCtx()));
+    return;
+  }
+  for (int s = 0; s < n; ++s) BatchImport(s);
+  std::vector<BatchDecodeRow> rows;
+  for (int count = 1; count <= n; ++count) {  // every row count: each takes its own GEMM tuning entries
+    rows.clear();
+    for (int s = 0; s < count; ++s) rows.push_back(BatchDecodeRow{s, static_cast<int32_t>(s), kernels::SampleParams{0.0f}, nullptr});
+    (void)DecodeBatch(rows);
+  }
+  kernels::SampleParams sp;
+  sp.temperature = 0.8f;
+  sp.top_k = 40;
+  std::vector<std::mt19937_64> rngs(static_cast<size_t>(n), std::mt19937_64(12345));  // every rank draws the same numbers
+  rows.clear();
+  for (int s = 0; s < n; ++s) rows.push_back(BatchDecodeRow{s, static_cast<int32_t>(s), sp, &rngs[static_cast<size_t>(s)]});
+  (void)DecodeBatch(rows);  // the summary kernels and the sampled merge
+  for (int s = 0; s < n; ++s) BatchRelease(s);
+}
+void Qwen4MoeModel::BatchWarmupFromScratch() {
+  if (batch_slots_.Slots() == 0) return;
+  Reset();
+  std::vector<int32_t> ids(64);
+  for (size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<int32_t>((static_cast<int64_t>(i) * 7919 + 13) % cfg_.vocab_size);
+  (void)Prefill(ids);
+  BatchWarmup();
+  Reset();
+}
+
 void Qwen4MoeModel::TpWarmup() {
   if (!IsTp()) throw std::logic_error("Qwen4MoeModel::TpWarmup: only a tensor-parallel rank (tp_world > 1) warms up");
   if (opt_.max_ctx < WarmupPositions()) {
@@ -1836,6 +2038,7 @@ void Qwen4MoeModel::TpWarmup() {
   std::mt19937_64 rng(0x7e57);
   (void)DecodeStepSampled(1, sp, rng);
   (void)DecodeStep(2);  // full-row gather
+  if (BatchSlots() > 0) BatchWarmup();  // docs/qwen4moe-batch.md: every batch row count, the sampled merge
   if (MtpEnabled()) {
     (void)DecodeStepMtpGreedy(3, opt_.mtp_draft_k);
     (void)DecodeStepMtpSampled(4, opt_.mtp_draft_k, sp, rng);

@@ -74,6 +74,10 @@ Qwen4MoeModelOptions MakeQwen4MoeModelOptions(const ModelOptions& opts) {
   if (!opts.dflash_container.empty() && opts.mtp_draft_k > 0) {
     throw std::invalid_argument("LoadTextModel: --dflash and --mtp are exclusive for qwen4_moe");
   }
+  if (opts.batch_slots > 0 && (opts.mtp_draft_k > 0 || !opts.dflash_container.empty())) {
+    throw std::invalid_argument("LoadTextModel: --batch N runs plain decode for qwen4_moe and cannot be combined with --mtp or --dflash "
+                                "(drop the speculation flags, or run without --batch)");
+  }
   if (opts.layer_limit >= 0) {
     throw std::invalid_argument("LoadTextModel: layer_limit is not supported for qwen4_moe (the container is loaded whole)");
   }
@@ -92,6 +96,8 @@ Qwen4MoeModelOptions MakeQwen4MoeModelOptions(const ModelOptions& opts) {
   o.spec_window = opts.mtp_draft_k > 0 ? opts.mtp_draft_k + 1 : 1;
   o.dflash_container = opts.dflash_container;
   o.dflash_draft_k = opts.dflash_draft_k;
+  o.batch_slots = opts.batch_slots;
+  o.batch_ctx = opts.batch_ctx;
   // --vision auto|on|off (docs/qwen4moe-vision.md)
   o.vision = opts.vision == ModelOptions::VisionMode::kOn ? 1 : opts.vision == ModelOptions::VisionMode::kOff ? 0 : -1;
   // devices / split: Qwen4MoeModel::Load reads R4DX_Q4_DEVICES / R4DX_Q4_SPLIT (ModelOptions has no field for them)
@@ -112,7 +118,9 @@ std::unique_ptr<TextModel> LoadQwen4MoeTextModel(const ModelOptions& opts, const
     throw std::invalid_argument("LoadTextModel: the TpOptions besides `world` are tensor-parallel options (not supported "
                                 "for qwen4_moe; the layer split is R4DX_Q4_DEVICES / R4DX_Q4_SPLIT)");
   }
-  return std::make_unique<Qwen4MoeLocalTextModel>(Qwen4MoeModel::Load(MakeQwen4MoeModelOptions(opts)));
+  std::unique_ptr<Qwen4MoeModel> m = Qwen4MoeModel::Load(MakeQwen4MoeModelOptions(opts));
+  m->BatchWarmupFromScratch();  // no-op without --batch: the first touch of the batch kernels happens here, not inside a request
+  return std::make_unique<Qwen4MoeLocalTextModel>(std::move(m));
 }
 
 }  // namespace r4dx::model

@@ -137,6 +137,11 @@ struct Qwen4MoeMtpRefs {
 // 1024 rows at top-8) in 1024-row pieces, QSA in 256-row pieces.
 inline constexpr int64_t kStageMaxRows = 4096;
 
+// DFlash2 drafter taps: how the 4 hyper-connection streams entering a tapped layer collapse to the ONE hidden-wide vector the
+// drafter's fc reads per tap. The reference implementation that trained the RadixArk Qwen4-35B-A3B drafter is private, so the
+// right mode is chosen empirically (acceptance rate); R4DX_Q4_DFLASH_TAP selects it (qwen4moe_model.cpp).
+enum class Qwen4MoeTapMode { kMix = 0, kMean, kSum, kS0, kAttn };
+
 struct Qwen4MoeStageOptions {
   int device = 0;
   Qwen4MoeConfig config;
@@ -149,6 +154,13 @@ struct Qwen4MoeStageOptions {
   // Bounded prefill submission under TP: 0 = unbounded (see tp/tp_submit.h).
   int tp_submit_layers = 0;
   int tp_max_inflight_units = 0;
+  // ---- DFlash2 drafter taps (see SetTapDest). tap_layers[i] is a global layer index in this stage's range (the residual
+  // ENTERING it is tapped); tap_slots[i] its slot in the drafter's feature row. tap_hc_final: text.hc_final of the container (kMix).
+  std::vector<int64_t> tap_layers;
+  std::vector<int64_t> tap_slots;
+  Qwen4MoeTapMode tap_mode = Qwen4MoeTapMode::kMix;
+  std::optional<Qwen4MoeHcRefs> tap_hc_final;
+  int64_t tap_ring = 0;  // rows of the host ring a slot owns
 };
 
 // Test hook: a named intermediate of the forward pass, handed to the callback with a DEVICE pointer that is valid on
@@ -177,6 +189,8 @@ struct Qwen4MoeChunk {
   // GDN layers of a prefill chunk take the recurrent decode kernels token by token instead of the chunked scan
   // (Qwen4MoeGdnCall::prefill_recurrent): slow, the reference path the chunked scan is tested against. Ignored for a decode step.
   bool gdn_prefill_recurrent = false;
+  // DFlash2 taps: rows [0, tap_row_lo) of this chunk are not captured (the drafter only attends to the last sliding_window positions).
+  int64_t tap_row_lo = 0;
   // The n-gram rows [rows, ple_embed_dim] bf16 of this chunk, in HOST memory (pinned), once they are ready; called when the
   // stage reaches a PLE layer (once per PLE layer; it may block on the n-gram reader and must be idempotent). Required by
   // a stage that holds a PLE layer.
@@ -250,6 +264,12 @@ class Qwen4MoeStage {
   std::vector<int32_t> MtpDraft(int64_t base_pos, int64_t k, int32_t seed_token, const uint16_t* embed_table_host,
                                 int64_t vocab);
   void SyncStream();
+
+  // DFlash2 taps: `base` is a pinned host array [n_slots][tap_ring][hidden] bf16; every RunLayers writes the reduced tap row of
+  // position p (rows >= Qwen4MoeChunk::tap_row_lo) of slot s to base[(s * tap_ring + p % tap_ring) * hidden] (async D2H on the
+  // stage's stream: valid once the stream is synchronized). nullptr switches capturing off.
+  void SetTapDest(uint16_t* base);
+  bool HasTaps() const;
 
   // ---- sequence state -----------------------------------------------------------------------------------------------
   void Reset();  // GDN state, PLE conv state, QSA bookkeeping; synchronous

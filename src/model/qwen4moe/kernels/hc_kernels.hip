@@ -132,6 +132,22 @@ __global__ void MtpFuseAddKernel(const uint16_t* h_proj, const uint16_t* __restr
   out[i] = FloatToBf16(Bf16ToFloat(h_proj[i]) + Bf16ToFloat(e_proj[r * hidden + d]));
 }
 
+// DFlash2 tap reduction of the hc streams of a residual row: mode 0 = mean, 1 = sum (fp32 accumulate, g ascending, one rounding), 2 = stream 0.
+__global__ __launch_bounds__(dev::kBlock) void HcReduceKernel(const uint16_t* __restrict__ h, uint16_t* __restrict__ out,
+                                                              int64_t rows, int hc, int hidden, int mode) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * dev::kBlock + threadIdx.x;
+  if (i >= rows * hidden) return;
+  const int64_t r = i / hidden, d = i % hidden;
+  const uint16_t* row = h + r * hc * hidden + d;
+  if (mode == 2) {
+    out[i] = row[0];
+    return;
+  }
+  float acc = 0.0f;
+  for (int g = 0; g < hc; ++g) acc += Bf16ToFloat(row[static_cast<int64_t>(g) * hidden]);
+  out[i] = FloatToBf16(mode == 0 ? acc / static_cast<float>(hc) : acc);
+}
+
 unsigned Blocks(int64_t n) { return static_cast<unsigned>((n + dev::kBlock - 1) / dev::kBlock); }
 
 }  // namespace
@@ -199,5 +215,13 @@ extern "C" int q4x_mtp_fuse_add_bf16(const void* h_proj, const void* e_proj, voi
   hipLaunchKernelGGL(MtpFuseAddKernel, dim3(Blocks(rows * hc * hidden)), dim3(dev::kBlock), 0,
                      static_cast<hipStream_t>(stream), static_cast<const uint16_t*>(h_proj),
                      static_cast<const uint16_t*>(e_proj), static_cast<uint16_t*>(out), rows, hc, hidden);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int q4x_hc_reduce_bf16(const void* h, void* out, int64_t rows, int hc, int hidden, int mode, void* stream) {
+  if (rows <= 0) return 0;
+  if (hc < 1 || hidden < 1 || mode < 0 || mode > 2) return hipErrorInvalidValue;
+  hipLaunchKernelGGL(HcReduceKernel, dim3(Blocks(rows * hidden)), dim3(dev::kBlock), 0, static_cast<hipStream_t>(stream),
+                     static_cast<const uint16_t*>(h), static_cast<uint16_t*>(out), rows, hc, hidden, mode);
   return static_cast<int>(hipGetLastError());
 }

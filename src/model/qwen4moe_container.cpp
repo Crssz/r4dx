@@ -905,8 +905,11 @@ Qwen4MoeContainer Qwen4MoeContainer::Load(const std::string& path, const Qwen4Mo
     c.layers_.push_back(load_layer(LayerPrefix(i), cfg.IsQsaLayer(i), cfg.IsPleLayer(i)));
   }
 
-  if (o.load_head) {
+  if (o.load_head || o.load_hc_final) {
     c.hc_final_ = load_hc("text.hc_final.", false);
+    c.has_hc_final_ = true;
+  }
+  if (o.load_head) {
     c.lm_head_ = LoadQuantLinearWithFallback(reader, meta, "lm_head", c.info_.head_layout, cfg.vocab_size, H, &fallbacks);
     c.has_head_ = true;
   }
@@ -1075,10 +1078,8 @@ void Qwen4MoeContainer::ForEachBuffer(Fn&& fn) const {
     }
   };
   for (const qwen4moe::LayerWeights& lw : layers_) each_layer(lw);
-  if (has_head_) {
-    hc(hc_final_);
-    linear(lm_head_);
-  }
+  if (has_hc_final_) hc(hc_final_);
+  if (has_head_) linear(lm_head_);
   if (mtp_) {
     fn(mtp_->pre_fc_norm_embedding);
     fn(mtp_->pre_fc_norm_hidden);
@@ -1112,7 +1113,7 @@ const uint16_t* Qwen4MoeContainer::EmbedTokensHost() const {
 }
 
 const qwen4moe::HcWeights& Qwen4MoeContainer::HcFinal() const {
-  if (!has_head_) throw std::logic_error(kWho + "the head was not loaded (load_head = false)");
+  if (!has_hc_final_) throw std::logic_error(kWho + "text.hc_final was not loaded (load_head = false and load_hc_final = false)");
   return hc_final_;
 }
 

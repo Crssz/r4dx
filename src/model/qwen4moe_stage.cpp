@@ -487,6 +487,59 @@ struct Qwen4MoeStage::Impl {
     R4DX_HIP_CHECK(hipMemcpyAsync(num_accepted_dev.data(), src, sizeof(int32_t), hipMemcpyHostToDevice, stream.get()));
   }
 
+  // ---- DFlash2 drafter taps (SetTapDest) ----
+  std::vector<int64_t> tap_layers, tap_slots;
+  Qwen4MoeTapMode tap_mode = Qwen4MoeTapMode::kMix;
+  int64_t tap_ring = 0;
+  uint16_t* tap_dest = nullptr;  // pinned host [n_slots][tap_ring][hidden]; null = capturing off
+  std::unique_ptr<qwen4moe::HyperConn> tap_mix;
+  std::deque<QuantLinear> tap_views;
+  core::DeviceBuffer<uint16_t> tap_out;  // [max_rows, hidden]: the reduced rows of the tap being captured
+  core::DeviceBuffer<uint16_t> tap_inj;  // [max_rows, hc]: scratch of kAttn's Prep
+  int TapIndex(int64_t layer) const {
+    for (size_t i = 0; i < tap_layers.size(); ++i) {
+      if (tap_layers[i] == layer) return static_cast<int>(i);
+    }
+    return -1;
+  }
+  // Reduces the residual entering layer `L` (m.h, `c.rows` rows) to [rows, hidden] and copies the rows >= c.tap_row_lo to the host
+  // ring (async). Everything is enqueued on the stage stream, before the layer's own work, so m.h is not yet modified.
+  void Tap(LayerRt& L, int tap, const Qwen4MoeChunk& c) {
+    const hipStream_t s = stream.get();
+    const int64_t T = c.rows;
+    const int64_t lo = std::max<int64_t>(std::max<int64_t>(c.tap_row_lo, 0), T - tap_ring);
+    const int64_t n = T - lo;
+    if (n <= 0) return;
+    const uint16_t* src = h.data() + lo * wide;
+    uint16_t* out = tap_out.data();
+    arena.Reset();
+    switch (tap_mode) {
+      case Qwen4MoeTapMode::kMix:
+        tap_mix->Mix(s, arena, src, n, out);
+        break;
+      case Qwen4MoeTapMode::kMean:
+      case Qwen4MoeTapMode::kSum:
+      case Qwen4MoeTapMode::kS0:
+        qwen4moe::Check(kCtx,
+                        q4x_hc_reduce_bf16(src, out, n, static_cast<int>(hc), static_cast<int>(hidden),
+                                           tap_mode == Qwen4MoeTapMode::kMean ? 0 : tap_mode == Qwen4MoeTapMode::kSum ? 1 : 2, s),
+                        "dflash tap reduce");
+        break;
+      case Qwen4MoeTapMode::kAttn:
+        L.hc_attn->Prep(s, arena, src, n, out, tap_inj.data());
+        break;
+    }
+    arena.Reset();
+    const int64_t p0 = c.first_pos + lo;
+    const int64_t slot0 = p0 % tap_ring;
+    const int64_t n1 = std::min<int64_t>(n, tap_ring - slot0);
+    uint16_t* base = tap_dest + static_cast<int64_t>(tap_slots[static_cast<size_t>(tap)]) * tap_ring * hidden;
+    R4DX_HIP_CHECK(hipMemcpyAsync(base + slot0 * hidden, out, static_cast<size_t>(n1 * hidden) * 2, hipMemcpyDeviceToHost, s));
+    if (n > n1) {
+      R4DX_HIP_CHECK(hipMemcpyAsync(base, out + n1 * hidden, static_cast<size_t>((n - n1) * hidden) * 2, hipMemcpyDeviceToHost, s));
+    }
+  }
+
   void RunGdn(LayerRt& L, const Qwen4MoeChunk& c);
   // `row0`: the rows [row0, row0 + T) of x / blk (RunQsa's pieces of a long chunk); 0 for the MTP layer.
   void RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, const int32_t* pos_dev, bool run_o_proj, int64_t row0 = 0);
@@ -850,6 +903,32 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     bump(m.mtp_hc_final->ArenaBytes(R));
   }
 
+  // ---- DFlash2 taps ------------------------------------------------------------------------------------------------
+  if (!options.tap_layers.empty()) {
+    if (options.tap_slots.size() != options.tap_layers.size() || options.tap_ring < 1) Fail("tap_layers / tap_slots / tap_ring are inconsistent");
+    for (int64_t l : options.tap_layers) {
+      if (l < m.first || l >= m.end) Fail("tap layer " + std::to_string(l) + " is outside this stage's layers");
+    }
+    m.tap_layers = options.tap_layers;
+    m.tap_slots = options.tap_slots;
+    m.tap_mode = options.tap_mode;
+    m.tap_ring = options.tap_ring;
+    if (m.tap_mode == Qwen4MoeTapMode::kMix) {
+      if (!options.tap_hc_final) Fail("the mix tap mode needs text.hc_final (tap_hc_final)");
+      const Qwen4MoeHcRefs& r = *options.tap_hc_final;
+      if (r.inject != nullptr) Fail("the final mixer has no inject weight");
+      qwen4moe::HyperConnWeights w;
+      w.norm = r.norm;
+      m.tap_views.push_back(BorrowedBf16Linear(r.down, cfg.hc_lowrank, m.wide, "tap hc_final.down"));
+      w.down = &m.tap_views.back();
+      m.tap_views.push_back(BorrowedBf16Linear(r.up, m.wide, cfg.hc_lowrank, "tap hc_final.up"));
+      w.up = &m.tap_views.back();
+      m.tap_mix = std::make_unique<qwen4moe::HyperConn>(hcc, w);
+    }
+    m.tap_out = core::DeviceBuffer<uint16_t>(static_cast<size_t>(R * m.hidden));
+    m.tap_inj = core::DeviceBuffer<uint16_t>(static_cast<size_t>(R * m.hc));
+  }
+
   // ---- stage-wide buffers -----------------------------------------------------------------------------------------
   m.h = core::DeviceBuffer<uint16_t>(static_cast<size_t>(R * m.wide));
   m.x = core::DeviceBuffer<uint16_t>(static_cast<size_t>(R * m.hidden));
@@ -980,6 +1059,11 @@ bool Qwen4MoeStage::HasHead() const { return impl_->head_refs.has_value(); }
 bool Qwen4MoeStage::HasPle() const { return impl_->has_ple; }
 int64_t Qwen4MoeStage::SpecWindow() const { return impl_->spec_window; }
 bool Qwen4MoeStage::HasMtp() const { return impl_->mtp_layer != nullptr; }
+void Qwen4MoeStage::SetTapDest(uint16_t* base) {
+  if (base != nullptr && impl_->tap_layers.empty()) Fail("SetTapDest: this stage has no tapped layer");
+  impl_->tap_dest = base;
+}
+bool Qwen4MoeStage::HasTaps() const { return !impl_->tap_layers.empty(); }
 double Qwen4MoeStage::LastRunMs() const { return impl_->last_run_ms; }
 double Qwen4MoeStage::LastHeadMs() const { return impl_->last_head_ms; }
 double Qwen4MoeStage::LastPleWaitMs() const { return impl_->last_ple_wait_ms; }
@@ -1557,6 +1641,9 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
       m.PfMark("submit");
     }
     m.CapBf16(L.index, "residual_in", m.h.data(), T, m.wide, c.first_pos);
+    if (m.tap_dest != nullptr && c.only_layer < 0) {
+      if (const int tap = m.TapIndex(L.index); tap >= 0) m.Tap(L, tap, c);
+    }
 
     if (L.ple) {
       if (!c.ple_rows) Fail("layer " + std::to_string(L.index) + " is a PLE layer but the chunk carries no n-gram rows");
@@ -1587,7 +1674,8 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
       if (!L.ple) {
         while (run_end < m.layers.size()) {
           const LayerRt& nl = *m.layers[run_end];
-          if (nl.qsa || nl.ple || !(nl.grouped || nl.grouped_w4a16)) break;
+          // a tapped layer starts its own run: the residual entering it is read before the graph launches
+          if (nl.qsa || nl.ple || !(nl.grouped || nl.grouped_w4a16) || m.TapIndex(nl.index) >= 0) break;  // independent of tap_dest: the run (hence each cached graph) must not change when capturing toggles
           ++run_end;
         }
       }

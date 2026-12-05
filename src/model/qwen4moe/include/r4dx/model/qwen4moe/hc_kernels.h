@@ -60,4 +60,8 @@ int q4x_embed_gather_repeat_bf16(const void* table, const int32_t* ids, void* ou
 int q4x_mtp_fuse_add_bf16(const void* h_proj, const void* e_proj, void* out, int64_t rows, int hc, int hidden,
                           void* stream);
 
+// DFlash2 drafter tap: reduces the hc streams of each residual row [rows, hc * hidden] to one [rows, hidden] vector.
+// mode 0 = elementwise mean over the streams, 1 = sum, 2 = stream 0 only (fp32 accumulate, one bf16 rounding). h, out: bf16.
+int q4x_hc_reduce_bf16(const void* h, void* out, int64_t rows, int hc, int hidden, int mode, void* stream);
+
 }  // extern "C"

@@ -36,13 +36,17 @@
 #include <string>
 #include <vector>
 
+#include "dflash_draft.h"
 #include "model_config.h"
 #include "qwen4moe_config.h"
 #include "qwen4moe_container.h"
 #include "text_model.h"  // VramReport
 #include "qwen4moe_stage.h"
 #include "quant_linear.h"
+#include "r4dx/core/arena.hpp"
+#include "r4dx/core/device_buffer.hpp"
 #include "r4dx/core/pinned_buffer.hpp"
+#include "r4dx/core/stream.hpp"
 #include "r4dx/core/tp_comm.hpp"
 #include "r4dx/kernels/sampler.hpp"
 #include "r4dx/model/qwen4moe/ngram_ids.h"
@@ -135,6 +139,16 @@ struct Qwen4MoeModelOptions {
   int64_t mtp_draft_k = 0;  // --mtp K (0 = off; requires a container converted with --mtp on)
   int64_t spec_window = 1;  // max verify window rows (raised to >= mtp_draft_k + 1 when mtp_draft_k > 0)
 
+  // DFlash2 drafter (docs/dflash2.md, docs/qwen4moe-dflash.md): a dflash2_draft container ("" = none; exclusive of MTP) and the longest
+  // draft it is asked for (1 .. block_size - 1). The drafter lives on the LAST stage's device next to the lm_head it shares; the
+  // residual entering its `target_layers` is tapped by the stages (R4DX_Q4_DFLASH_TAP picks how the 4 hyper-connection streams
+  // collapse to one vector, see Qwen4MoeTapMode), copied to pinned host memory and injected into the drafter after each committed
+  // chunk. spec_window is raised to >= dflash_draft_k + 1.
+  std::string dflash_container;
+  int64_t dflash_draft_k = 0;
+  std::vector<int64_t> dflash_target_layers;  // test hook: read these layer inputs instead of the drafter's own
+  std::shared_ptr<const DflashHostCodebooks> dflash_codebooks;  // TP: the process's one host copy of the drafter's codebooks
+
   // ---- tensor parallelism (--tp 2; qwen4moe_tp_model.h drives one of these per rank) --------------------------------------
   int tp_world = 1;
   int tp_rank = 0;
@@ -184,6 +198,26 @@ class Qwen4MoeModel {
   int64_t MaxCtx() const { return opt_.max_ctx; }
   int64_t SampledFallbackRows() const { return sampled_fallback_rows_; }
   bool MtpEnabled() const { return mtp_draft_k_ > 0; }
+  // ---- DFlash2 ----------------------------------------------------------------------------------------------------------
+  bool DflashEnabled() const { return dflash_.has_value(); }
+  int64_t DflashDraftK() const { return dflash_k_; }
+  int64_t DflashBlockSize() const { return dflash_ ? dflash_->BlockSize() : 0; }
+  int64_t DflashInjectedCount() const;
+  Qwen4MoeTapMode DflashTapMode() const { return tap_mode_; }
+  // false: the stages stop tapping and the drafter is not fed (plain decode / sampled requests); the drafter's frontier then lags
+  // the position until the next Prefill (a gap) or Reset.
+  void SetDflashInjectionEnabled(bool enabled);
+  // One round: draft k tokens after `token_id`, verify [token_id, drafts...] as one window, accept the longest prefix the target's own
+  // argmax confirms, inject the committed rows' taps into the drafter, commit. Returns the accepted drafts then the bonus token
+  // (1..k+1 tokens): the greedy continuation, up to the verify window's batched-GEMM rounding.
+  std::vector<int32_t> DecodeStepDflashGreedy(int32_t token_id, int64_t k, float p_min, int64_t n_min, int64_t* walk_len_out = nullptr);
+  const std::vector<int32_t>& LastDrafts() const { return last_drafts_; }
+  struct DflashStats {
+    int64_t rounds = 0, tokens = 0, drafted = 0, accepted = 0;
+    double total_ms = 0, draft_ms = 0, verify_ms = 0, inject_ms = 0, commit_ms = 0;
+  };
+  const DflashStats& GetDflashStats() const { return dflash_stats_; }
+  std::string DflashStatsLine() const;
   int64_t MtpDraftK() const { return mtp_draft_k_; }
   int64_t SpecWindow() const { return spec_window_; }
 
@@ -251,6 +285,8 @@ class Qwen4MoeModel {
   };
   void RunChunk(const int32_t* tokens, int64_t rows, bool is_prefill, const Qwen4MoeHeadRequest* head, HeadOut* out,
                 const IsolatedLayer* iso = nullptr, bool verify = false);
+  // Feeds the first `rows` tapped rows (positions start_pos ...) from the host ring to the drafter. Rows below `min_pos` are skipped.
+  void InjectCaptured(int64_t rows, int64_t start_pos, int64_t min_pos = 0);
   std::vector<int32_t> DecodeStepMtpImpl(int32_t token_id, int64_t k, const kernels::SampleParams* params,
                                          std::mt19937_64* rng);
   const uint16_t* WaitNgramRows();  // the PLE rows callback
@@ -324,6 +360,21 @@ class Qwen4MoeModel {
   std::vector<float> PrefillPipelined(const std::vector<int32_t>& token_ids);
   // The host half of a chunk's start: embedding rows into `embed_dst` (validates the ids), n-gram ids + reads.
   void PrepChunkHost(const int32_t* tokens, int64_t rows, uint16_t* embed_dst);
+
+  // ---- DFlash2 (the drafter and its staging are on the last stage's device) ----
+  std::optional<DflashDraft> dflash_;
+  std::unique_ptr<core::Stream> dflash_stream_;
+  core::Arena dflash_arena_;
+  core::DeviceBuffer<uint16_t> dflash_feat_dev_;  // [64, feat_cols_] injection staging
+  core::PinnedBuffer<uint16_t> feat_stage_host_;  // [64, feat_cols_]
+  core::PinnedBuffer<uint16_t> tap_host_;         // [n_taps][tap_ring_][hidden]: the stages' tap rows by position % tap_ring_
+  int64_t feat_cols_ = 0, n_taps_ = 0, tap_ring_ = 0;
+  int64_t dflash_k_ = 0;
+  bool dflash_injection_ = true;
+  Qwen4MoeTapMode tap_mode_ = Qwen4MoeTapMode::kMix;
+  int64_t tap_min_pos_ = 0;  // RunChunk skips the taps of positions below this (a long prompt's rows older than the drafter's window)
+  std::vector<int32_t> last_drafts_;
+  DflashStats dflash_stats_;
 
   int64_t pos_ = 0;
   int64_t mtp_draft_k_ = 0;

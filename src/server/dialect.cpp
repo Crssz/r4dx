@@ -384,7 +384,7 @@ std::string CheckQwen4MoeFlags(const Qwen4MoeFlags& f) {
   if (f.mtp < 0 || f.mtp > mtp_cap) {
     add("--mtp " + std::to_string(f.mtp) + " (qwen4_moe supports --mtp in [0, " + std::to_string(mtp_cap) + "])");
   }
-  if (f.dflash) add("--dflash (there is no DFlash drafter for qwen4_moe)");
+  if (f.dflash && f.mtp > 0) add("--dflash together with --mtp (qwen4_moe runs one speculative method at a time)");
   if (f.vision_on) add("--vision on (qwen4_moe is text only)");
   if (f.images) add("--image (qwen4_moe is text only)");
   if (refused.empty()) return "";

@@ -634,8 +634,11 @@ Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qw
     c.layers_.push_back(load_layer("text.layers." + std::to_string(i) + ".", cfg.IsQsaLayer(i), cfg.IsPleLayer(i)));
   }
 
-  if (o.load_head) {
+  if (o.load_head || o.load_hc_final) {
     c.hc_final_ = load_hc("text.hc_final.", false);
+    c.has_hc_final_ = true;
+  }
+  if (o.load_head) {
     c.lm_head_ = L.Linear("lm_head", c.info_.head_layout, cfg.vocab_size, H, &fallbacks);
     c.has_head_ = true;
   }

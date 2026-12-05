@@ -1,4 +1,4 @@
-// Qwen4MoeTpModel: copy-adapted from qwen35moe_tp_model.cpp (no DFlash2 / MTP / vision yet).
+// Qwen4MoeTpModel: copy-adapted from qwen35moe_tp_model.cpp (DFlash2 and MTP wired up, exclusive of each other; no vision yet).
 #include "qwen4moe_tp_model.h"
 
 #include <hip/hip_runtime.h>
@@ -148,6 +148,9 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
     }
   }
   Qwen4MoeModelOptions g = MakeQwen4MoeModelOptions(opts);
+  // DFlash2 under TP: every rank loads the (small) drafter next to its shard and runs it redundantly on the replicated taps; the codebooks are read
+  // ONCE here, on the facade thread (CPU only), and shared.
+  if (!g.dflash_container.empty()) g.dflash_codebooks = DflashDraft::LoadHostCodebooks(g.dflash_container);
   if (g.mtp_draft_k > 7) {
     throw std::invalid_argument("Qwen4MoeTpModel::Load: --mtp must be <= 7 under tensor parallelism (got " +
                                 std::to_string(g.mtp_draft_k) + ")");
@@ -447,6 +450,7 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
   m->cached_position_ = 0;
   m->cached_fallback_rows_ = 0;
   m->mtp_enabled_ = (g.mtp_draft_k > 0);
+  m->dflash_enabled_ = !g.dflash_container.empty();
 
   if (tp.fault_rank >= 0) m->ArmFaultInjection(tp.fault_rank, tp.fault_at_allreduce, tp.fault_kind);
   m->state_ = State::kReady;
@@ -816,14 +820,34 @@ std::vector<int32_t> Qwen4MoeTpModel::DecodeStepMtpSampled(int32_t token_id, int
   rng = (*rngs)[0];
   return r[0];
 }
-std::vector<int32_t> Qwen4MoeTpModel::DecodeStepDflashGreedy(int32_t, int64_t, float, int64_t, int64_t*) {
-  throw std::runtime_error("Qwen4MoeTpModel: DFlash is not available for qwen4_moe");
+// Every rank runs the SAME round (identical drafts -- the drafter reads the replicated taps and merges its per-rank top-16 with the peer's in rank
+// order -- and the verify window's merged argmax rows), so the accepted tokens agree; RequireAllEqual says so.
+std::vector<int32_t> Qwen4MoeTpModel::DecodeStepDflashGreedy(int32_t token_id, int64_t k, float p_min, int64_t n_min,
+                                                             int64_t* walk_len_out) {
+  if (!dflash_enabled_) throw std::runtime_error("Qwen4MoeTpModel::DecodeStepDflashGreedy: no drafter is loaded (--dflash)");
+  auto walks = std::make_shared<std::vector<int64_t>>(ranks_.size(), 0);
+  std::vector<std::vector<int32_t>> r = RunCollective([token_id, k, p_min, n_min, walks](Qwen4MoeModel& m, int slot) {
+    return m.DecodeStepDflashGreedy(token_id, k, p_min, n_min, &(*walks)[static_cast<size_t>(slot)]);
+  });
+  RequireAllEqual(r, "DecodeStepDflashGreedy round");
+  RequireAllEqual(*walks, "DecodeStepDflashGreedy walk_len");
+  if (walk_len_out != nullptr) *walk_len_out = (*walks)[0];
+  return std::move(r[0]);
 }
-std::vector<int32_t> Qwen4MoeTpModel::DecodeStepDflashSampled(int32_t, int64_t, float, int64_t,
-                                                              const kernels::SampleParams&, std::mt19937_64&, int64_t*) {
-  throw std::runtime_error("Qwen4MoeTpModel: DFlash is not available for qwen4_moe");
+// A temperature > 0 round is one plain sampled step (no rejection-sampled DFlash2 round for this arch).
+std::vector<int32_t> Qwen4MoeTpModel::DecodeStepDflashSampled(int32_t token_id, int64_t k, float p_min, int64_t n_min,
+                                                              const kernels::SampleParams& params, std::mt19937_64& rng,
+                                                              int64_t* walk_len_out) {
+  if (params.temperature > 0.0f) {
+    if (walk_len_out != nullptr) *walk_len_out = 0;
+    return {DecodeStepSampled(token_id, params, rng)};
+  }
+  return DecodeStepDflashGreedy(token_id, k, p_min, n_min, walk_len_out);
 }
-void Qwen4MoeTpModel::SetDflashInjectionEnabled(bool) {}
+void Qwen4MoeTpModel::SetDflashInjectionEnabled(bool enabled) {
+  if (!dflash_enabled_) return;
+  RunAll([enabled](Qwen4MoeModel& m, int) { m.SetDflashInjectionEnabled(enabled); });
+}
 
 StepProfile Qwen4MoeTpModel::DecodeStepProfiled(int32_t) {
   RequireReady();

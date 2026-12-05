@@ -1,4 +1,5 @@
-// Qwen4MoeTpModel: copy-adapted from qwen35moe_tp_model.cpp (DFlash2 and MTP wired up, exclusive of each other; no vision yet).
+// Qwen4MoeTpModel: copy-adapted from qwen35moe_tp_model.cpp (DFlash2 and MTP wired up, exclusive of each other). Vision:
+// rank 0 owns the tower (docs/tp.md 8.3), the merged rows are host rows both ranks splice.
 #include "qwen4moe_tp_model.h"
 
 #include <hip/hip_runtime.h>
@@ -370,6 +371,7 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
            ro.shared_embed_host = shared_embed;
            ro.pre_inspected = &tp_info;
            ro.tp_expert_share = expert_share;
+           ro.vision_load_tower = s.rank == 0;  // one tower; host rows feed both ranks
            try {
              s.model = Qwen4MoeModel::Load(ro);
            } catch (...) {
@@ -451,6 +453,14 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
   m->cached_fallback_rows_ = 0;
   m->mtp_enabled_ = (g.mtp_draft_k > 0);
   m->dflash_enabled_ = !g.dflash_container.empty();
+  for (const auto& s : m->ranks_) {
+    if (s->rank != 0 || !s->model) continue;
+    m->vision_slot_ = s->index;
+    m->has_vision_ = s->model->HasVision();
+    m->image_token_id_ = s->model->ImageTokenId();
+    m->video_token_id_ = s->model->VideoTokenId();
+    m->vision_merge_ = s->model->VisionMergeSize();
+  }
 
   if (tp.fault_rank >= 0) m->ArmFaultInjection(tp.fault_rank, tp.fault_at_allreduce, tp.fault_kind);
   m->state_ = State::kReady;
@@ -784,17 +794,25 @@ void Qwen4MoeTpModel::RunCollectiveForTest(const std::function<void(Qwen4MoeMode
 
 // ---- unsupported features / profiling -----------------------------------------------------------
 
-void Qwen4MoeTpModel::EncodeImages(const float*, int64_t, const std::vector<vision::GridThw>&, ImageRows*,
-                                   vision::VisionEncodeStats*) {
-  throw std::runtime_error("Qwen4MoeTpModel: qwen4_moe is served text-only here (no vision tower yet)");
+void Qwen4MoeTpModel::EncodeImages(const float* pixel_values, int64_t total_patches, const std::vector<vision::GridThw>& grids,
+                                   ImageRows* out, vision::VisionEncodeStats* stats) {
+  if (!has_vision_) throw std::runtime_error("Qwen4MoeTpModel::EncodeImages: no vision tower is loaded (container without vision.*, or --vision off)");
+  // rank 0's worker owns the tower's device; the rows come back as host rows (docs/tp.md 8.3)
+  Run({vision_slot_},
+      [pixel_values, total_patches, &grids, out, stats](RankSlot& s) {
+        s.model->EncodeImages(pixel_values, total_patches, grids, &out->host, stats);
+      },
+      CmdKind::kPlain);
+  out->SetFilled(/*on_host=*/true, static_cast<int64_t>(out->host.size()) / global_config_.hidden_size);
 }
 
 std::vector<float> Qwen4MoeTpModel::PrefillMultimodal(const std::vector<int32_t>& token_ids,
                                                       const std::vector<ImageSpan>& images) {
-  if (!images.empty()) {
-    throw std::runtime_error("Qwen4MoeTpModel::PrefillMultimodal: qwen4_moe is served text-only here (image spans given)");
-  }
-  return Prefill(token_ids);
+  if (images.empty()) return Prefill(token_ids);
+  std::vector<std::vector<float>> r = RunCollective(
+      [ids = token_ids, images](Qwen4MoeModel& m, int) { return m.PrefillMultimodal(ids, images); });
+  RequireAllEqual(r, "PrefillMultimodal logits");
+  return std::move(r[0]);
 }
 
 std::vector<int32_t> Qwen4MoeTpModel::DecodeStepMtpGreedy(int32_t token_id, int64_t k) {

@@ -1916,15 +1916,13 @@ int RunConvert(const AppArgs& args) {
       throw std::runtime_error("qwen3_5_moe: quantization_config is present; only a bf16 checkpoint is converted");
     mshape = r4dx_convert::qwen35moe::ParseTextConfig(config);
   }
-  // qwen4_moe: text only in milestone 1, one scheme, one layout path. Refused before any shard is opened.
+  // qwen4_moe: one scheme, one layout path (vision.* as bf16 with --vision on). Refused before any shard is opened.
   r4dx_convert::qwen4moe::TextShape qshape;
   r4dx_convert::qwen4moe::NgramSidecar ngram;
   if (is_qwen4) {
     if (args.ngram_sidecar.empty())
       throw std::runtime_error("qwen4_moe needs --ngram-sidecar <file> (tools/reference/qwen4moe/ngram_sidecar.py "
                                "repack's output): the n-gram table is not stored in the container");
-    if (args.vision == 1)
-      throw std::runtime_error("--vision on: the qwen4_moe branch converts the text/MTP model only (vision.* is skipped)");
     if (!args.draft_vocab_ids.empty())
       throw std::runtime_error("--draft-vocab-ids is not supported for qwen4_moe yet");
     if (r4dx_convert::ParseRotationKind(args.rotate) != r4dx_convert::RotationKind::kNone)
@@ -3303,7 +3301,8 @@ int RunConvert(const AppArgs& args) {
         {"lm_head", "w4a16|bf16 (as requested by --layouts / --lm-head), untied"},
         {"mtp.*", do_mtp ? "converted (--mtp on): pre_fc norms, fc_embedding/fc_hidden, hc_final, mtp.layers.0.*"
                          : "not converted (--mtp off)"},
-        {"vision.*", "not converted (milestone 4)"},
+        {"vision.*", do_vision ? "bf16 (--vision on): model.visual.* as vision.*, as qwen3_5_moe (docs/qwen4moe-vision.md)"
+                                 : "not converted (--vision off)"},
         {"n-gram table", "not in this container: __metadata__.ngram_sidecar names the sidecar file"},
     };
   }
@@ -3454,11 +3453,13 @@ int RunConvert(const AppArgs& args) {
           {"types", gguf_source->SourceTypes()},
           {"note", "dequantized from llama.cpp qwen4exp GGUF types to bf16, llama.cpp's convert transforms inverted"}};
     }
-    metadata["r4dx_convert_run"]["skipped"] = do_mtp
-        ? nlohmann::json{"vision.* (model.visual.*): milestone 4",
-                         "n-gram table tensors (layers.*.ple.ple_embedding.*): live in the --ngram-sidecar file"}
-        : nlohmann::json{"vision.* (model.visual.*): milestone 4", "mtp.*: not converted (--mtp off)",
-                         "n-gram table tensors (layers.*.ple.ple_embedding.*): live in the --ngram-sidecar file"};
+    {
+      nlohmann::json skipped = nlohmann::json::array();
+      if (!do_vision) skipped.push_back("vision.* (model.visual.*): not converted (--vision off)");
+      if (!do_mtp) skipped.push_back("mtp.*: not converted (--mtp off)");
+      skipped.push_back("n-gram table tensors (layers.*.ple.ple_embedding.*): live in the --ngram-sidecar file");
+      metadata["r4dx_convert_run"]["skipped"] = skipped;
+    }
   }
   if (rot.Enabled()) {
     metadata["r4dx_convert_run"]["rotate"] = rot.KindName();

@@ -204,6 +204,10 @@ struct Qwen4MoeChunk {
   // stage reaches a PLE layer (once per PLE layer; it may block on the n-gram reader and must be idempotent). Required by
   // a stage that holds a PLE layer.
   std::function<const uint16_t*()> ple_rows;
+  // 3-axis rope positions of the rows (host int32 axis-major [3][rows]: t row, h row, w row), set once the conversation has
+  // an image (HF get_rope_index: image tokens on the grid, later text at index + delta). Null = first_pos + t on every axis.
+  // Only the QSA layers read it; KV slots, GDN and the block counts keep using first_pos + t.
+  const int32_t* rope_pos3 = nullptr;
   // Test hook (layer-isolated runs): >= 0 runs ONLY the layer with this global index over the loaded residual, leaving the
   // other layers' state untouched. -1 = every layer of the stage.
   int64_t only_layer = -1;
@@ -268,10 +272,12 @@ class Qwen4MoeStage {
   // ---- MTP self-speculation head (HasMtp(), last stage) -------------------------------------------------------------
   void SaveMtpSeed(int64_t row);
   void MtpTruncate(int64_t pos);
+  // rope3_host: host int32 axis-major [3][n], the rows' 3-axis rope positions (a conversation with images), or null =
+  // base_pos + t on every axis. MtpDraft's drafts rope at (their position + rope_delta) on every axis.
   void MtpPrimeKv(int64_t base_pos, int64_t h_row_offset, int64_t n, const uint16_t* emb_host, bool from_seed,
-                  int64_t staging_offset = 0);
+                  int64_t staging_offset = 0, const int32_t* rope3_host = nullptr);
   std::vector<int32_t> MtpDraft(int64_t base_pos, int64_t k, int32_t seed_token, const uint16_t* embed_table_host,
-                                int64_t vocab);
+                                int64_t vocab, int64_t rope_delta = 0);
   void SyncStream();
 
   // DFlash2 taps: `base` is a pinned host array [n_slots][tap_ring][hidden] bf16; every RunLayers writes the reduced tap row of

@@ -135,12 +135,23 @@ struct AudioPart {
   uint64_t content_hash = 0;
 };
 
+// One decoded video content part ({"type":"video_url","video_url":{"url":"data:video/mp4;base64,..."}}, docs/qwen4moe-vision.md):
+// ffmpeg-decoded, sampled and preprocessed (src/vision/video.h) into frame PAIRS, each an image-shaped piece (grid t == 1)
+// that the engine feeds like an image under the model's video placeholder id, after the pair's timestamp text.
+struct VideoPart {
+  std::vector<ImagePart> pairs;     // in time order; pairs[i].content_hash mixes the video's hash with i
+  std::vector<std::string> stamps;  // "<0.2 seconds>" per pair
+  uint64_t content_hash = 0;
+};
+
 struct ContentPart {
   bool is_image = false;
   bool is_audio = false;  // exclusive with is_image
-  std::string text;     // valid iff !is_image && !is_audio
+  bool is_video = false;  // exclusive with both
+  std::string text;     // valid iff no media flag
   ImagePart image;      // valid iff is_image
   AudioPart audio;      // valid iff is_audio
+  VideoPart video;      // valid iff is_video
 };
 
 struct ChatMessage {
@@ -159,7 +170,7 @@ struct ChatMessage {
   std::vector<ContentPart> content_parts;
   bool HasImages() const {
     for (const auto& p : content_parts) {
-      if (p.is_image) return true;
+      if (p.is_image || p.is_video) return true;
     }
     return false;
   }
@@ -240,6 +251,8 @@ inline constexpr size_t kMaxImagesPerRequest = 8;
 // any real photo/screenshot attachment and still small next to the request body size httplib
 // itself will buffer in memory regardless.
 inline constexpr size_t kMaxImageBase64Chars = 32 * 1024 * 1024;
+// Videos (docs/qwen4moe-vision.md): the base64 size of one clip (a video counts against kMaxImagesPerRequest).
+inline constexpr size_t kMaxVideoBase64Chars = 256 * 1024 * 1024;
 // Audio (docs/gemma4-audio.md): at most this many clips per request, and at most this many base64 characters per
 // clip (a 30 s stereo float32 WAV is 3.84 MB = 5.1 M chars; longer clips are refused by DURATION after decode,
 // the cap only bounds what is decoded at all).

@@ -42,9 +42,10 @@ class Qwen4MoeTpModel final : public TextModel, public TpDiagnostics {
   // ---- identity / capabilities: cached at load, legal in every state ------------------------------
   const ModelConfig& Config() const override { return global_config_; }
   const std::string& ModelId() const override { return model_id_; }
-  int64_t ImageTokenId() const override { return -1; }
-  int64_t VisionMergeSize() const override { return 2; }
-  bool HasVision() const override { return false; }
+  int64_t ImageTokenId() const override { return image_token_id_; }
+  int64_t VisionMergeSize() const override { return vision_merge_; }
+  bool HasVision() const override { return has_vision_; }
+  int64_t VideoTokenId() const override { return has_vision_ ? video_token_id_ : -1; }
   bool MtpEnabled() const override { return mtp_enabled_; }
   bool MtpUsingReducedVocabDraft() const override { return false; }
   bool DflashEnabled() const override { return dflash_enabled_; }
@@ -219,6 +220,11 @@ class Qwen4MoeTpModel final : public TextModel, public TpDiagnostics {
   int64_t cached_position_ = 0;
   int64_t cached_fallback_rows_ = 0;
   bool mtp_enabled_ = false;
+  bool has_vision_ = false;  // rank 0 loaded the tower
+  int vision_slot_ = 0;
+  int64_t image_token_id_ = -1;
+  int64_t video_token_id_ = -1;
+  int64_t vision_merge_ = 2;
   bool dflash_enabled_ = false;
   mutable std::vector<VramReport> cached_vram_;
 };

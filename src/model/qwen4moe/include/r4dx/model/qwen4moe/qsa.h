@@ -44,6 +44,10 @@ struct QsaDims {
   int compress_ratio = 4;    // tokens per block
   int budget = 2048;         // selected tokens (indexer_budget); top budget / compress_ratio blocks
   int max_ctx = 262144;      // positions the layer can hold; raw / block key buffers are sized from it
+  // Interleaved 3-axis mrope (rope_parameters.mrope_section[1] / [2], mrope_interleaved): which rotation pairs take the H /
+  // W position of an image token (qsa_device.h MropeAxisPos). Text rows rope identically whatever these are.
+  int mrope_sec_h = 0;
+  int mrope_sec_w = 0;
 };
 
 // Device pointers of the layer's weights (bf16 raw checkpoint norm weights, fp32 descales).
@@ -92,8 +96,11 @@ class QsaLayerCore {
   // positions[t] == first_pos + t (used by the kernels for rope, cache slots and the per-query block counts).
   // kv: this layer's cache (kv_heads, head_dim, block_size 16, capacity >= first_pos + T). Throws
   // std::runtime_error / std::out_of_range on a violated precondition or a failed launch.
+  // rope3: device int32 [T][3], the (t, h, w) rope position of each row (images: HF get_rope_index), or null = positions[t]
+  // on every axis (text). Every row's rope position is also kept per cache slot (the block keys rope at their first slot's).
   uint16_t* Forward(hipStream_t stream, core::Arena& arena, const QsaInputs& in, const QsaWeights& w,
-                    attention::PagedKvCache& kv, int first_pos, int T, const int32_t* positions);
+                    attention::PagedKvCache& kv, int first_pos, int T, const int32_t* positions,
+                    const int32_t* rope3 = nullptr);
 
   // ---- diagnostics / tests ----
   // Selection of the LAST Forward, rows = chunk rows: sel_tokens [kMaxChunk, SelectStride()] int32 (ascending
@@ -128,6 +135,7 @@ class QsaLayerCore {
   core::DeviceBuffer<float> inv_freq_;
   core::DeviceBuffer<uint16_t> raw_keys_;
   core::DeviceBuffer<uint16_t> block_keys_;
+  core::DeviceBuffer<int32_t> rope_table_;  // [max_ctx][3]
   core::DeviceBuffer<float> scores_;
   core::DeviceBuffer<int32_t> sel_tokens_;
   core::DeviceBuffer<int32_t> sel_count_;

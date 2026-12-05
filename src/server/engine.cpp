@@ -432,14 +432,32 @@ void Engine::RunRequest(PendingRequest& req, r4dx::model::TextModel* port) {
       // ExpandImagePlaceholders preserves input order 1:1 into its returned spans.
       std::vector<r4dx::vision::ImagePlaceholderSpan> placeholders_in;
       std::vector<const ImagePart*> image_ptrs;
+      // Videos (docs/qwen4moe-vision.md): every frame pair is an image-shaped span, in order, under the video placeholder id;
+      // video_ptrs keeps the videos for the per-pair timestamp expansion after the template.
+      std::vector<const VideoPart*> video_ptrs;
       for (const auto& m : req.messages) {
         for (const auto& part : m.content_parts) {
+          if (part.is_video) {
+            video_ptrs.push_back(&part.video);
+            for (const ImagePart& pair : part.video.pairs) {
+              r4dx::vision::ImagePlaceholderSpan sp;
+              sp.grid = pair.grid;
+              placeholders_in.push_back(sp);
+              image_ptrs.push_back(&pair);
+            }
+            continue;
+          }
           if (!part.is_image) continue;
           r4dx::vision::ImagePlaceholderSpan sp;
           sp.grid = part.image.grid;
           placeholders_in.push_back(sp);
           image_ptrs.push_back(&part.image);
         }
+      }
+      if (!video_ptrs.empty() && model->VideoTokenId() < 0) {
+        note_error(400);
+        req.sink->OnError(400, "this model/container takes no video input (a video_url part was sent)");
+        return;
       }
       if (rec != nullptr) rec->image_count = static_cast<int64_t>(placeholders_in.size());
       if (!placeholders_in.empty() && !model->HasVision()) {
@@ -507,6 +525,7 @@ void Engine::RunRequest(PendingRequest& req, r4dx::model::TextModel* port) {
           r4dx::ChatJson content = r4dx::ChatJson::array();
           for (const auto& part : m.content_parts) {
             content.push_back(part.is_image   ? r4dx::ChatJson{{"type", "image"}}
+                              : part.is_video ? r4dx::ChatJson{{"type", "video"}}
                               : part.is_audio ? r4dx::ChatJson{{"type", r4dx::audio::kAudioTemplatePartType}}
                                               : r4dx::ChatJson{{"type", "text"}, {"text", part.text}});
           }
@@ -639,6 +658,45 @@ void Engine::RunRequest(PendingRequest& req, r4dx::model::TextModel* port) {
       // where each run landed -- `full_tokens_i32` becomes the EXPANDED sequence from here on, and
       // `image_keys`/`pending_image_spans` feed the prefix-reuse decision just below. Untouched
       // (an empty vector, a no-op) for every text-only request, exactly the pre-vision behavior.
+      if (!video_ptrs.empty()) {
+        // Qwen4VLProcessor.replace_video_token: the template's ONE <|video_pad|> per video becomes, per frame pair,
+        // "<t seconds>" <|vision_start|> <|video_pad|> <|vision_end|> (the outer vision_start / vision_end stay). One pad per
+        // pair here; ExpandImagePlaceholders below widens each to the pair's merged token count.
+        const int32_t vid = static_cast<int32_t>(model->VideoTokenId());
+        const auto special = [&](const char* s) {
+          const auto v = tok_->encode(s, /*parse_special=*/true);
+          if (v.size() != 1) throw std::runtime_error(std::string("tokenizer has no single token for ") + s);
+          return static_cast<int32_t>(v[0]);
+        };
+        const int32_t vs = special("<|vision_start|>"), ve = special("<|vision_end|>");
+        std::vector<int32_t> out;
+        out.reserve(full_tokens_i32.size());
+        size_t next_video = 0;
+        for (const int32_t id : full_tokens_i32) {
+          if (id != vid) {
+            out.push_back(id);
+            continue;
+          }
+          if (next_video >= video_ptrs.size()) {
+            note_error(400);
+            req.sink->OnError(400, "the rendered prompt has more video placeholders than videos were sent");
+            return;
+          }
+          const VideoPart& v = *video_ptrs[next_video++];
+          for (size_t p = 0; p < v.pairs.size(); ++p) {
+            for (const auto t : tok_->encode(v.stamps[p], /*parse_special=*/false)) out.push_back(static_cast<int32_t>(t));
+            out.push_back(vs);
+            out.push_back(vid);
+            out.push_back(ve);
+          }
+        }
+        if (next_video != video_ptrs.size()) {
+          note_error(400);
+          req.sink->OnError(400, "the rendered prompt has fewer video placeholders than videos were sent");
+          return;
+        }
+        full_tokens_i32 = std::move(out);
+      }
       if (!placeholders_in.empty()) {
         const int32_t image_token_id = static_cast<int32_t>(model->ImageTokenId());
         const int merge_size = static_cast<int>(model->VisionMergeSize());
@@ -649,7 +707,8 @@ void Engine::RunRequest(PendingRequest& req, r4dx::model::TextModel* port) {
           expanded = r4dx::vision::ExpandImagePlaceholders(full_tokens_i32, image_token_id, placeholders_in,
                                                             merge_size,
                                                             static_cast<int32_t>(model->ImageBoiTokenId()),
-                                                            static_cast<int32_t>(model->ImageEoiTokenId()));
+                                                            static_cast<int32_t>(model->ImageEoiTokenId()),
+                                                            static_cast<int32_t>(model->VideoTokenId()));
         } catch (const std::exception& e) {
           note_error(400);
           req.sink->OnError(400,

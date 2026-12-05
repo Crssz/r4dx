@@ -1,9 +1,8 @@
 // r4dx::model::Qwen4MoeLocalTextModel -- the TextModel of a qwen4_moe container (docs/qwen4moe-plan.md 4.1, 4.11 item 4,
 // task M1-16): one Qwen4MoeModel, which itself drives its one or two stages (devices) on the calling thread, every method a
-// forward to the Qwen4MoeModel method of the same name. Vision and audio are not supported for this model
-// (vision is a later milestone; MTP and the DFlash2 drafter are wired up, exclusive of each other): the model options refuse them by name at
-// load, their methods throw std::runtime_error naming the feature, and MtpEnabled() / HasVision() / DflashEnabled()
-// are false. TpWorld() is 1: the two cards are a layer split inside the model, not tensor parallelism.
+// forward to the Qwen4MoeModel method of the same name. Images and video frames are supported when the container carries
+// the tower (vision.*, r4dx-convert --vision on; docs/qwen4moe-vision.md). Audio is not. MTP and the DFlash2 drafter are
+// wired up, exclusive of each other. TpWorld() is 1: the two cards are a layer split inside the model, not tensor parallelism.
 // LoadQwen4MoeTextModel (declared in text_model.h) is the qwen4_moe branch of LoadTextModel.
 #pragma once
 
@@ -29,9 +28,10 @@ class Qwen4MoeLocalTextModel final : public TextModel {
 
   const ModelConfig& Config() const override { return m_->GenericConfig(); }
   const std::string& ModelId() const override { return m_->ModelId(); }
-  int64_t ImageTokenId() const override { return -1; }
-  int64_t VisionMergeSize() const override { return 2; }  // the default of a model without a vision tower
-  bool HasVision() const override { return false; }
+  int64_t ImageTokenId() const override { return m_->ImageTokenId(); }
+  int64_t VisionMergeSize() const override { return m_->VisionMergeSize(); }  // 2 without a vision tower
+  bool HasVision() const override { return m_->HasVision(); }
+  int64_t VideoTokenId() const override { return m_->HasVision() ? m_->VideoTokenId() : -1; }
   bool MtpEnabled() const override { return m_->MtpEnabled(); }
   bool MtpUsingReducedVocabDraft() const override { return false; }
   bool DflashEnabled() const override { return m_->DflashEnabled(); }

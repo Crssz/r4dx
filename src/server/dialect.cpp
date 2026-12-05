@@ -385,8 +385,7 @@ std::string CheckQwen4MoeFlags(const Qwen4MoeFlags& f) {
     add("--mtp " + std::to_string(f.mtp) + " (qwen4_moe supports --mtp in [0, " + std::to_string(mtp_cap) + "])");
   }
   if (f.dflash && f.mtp > 0) add("--dflash together with --mtp (qwen4_moe runs one speculative method at a time)");
-  if (f.vision_on) add("--vision on (qwen4_moe is text only)");
-  if (f.images) add("--image (qwen4_moe is text only)");
+  // --vision on / --image: supported (docs/qwen4moe-vision.md); the model refuses --vision on without a tower
   if (refused.empty()) return "";
   return "qwen4_moe does not support: " + refused;
 }

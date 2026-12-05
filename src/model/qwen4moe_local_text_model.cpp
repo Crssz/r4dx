@@ -21,15 +21,17 @@ void Qwen4MoeLocalTextModel::SetDflashInjectionEnabled(bool enabled) {
   m_->SetDflashInjectionEnabled(enabled);
 }
 
-void Qwen4MoeLocalTextModel::EncodeImages(const float*, int64_t, const std::vector<vision::GridThw>&, ImageRows*,
-                                          vision::VisionEncodeStats*) {
-  Unsupported("vision", "the Qwen3-VL tower is milestone 4");
+void Qwen4MoeLocalTextModel::EncodeImages(const float* pixel_values, int64_t total_patches,
+                                          const std::vector<vision::GridThw>& grids, ImageRows* out,
+                                          vision::VisionEncodeStats* stats) {
+  // host rows: the qwen4_moe embedding path is a host gather (Qwen4MoeModel::SpliceImageRows)
+  m_->EncodeImages(pixel_values, total_patches, grids, &out->host, stats);
+  out->SetFilled(/*on_host=*/true, static_cast<int64_t>(out->host.size()) / m_->Config().hidden_size);
 }
 
 std::vector<float> Qwen4MoeLocalTextModel::PrefillMultimodal(const std::vector<int32_t>& token_ids,
                                                              const std::vector<ImageSpan>& images) {
-  if (!images.empty()) Unsupported("vision", "the Qwen3-VL tower is milestone 4");
-  return m_->Prefill(token_ids);  // no images: a plain Prefill
+  return m_->PrefillMultimodal(token_ids, images);  // no images: a plain Prefill (through the conversation's mrope delta)
 }
 
 std::vector<int32_t> Qwen4MoeLocalTextModel::DecodeStepMtpGreedy(int32_t token_id, int64_t k) {
@@ -72,10 +74,6 @@ Qwen4MoeModelOptions MakeQwen4MoeModelOptions(const ModelOptions& opts) {
   if (!opts.dflash_container.empty() && opts.mtp_draft_k > 0) {
     throw std::invalid_argument("LoadTextModel: --dflash and --mtp are exclusive for qwen4_moe");
   }
-  if (opts.vision == ModelOptions::VisionMode::kOn) {
-    throw std::invalid_argument("LoadTextModel: --vision on is not available for qwen4_moe (the Qwen3-VL tower is milestone 4); "
-                                "use --vision off or auto");
-  }
   if (opts.layer_limit >= 0) {
     throw std::invalid_argument("LoadTextModel: layer_limit is not supported for qwen4_moe (the container is loaded whole)");
   }
@@ -94,6 +92,8 @@ Qwen4MoeModelOptions MakeQwen4MoeModelOptions(const ModelOptions& opts) {
   o.spec_window = opts.mtp_draft_k > 0 ? opts.mtp_draft_k + 1 : 1;
   o.dflash_container = opts.dflash_container;
   o.dflash_draft_k = opts.dflash_draft_k;
+  // --vision auto|on|off (docs/qwen4moe-vision.md)
+  o.vision = opts.vision == ModelOptions::VisionMode::kOn ? 1 : opts.vision == ModelOptions::VisionMode::kOff ? 0 : -1;
   // devices / split: Qwen4MoeModel::Load reads R4DX_Q4_DEVICES / R4DX_Q4_SPLIT (ModelOptions has no field for them)
   return o;
 }

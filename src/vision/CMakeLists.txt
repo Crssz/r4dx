@@ -15,6 +15,7 @@ add_library(r4dx_vision STATIC
   inkling2_vision.cpp
   position_ids.cpp
   vision_index.cpp
+  video.cpp
 )
 target_include_directories(r4dx_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(r4dx_vision PRIVATE ${CMAKE_SOURCE_DIR}/third_party)

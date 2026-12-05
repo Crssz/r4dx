@@ -620,7 +620,17 @@ struct Qwen4MoeStage::Impl {
 
   void RunGdn(LayerRt& L, const Qwen4MoeChunk& c);
   // `row0`: the rows [row0, row0 + T) of x / blk (RunQsa's pieces of a long chunk); 0 for the MTP layer.
-  void RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, const int32_t* pos_dev, bool run_o_proj, int64_t row0 = 0);
+  void RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, const int32_t* pos_dev, const int32_t* rope_dev, bool run_o_proj,
+                int64_t row0 = 0);
+  // The chunk's rope rows on the device, int32 [rows][3] right after its positions (RunLayers uploads both in one copy).
+  const int32_t* rope_dev = nullptr;
+  // Fills host [n] positions + [n][3] rope rows at dst (rope3: host axis-major [3][n] or null = base + t on every axis).
+  static void FillPosRope(int32_t* dst, int64_t base, int64_t n, const int32_t* rope3) {
+    for (int64_t t = 0; t < n; ++t) {
+      dst[t] = static_cast<int32_t>(base + t);
+      for (int a = 0; a < 3; ++a) dst[n + 3 * t + a] = rope3 ? rope3[a * n + t] : static_cast<int32_t>(base + t);
+    }
+  }
   void RunQsa(LayerRt& L, const Qwen4MoeChunk& c);
   void RunMoe(LayerRt& L, const Qwen4MoeChunk& c);
   // --tp 2 prefill with the all-reduce overlapped (RunLayersOverlap): the chunk's rows run as two halves, block by block,
@@ -792,6 +802,10 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
   qd.budget = static_cast<int>(cfg.indexer_budget);
   qd.max_ctx = static_cast<int>(options.max_ctx);
   if (cfg.indexer_kv_heads != 1) Fail("the indexer has exactly one key head");
+  if (cfg.mrope_interleaved && cfg.mrope_section.size() == 3) {  // image rows (3-axis rope); text ropes the same either way
+    qd.mrope_sec_h = static_cast<int>(cfg.mrope_section[1]);
+    qd.mrope_sec_w = static_cast<int>(cfg.mrope_section[2]);
+  }
 
   const int64_t q_width = cfg.num_attention_heads * cfg.head_dim;
   const int64_t kv_width = cfg.num_key_value_heads * cfg.head_dim;
@@ -1022,8 +1036,8 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     m.mtp_h = core::DeviceBuffer<uint16_t>(static_cast<size_t>(R * m.wide));
     m.mtp_emb_in = core::DeviceBuffer<uint16_t>(static_cast<size_t>(R * m.hidden));
     m.mtp_emb_host = core::PinnedBuffer<uint16_t>(static_cast<size_t>(R * m.hidden));
-    m.mtp_pos_dev = core::DeviceBuffer<int32_t>(static_cast<size_t>(R));
-    m.mtp_pos_host = core::PinnedBuffer<int32_t>(static_cast<size_t>(R));
+    m.mtp_pos_dev = core::DeviceBuffer<int32_t>(static_cast<size_t>(4 * R));  // [n] positions + [n][3] rope rows
+    m.mtp_pos_host = core::PinnedBuffer<int32_t>(static_cast<size_t>(4 * R));
     m.mtp_logits_bf16 = core::DeviceBuffer<uint16_t>(static_cast<size_t>(m.vocab_local));
     bump(2 * Padded(static_cast<size_t>(R * m.hidden) * 2) + 2 * Padded(static_cast<size_t>(R * m.wide) * 2));
     bump(m.mtp_hc_final->ArenaBytes(R));
@@ -1070,8 +1084,8 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
   }
   if (m.has_ple) m.ple_emb = core::DeviceBuffer<uint16_t>(static_cast<size_t>(R * ple_dim));
   if (m.has_qsa) {
-    m.positions = core::DeviceBuffer<int32_t>(static_cast<size_t>(R));
-    m.positions_host = core::PinnedBuffer<int32_t>(static_cast<size_t>(R));
+    m.positions = core::DeviceBuffer<int32_t>(static_cast<size_t>(4 * R));  // [T] positions + [T][3] rope rows
+    m.positions_host = core::PinnedBuffer<int32_t>(static_cast<size_t>(4 * R));
   }
   // Grouped decode MoE buffers (M=1, zero CPU-GPU sync); only when some layer takes the grouped path
   const bool any_grouped =
@@ -1297,8 +1311,8 @@ static int64_t WideRowsFor(int64_t T) {
   return (T > 64 && !legacy) ? 1024 : 0;
 }
 
-void Qwen4MoeStage::Impl::RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, const int32_t* pos_dev, bool run_o_proj,
-                                   int64_t row0) {
+void Qwen4MoeStage::Impl::RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, const int32_t* pos_dev,
+                                   const int32_t* rope_dev, bool run_o_proj, int64_t row0) {
   const hipStream_t s = stream.get();
   ScopedW4a16WideRows wide_rows(WideRowsFor(T));
   const uint16_t* x_in = x.data() + row0 * hidden;
@@ -1321,7 +1335,7 @@ void Qwen4MoeStage::Impl::RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, con
   in.v = v;
   in.idxqk = idxqk;
   uint16_t* attn = L.qsa_core->Forward(s, arena, in, L.qsa_w, *L.kv, static_cast<int>(first_pos),
-                                       static_cast<int>(T), pos_dev);
+                                       static_cast<int>(T), pos_dev, rope_dev);
   if (run_o_proj) {
     CapBf16(L.index, "attn_pre_o", attn, T, q_width, first_pos);
     if (capture) {
@@ -1344,7 +1358,7 @@ void Qwen4MoeStage::Impl::RunQsa(LayerRt& L, const Qwen4MoeChunk& c) {
   for (int64_t r0 = 0; r0 < c.rows; r0 += kPiece) {
     if (r0 > 0) arena.Reset();
     const int64_t n = std::min<int64_t>(kPiece, c.rows - r0);
-    RunQsaOn(L, c.first_pos + r0, n, positions.data() + r0, /*run_o_proj=*/true, r0);
+    RunQsaOn(L, c.first_pos + r0, n, positions.data() + r0, rope_dev + 3 * r0, /*run_o_proj=*/true, r0);
   }
 }
 
@@ -1884,7 +1898,7 @@ void Qwen4MoeStage::Impl::RunLayersOverlap(const Qwen4MoeChunk& c, bool bounded,
           for (int64_t p = 0; p < n; p += kPiece) {
             if (p > 0) arena.Reset();
             RunQsaOn(L, c.first_pos + r0 + p, std::min<int64_t>(kPiece, n - p), positions.data() + r0 + p,
-                     /*run_o_proj=*/true, r0 + p);
+                     rope_dev + 3 * (r0 + p), /*run_o_proj=*/true, r0 + p);
           }
         }
         PfMark("qsa");
@@ -1944,8 +1958,9 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
   m.PfMark("start");
   qwen4moe::HcMarkHook() = m.pf_active ? std::function<void(const char*)>([&m](const char* p) { m.PfMark(p); }) : nullptr;
   if (m.has_qsa) {
-    for (int64_t t = 0; t < T; ++t) m.positions_host[static_cast<size_t>(t)] = static_cast<int32_t>(c.first_pos + t);
-    R4DX_HIP_CHECK(hipMemcpyAsync(m.positions.data(), m.positions_host.data(), static_cast<size_t>(T) * 4,
+    Impl::FillPosRope(m.positions_host.data(), c.first_pos, T, c.rope_pos3);
+    m.rope_dev = m.positions.data() + T;
+    R4DX_HIP_CHECK(hipMemcpyAsync(m.positions.data(), m.positions_host.data(), static_cast<size_t>(4 * T) * 4,
                                   hipMemcpyHostToDevice, s));
   }
 
@@ -2499,7 +2514,7 @@ void Qwen4MoeStage::MtpTruncate(int64_t pos) {
 }
 
 void Qwen4MoeStage::MtpPrimeKv(int64_t base_pos, int64_t h_row_offset, int64_t n, const uint16_t* emb_host,
-                               bool from_seed, int64_t staging_offset) {
+                               bool from_seed, int64_t staging_offset, const int32_t* rope3_host) {
   Impl& m = *impl_;
   Qwen4MoeDeviceScope dev(m.device);
   if (!m.mtp_layer) Fail("MtpPrimeKv: no MTP head");
@@ -2513,9 +2528,10 @@ void Qwen4MoeStage::MtpPrimeKv(int64_t base_pos, int64_t h_row_offset, int64_t n
   std::copy_n(emb_host, static_cast<size_t>(n * m.hidden), m.mtp_emb_host.data() + staging_offset * m.hidden);
   R4DX_HIP_CHECK(hipMemcpyAsync(m.mtp_emb_in.data(), m.mtp_emb_host.data() + staging_offset * m.hidden,
                                 static_cast<size_t>(n * m.hidden) * 2, hipMemcpyHostToDevice, s));
-  for (int64_t t = 0; t < n; ++t) m.mtp_pos_host[static_cast<size_t>(staging_offset + t)] = static_cast<int32_t>(base_pos + t);
-  R4DX_HIP_CHECK(hipMemcpyAsync(m.mtp_pos_dev.data(), m.mtp_pos_host.data() + staging_offset,
-                                static_cast<size_t>(n) * sizeof(int32_t), hipMemcpyHostToDevice, s));
+  int32_t* pos_host = m.mtp_pos_host.data() + 4 * staging_offset;  // [n] positions + [n][3] rope rows
+  Impl::FillPosRope(pos_host, base_pos, n, rope3_host);
+  R4DX_HIP_CHECK(hipMemcpyAsync(m.mtp_pos_dev.data(), pos_host, static_cast<size_t>(4 * n) * sizeof(int32_t),
+                                hipMemcpyHostToDevice, s));
   m.arena.Reset();
   const uint16_t* h_in = from_seed ? m.mtp_seed.data() : (m.h.data() + h_row_offset * m.wide);
   m.RunMtpFuse(h_in, m.mtp_emb_in.data(), m.mtp_h.data(), n);
@@ -2526,13 +2542,14 @@ void Qwen4MoeStage::MtpPrimeKv(int64_t base_pos, int64_t h_row_offset, int64_t n
   for (int64_t r0 = 0; r0 < n; r0 += kPiece) {
     if (r0 > 0) m.arena.Reset();
     const int64_t piece = std::min<int64_t>(kPiece, n - r0);
-    m.RunQsaOn(*m.mtp_layer, base_pos + r0, piece, m.mtp_pos_dev.data() + r0, /*run_o_proj=*/false, r0);
+    m.RunQsaOn(*m.mtp_layer, base_pos + r0, piece, m.mtp_pos_dev.data() + r0, m.mtp_pos_dev.data() + n + 3 * r0,
+               /*run_o_proj=*/false, r0);
   }
   m.arena.Reset();
 }
 
 std::vector<int32_t> Qwen4MoeStage::MtpDraft(int64_t base_pos, int64_t k, int32_t seed_token,
-                                             const uint16_t* embed_table_host, int64_t vocab) {
+                                             const uint16_t* embed_table_host, int64_t vocab, int64_t rope_delta) {
   Impl& m = *impl_;
   Qwen4MoeDeviceScope dev(m.device);
   if (!m.mtp_layer) Fail("MtpDraft: no MTP head");
@@ -2551,7 +2568,8 @@ std::vector<int32_t> Qwen4MoeStage::MtpDraft(int64_t base_pos, int64_t k, int32_
     R4DX_HIP_CHECK(hipMemcpyAsync(m.mtp_emb_in.data(), m.mtp_emb_host.data(), static_cast<size_t>(m.hidden) * 2,
                                   hipMemcpyHostToDevice, s));
     m.mtp_pos_host[0] = static_cast<int32_t>(base_pos + step);
-    R4DX_HIP_CHECK(hipMemcpyAsync(m.mtp_pos_dev.data(), m.mtp_pos_host.data(), sizeof(int32_t),
+    for (int a = 1; a <= 3; ++a) m.mtp_pos_host[a] = static_cast<int32_t>(base_pos + step + rope_delta);
+    R4DX_HIP_CHECK(hipMemcpyAsync(m.mtp_pos_dev.data(), m.mtp_pos_host.data(), 4 * sizeof(int32_t),
                                   hipMemcpyHostToDevice, s));
 
     m.arena.Reset();
@@ -2560,7 +2578,7 @@ std::vector<int32_t> Qwen4MoeStage::MtpDraft(int64_t base_pos, int64_t k, int32_
 
     m.mtp_layer->hc_attn->Prep(s, m.arena, m.mtp_h.data(), 1, m.x.data(), m.inj.data());
     m.arena.Reset();
-    m.RunQsaOn(*m.mtp_layer, base_pos + step, 1, m.mtp_pos_dev.data(), /*run_o_proj=*/true);
+    m.RunQsaOn(*m.mtp_layer, base_pos + step, 1, m.mtp_pos_dev.data(), m.mtp_pos_dev.data() + 1, /*run_o_proj=*/true);
 
     ++m.mtp_draft_steps_seen;
     const uint32_t fuse_mask = qwen4moe::FuseMask();

@@ -1,4 +1,4 @@
-#include "qwen4moe_model.h"
+﻿#include "qwen4moe_model.h"
 
 #include <hip/hip_runtime.h>
 
@@ -16,6 +16,8 @@
 #include <utility>
 
 #include "async_uploader.h"
+#include "container_load_util.h"
+#include "position_ids.h"  // src/vision: BuildMropePositionIds
 #include "r4dx/core/device_buffer.hpp"
 #include "r4dx/core/error.hpp"
 #include "r4dx/kernels/summary_sampler.hpp"
@@ -500,6 +502,36 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     }
   }
   if (const char* e = std::getenv("R4DX_Q4_PREFILL_PIPELINE"); e != nullptr && std::string(e) == "0") m.pipeline_on_ = false;
+  // ---- the vision tower (docs/qwen4moe-vision.md): Qwen3.5's tower, rows spliced on the host ---------------------------
+  {
+    const nlohmann::json md = container_util::ReadMetadata(options.container_path);
+    const nlohmann::json& mc = md.at("model_config");
+    if (mc.contains("vision_config") && mc.contains("image_token_id")) {
+      m.image_token_id_ = mc.at("image_token_id").get<int64_t>();
+      if (mc.contains("video_token_id")) m.video_token_id_ = mc.at("video_token_id").get<int64_t>();
+    }
+    const bool has = m.image_token_id_ >= 0 && Qwen35MoeVision::ContainerHasVision(options.container_path);
+    if (options.vision > 0 && !has) {
+      Fail("--vision on, but " + options.container_path + " carries no vision.* tensors (convert with r4dx-convert --vision on)");
+    }
+    m.vision_rows_ok_ = has && options.vision != 0;
+    if (m.vision_rows_ok_ && options.vision_load_tower) {
+      int vdev = options.vision_device;
+      if (vdev < 0) {
+        if (const char* e = std::getenv("R4DX_Q4_VISION_DEVICE"); e != nullptr && *e != '\0') {
+          vdev = std::atoi(e);
+        } else {
+          vdev = m.stages_.back()->Device();
+        }
+      }
+      if (vdev < 0 || vdev >= visible) Fail("vision device " + std::to_string(vdev) + " is not visible");
+      m.vision_ = Qwen35MoeVision::Load(options.container_path, vdev, cfg.hidden_size);
+      std::fprintf(stderr, "[r4dx::model::Qwen4MoeModel] vision tower on device %d, %.3f GiB weights (image %lld, video %lld, merge %lld)\n",
+                   vdev, static_cast<double>(m.vision_->WeightBytes()) / (1024.0 * 1024.0 * 1024.0),
+                   static_cast<long long>(m.image_token_id_), static_cast<long long>(m.video_token_id_),
+                   static_cast<long long>(m.vision_->MergeSize()));
+    }
+  }
   // ---- the DFlash2 drafter ----------------------------------------------------------------------------------------
   if (dc) {
     const int64_t hidden = cfg.hidden_size;
@@ -776,6 +808,7 @@ void Qwen4MoeModel::RunChunk(const int32_t* tokens, int64_t rows, bool is_prefil
   const auto t_start = Clock::now();
   const int64_t hidden = cfg_.hidden_size;
   PrepChunkHost(tokens, rows, iso == nullptr ? embed_rows_host_[0].data() : nullptr);
+  if (iso == nullptr && !mrope_block_images_.empty()) SpliceImageRows(pos_, rows, embed_rows_host_[0].data());
   last_.embed_ms += MsSince(t_start);
 
   Qwen4MoeChunk chunk;
@@ -787,6 +820,7 @@ void Qwen4MoeModel::RunChunk(const int32_t* tokens, int64_t rows, bool is_prefil
   chunk.tap_row_lo = std::clamp<int64_t>(tap_min_pos_ - pos_, 0, rows);
   chunk.ple_rows = [this]() { return WaitNgramRows(); };
   if (iso != nullptr) chunk.only_layer = iso->layer;
+  if (iso == nullptr) chunk.rope_pos3 = ChunkRope(pos_, rows, 0);
 
   // Both stages are driven in sequence on this thread; each Qwen4MoeStage method sets its own device scope. Stage s > 0
   // takes the residual stage s-1 left in pinned host memory.
@@ -824,11 +858,18 @@ void Qwen4MoeModel::RunChunk(const int32_t* tokens, int64_t rows, bool is_prefil
 
   if (iso == nullptr && !verify && MtpEnabled()) {
     Qwen4MoeStage& last = *stages_.back();
+    std::vector<int32_t> r_seed, r_rest;  // the primed rows' rope rows (images)
+    if (mrope_active_) {
+      if (pos_ > 0) RopeRowsHost(pos_ - 1, 1, &r_seed);
+      if (rows > 1) RopeRowsHost(pos_, rows - 1, &r_rest);
+    }
     if (pos_ > 0) {
-      last.MtpPrimeKv(pos_ - 1, 0, 1, embed_rows_host_[0].data(), /*from_seed=*/true, /*staging_offset=*/0);
+      last.MtpPrimeKv(pos_ - 1, 0, 1, embed_rows_host_[0].data(), /*from_seed=*/true, /*staging_offset=*/0,
+                      r_seed.empty() ? nullptr : r_seed.data());
     }
     if (rows > 1) {
-      last.MtpPrimeKv(pos_, 0, rows - 1, embed_rows_host_[0].data() + hidden, /*from_seed=*/false, /*staging_offset=*/1);
+      last.MtpPrimeKv(pos_, 0, rows - 1, embed_rows_host_[0].data() + hidden, /*from_seed=*/false, /*staging_offset=*/1,
+                      r_rest.empty() ? nullptr : r_rest.data());
     }
     last.SaveMtpSeed(rows - 1);
     if (head == nullptr) last.SyncStream();
@@ -1074,7 +1115,9 @@ std::vector<float> Qwen4MoeModel::PrefillPipelined(const std::vector<int32_t>& t
       // ---- stage 0, this thread ----
       const auto t_start = Clock::now();
       PrepChunkHost(token_ids.data() + off, n, embed_rows_host_[b].data());
+      if (!mrope_block_images_.empty()) SpliceImageRows(pos_, n, embed_rows_host_[b].data());
       Qwen4MoeChunk chunk;
+      chunk.rope_pos3 = ChunkRope(pos_, n, b);  // scratch b: chunk k + 2 reuses it only after job k ended
       chunk.rows = n;
       chunk.first_pos = pos_;
       chunk.is_prefill = true;
@@ -1110,7 +1153,13 @@ std::vector<float> Qwen4MoeModel::PrefillPipelined(const std::vector<int32_t>& t
       chunk1.ple_rows = nullptr;  // the PLE layer is in stage 0
       const int64_t first_pos = pos_;
       const bool mtp = MtpEnabled();
-      job = std::async(std::launch::async, [&st1, &req, chunk1, b, n, first_pos, last_chunk, mtp, hidden, this] {
+      std::vector<int32_t> r_seed, r_rest;
+      if (mtp && mrope_active_) {
+        if (first_pos > 0) RopeRowsHost(first_pos - 1, 1, &r_seed);
+        if (n > 1) RopeRowsHost(first_pos, n - 1, &r_rest);
+      }
+      job = std::async(std::launch::async, [&st1, &req, chunk1, b, n, first_pos, last_chunk, mtp, hidden, this,
+                                            r_seed = std::move(r_seed), r_rest = std::move(r_rest)] {
         JobResult r;
         const auto t0 = Clock::now();
         st1.LoadResidual(handoff_host_[b].data(), n);
@@ -1120,11 +1169,12 @@ std::vector<float> Qwen4MoeModel::PrefillPipelined(const std::vector<int32_t>& t
         r.stage_ms = st1.LastRunMs();
         if (mtp) {
           if (first_pos > 0) {
-            st1.MtpPrimeKv(first_pos - 1, 0, 1, embed_rows_host_[b].data(), /*from_seed=*/true, /*staging_offset=*/0);
+            st1.MtpPrimeKv(first_pos - 1, 0, 1, embed_rows_host_[b].data(), /*from_seed=*/true, /*staging_offset=*/0,
+                           r_seed.empty() ? nullptr : r_seed.data());
           }
           if (n > 1) {
             st1.MtpPrimeKv(first_pos, 0, n - 1, embed_rows_host_[b].data() + hidden, /*from_seed=*/false,
-                           /*staging_offset=*/1);
+                           /*staging_offset=*/1, r_rest.empty() ? nullptr : r_rest.data());
           }
           st1.SaveMtpSeed(n - 1);
           if (!last_chunk) st1.SyncStream();
@@ -1246,7 +1296,8 @@ std::vector<int32_t> Qwen4MoeModel::DecodeStepMtpImpl(int32_t token_id, int64_t 
   const auto t_draft0 = Clock::now();
   std::vector<int32_t> drafts;
   if (k > 0) {
-    drafts = stages_.back()->MtpDraft(pos_ - 1, k, token_id, containers_.front()->EmbedTokensHost(), cfg_.vocab_size);
+    drafts = stages_.back()->MtpDraft(pos_ - 1, k, token_id, containers_.front()->EmbedTokensHost(), cfg_.vocab_size,
+                                      mrope_delta_);
   } else {
     const int64_t hidden = cfg_.hidden_size;
     if (token_id < 0 || token_id >= cfg_.vocab_size) {
@@ -1255,7 +1306,10 @@ std::vector<int32_t> Qwen4MoeModel::DecodeStepMtpImpl(int32_t token_id, int64_t 
     }
     std::copy_n(containers_.front()->EmbedTokensHost() + static_cast<int64_t>(token_id) * hidden, hidden,
                 embed_rows_host_[0].data());
-    stages_.back()->MtpPrimeKv(pos_ - 1, 0, 1, embed_rows_host_[0].data(), /*from_seed=*/true, /*staging_offset=*/0);
+    std::vector<int32_t> r_seed;
+    if (mrope_active_) RopeRowsHost(pos_ - 1, 1, &r_seed);
+    stages_.back()->MtpPrimeKv(pos_ - 1, 0, 1, embed_rows_host_[0].data(), /*from_seed=*/true, /*staging_offset=*/0,
+                               r_seed.empty() ? nullptr : r_seed.data());
   }
   const double draft_ms = MsSince(t_draft0);
 
@@ -1325,8 +1379,10 @@ std::vector<int32_t> Qwen4MoeModel::DecodeStepMtpImpl(int32_t token_id, int64_t 
   Qwen4MoeStage& last = *stages_.back();
   last.MtpTruncate(pos_);
   if (num_accepted > 0) {
+    std::vector<int32_t> r_acc;
+    if (mrope_active_) RopeRowsHost(pos_, num_accepted, &r_acc);
     last.MtpPrimeKv(pos_, 0, num_accepted, embed_rows_host_[0].data() + cfg_.hidden_size, /*from_seed=*/false,
-                    /*staging_offset=*/0);
+                    /*staging_offset=*/0, r_acc.empty() ? nullptr : r_acc.data());
   }
   last.SaveMtpSeed(num_accepted);
   last.SyncStream();
@@ -1552,8 +1608,124 @@ std::string Qwen4MoeModel::DflashStatsLine() const {
   return buf;
 }
 
-// ---- state ------------------------------------------------------------------------------------------------------------
+// ---- vision -----------------------------------------------------------------------------------------------------------
 
+void Qwen4MoeModel::EncodeImages(const float* pixel_values, int64_t total_patches, const std::vector<vision::GridThw>& grids,
+                                 std::vector<uint16_t>* rows, vision::VisionEncodeStats* stats) {
+  if (!vision_) {
+    throw std::runtime_error("Qwen4MoeModel::EncodeImages: no vision tower is loaded here (a container without vision.*, "
+                             "--vision off, or a TP rank that does not own the tower)");
+  }
+  vision_->Encode(pixel_values, total_patches, grids, rows, stats);
+}
+
+// Inside the PrefillMultimodal block its own rows; everywhere else sequence index s ropes at s + mrope_delta_ on every axis.
+void Qwen4MoeModel::RopeRowsHost(int64_t start, int64_t rows, std::vector<int32_t>* out3) const {
+  out3->assign(static_cast<size_t>(3 * rows), 0);
+  const int64_t n_block = static_cast<int64_t>(mrope_block_.size() / 3);
+  for (int64_t t = 0; t < rows; ++t) {
+    const int64_t s = start + t;
+    const int64_t in_block = s - mrope_block_base_;
+    for (int axis = 0; axis < 3; ++axis) {
+      (*out3)[static_cast<size_t>(axis * rows + t)] =
+          (n_block > 0 && in_block >= 0 && in_block < n_block)
+              ? mrope_block_[static_cast<size_t>(axis * n_block + in_block)]
+              : static_cast<int32_t>(s + mrope_delta_);
+    }
+  }
+}
+
+const int32_t* Qwen4MoeModel::ChunkRope(int64_t start, int64_t rows, int b) {
+  if (!mrope_active_) return nullptr;
+  RopeRowsHost(start, rows, &rope_rows_scratch_[b]);
+  return rope_rows_scratch_[b].data();
+}
+
+void Qwen4MoeModel::SpliceImageRows(int64_t start, int64_t rows, uint16_t* embed_dst) const {
+  const int64_t hidden = cfg_.hidden_size;
+  for (const ImageSpan& sp : mrope_block_images_) {
+    const int64_t s0 = mrope_block_base_ + sp.offset;
+    const int64_t lo = std::max(s0, start);
+    const int64_t hi = std::min(s0 + sp.tokens, start + rows);
+    if (lo >= hi) continue;
+    std::copy_n(sp.embeds + (lo - s0) * hidden, (hi - lo) * hidden, embed_dst + (lo - start) * hidden);
+  }
+}
+
+std::vector<float> Qwen4MoeModel::PrefillMultimodal(const std::vector<int32_t>& token_ids, const std::vector<ImageSpan>& images) {
+  if (token_ids.empty()) throw std::runtime_error("Qwen4MoeModel::PrefillMultimodal: token_ids is empty");
+  if (images.empty()) return Prefill(token_ids);  // ropes through the conversation's delta once an image has been seen
+  if (!vision_rows_ok_) {
+    throw std::runtime_error("Qwen4MoeModel::PrefillMultimodal: image spans supplied but this model has no vision (--vision off "
+                             "or a container without vision.*)");
+  }
+  const int64_t seq_len = static_cast<int64_t>(token_ids.size());
+  const int merge = static_cast<int>(VisionMergeSize());
+  std::vector<uint8_t> mm_ids(static_cast<size_t>(seq_len), vision::kMmTokenTypeText);
+  std::vector<vision::GridThw> grids;
+  int64_t prev_end = 0;
+  for (const ImageSpan& sp : images) {
+    const std::string at = "image span at offset " + std::to_string(sp.offset);
+    if (sp.offset < prev_end || sp.tokens <= 0 || sp.offset + sp.tokens > seq_len) {
+      throw std::runtime_error("Qwen4MoeModel::PrefillMultimodal: spans must be sorted, non-overlapping and inside token_ids; " + at +
+                               " tokens " + std::to_string(sp.tokens) + " against " + std::to_string(seq_len) + " tokens");
+    }
+    if (sp.embeds == nullptr || !sp.embeds_on_host) {
+      throw std::runtime_error("Qwen4MoeModel::PrefillMultimodal: " + at + " needs HOST rows (the embedding gather is a host gather)");
+    }
+    if (sp.grid.t != 1) {
+      throw std::runtime_error("Qwen4MoeModel::PrefillMultimodal: " + at + " has grid t " + std::to_string(sp.grid.t) +
+                               " (one span per image / video frame, t == 1)");
+    }
+    if (sp.grid.MergedTokenCount(merge) != sp.tokens) {
+      throw std::runtime_error("Qwen4MoeModel::PrefillMultimodal: " + at + " claims " + std::to_string(sp.tokens) +
+                               " tokens but its grid merges to " + std::to_string(sp.grid.MergedTokenCount(merge)));
+    }
+    const int32_t id0 = token_ids[static_cast<size_t>(sp.offset)];
+    if (id0 != image_token_id_ && (video_token_id_ < 0 || id0 != video_token_id_)) {
+      throw std::runtime_error("Qwen4MoeModel::PrefillMultimodal: token " + std::to_string(id0) + " at " + at +
+                               " is neither the image (" + std::to_string(image_token_id_) + ") nor the video (" +
+                               std::to_string(video_token_id_) + ") placeholder");
+    }
+    for (int64_t i = sp.offset; i < sp.offset + sp.tokens; ++i) {
+      if (token_ids[static_cast<size_t>(i)] != id0) {
+        throw std::runtime_error("Qwen4MoeModel::PrefillMultimodal: token at index " + std::to_string(i) + " inside the " + at +
+                                 " is not its placeholder id " + std::to_string(id0));
+      }
+      mm_ids[static_cast<size_t>(i)] = vision::kMmTokenTypeImage;  // a video frame (t == 1) takes the same positions
+    }
+    grids.push_back(sp.grid);
+    prev_end = sp.offset + sp.tokens;
+  }
+  if (pos_ + seq_len > opt_.max_ctx) {
+    Fail("position " + std::to_string(pos_ + seq_len) + " exceeds max_ctx " + std::to_string(opt_.max_ctx));
+  }
+  const vision::MropePositions mp =
+      vision::BuildMropePositionIds(mm_ids, grids, merge, /*seq_start=*/pos_, /*mrope_start=*/pos_ + mrope_delta_);
+  const bool was_active = mrope_active_;
+  mrope_block_ = mp.position_ids;
+  mrope_block_base_ = pos_;
+  mrope_block_images_ = images;
+  mrope_active_ = true;
+  struct BlockGuard {
+    Qwen4MoeModel* m;
+    bool was_active;
+    bool ok = false;
+    ~BlockGuard() {
+      m->mrope_block_.clear();
+      m->mrope_block_images_.clear();
+      m->mrope_block_base_ = 0;
+      if (!ok) m->mrope_active_ = was_active;
+    }
+  } guard{this, was_active};
+  std::vector<float> logits = Prefill(token_ids);
+  mrope_delta_ = mp.mrope_position_delta;
+  if (dflash_) dflash_->SetRopeDelta(mrope_delta_);  // the drafter ropes at index + delta
+  guard.ok = true;
+  return logits;
+}
+
+// ---- state ------------------------------------------------------------------------------------------------------------
 void Qwen4MoeModel::Reset() {  DrainNgram();
   ngram_next_ = nullptr;
   DropNgramPrefetch();
@@ -1573,7 +1745,15 @@ void Qwen4MoeModel::Reset() {  DrainNgram();
   at_prefill_end_ = false;
   ckpt_pos_ = -1;
   tap_min_pos_ = 0;
-  if (dflash_) dflash_->Reset();  // host-only counters: the ring's bytes are overwritten before they are read again
+  mrope_active_ = false;
+  mrope_delta_ = 0;
+  mrope_block_.clear();
+  mrope_block_images_.clear();
+  mrope_block_base_ = 0;
+  if (dflash_) {
+    dflash_->Reset();  // host-only counters: the ring's bytes are overwritten before they are read again
+    dflash_->SetRopeDelta(0);
+  }
   last_ = Timings{};
 }
 
@@ -1591,6 +1771,8 @@ void Qwen4MoeModel::SaveCheckpoint() {
   for (auto& st : stages_) st->SaveCheckpoint();
   if (ngram_ids_) ckpt_ngram_ = ngram_ids_->Snapshot();
   ckpt_pos_ = pos_;
+  ckpt_mrope_active_ = mrope_active_;
+  ckpt_mrope_delta_ = mrope_delta_;
 }
 
 void Qwen4MoeModel::RestoreCheckpoint() {
@@ -1603,6 +1785,9 @@ void Qwen4MoeModel::RestoreCheckpoint() {
   for (auto& st : stages_) st->RestoreCheckpoint(ckpt_pos_);
   if (ngram_ids_) ngram_ids_->Restore(ckpt_ngram_);
   pos_ = ckpt_pos_;
+  mrope_active_ = ckpt_mrope_active_;
+  mrope_delta_ = ckpt_mrope_delta_;
+  if (dflash_) dflash_->SetRopeDelta(mrope_delta_);
   at_prefill_end_ = true;  // the restored state IS a post-prefill state
   if (dflash_ && dflash_->InjectedCount() > pos_) dflash_->Rewind(pos_);
 }

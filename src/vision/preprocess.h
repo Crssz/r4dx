@@ -111,6 +111,11 @@ void SmartResize(int64_t height, int64_t width, int64_t factor, int64_t min_pixe
 // case never resizes at all).
 DecodedImage ResizeU8(const DecodedImage& src, int out_width, int out_height);
 
+// One grid (t == 1) of patch rows from two same-size frames (temporal slots 0 and 1; a still image passes itself twice),
+// appended to `out` in the merge-block-major order. PreprocessImages and PreprocessVideoFrames (video.h) use it.
+void PatchifyPairInto(const DecodedImage& f0, const DecodedImage& f1, const ImageProcessorConfig& cfg, const GridThw& grid,
+                      std::vector<float>* out);
+
 // Decode -> smart_resize -> resample -> rescale+normalize -> patchify, for one or more images.
 PreprocessedImages PreprocessImages(const std::vector<DecodedImage>& images,
                                      const ImageProcessorConfig& cfg);

@@ -27,6 +27,9 @@ __global__ __launch_bounds__(32) void PrepKernel(Q4QsaPrepArgs a) {
   const int lane = threadIdx.x;
   const int pos = a.positions[t];
   const int half = a.rotary_dim / 2;
+  const int pt = a.rope3 ? a.rope3[3 * t] : pos;
+  const int ph = a.rope3 ? a.rope3[3 * t + 1] : pos;
+  const int pw = a.rope3 ? a.rope3[3 * t + 2] : pos;
 
   if (y < a.heads_q) {
     const uint16_t* src = a.qg + (static_cast<int64_t>(t) * a.heads_q + y) * 2 * a.head_dim;
@@ -34,7 +37,7 @@ __global__ __launch_bounds__(32) void PrepKernel(Q4QsaPrepArgs a) {
     __syncthreads();
     qsa::NormRowInPlace<256>(row, a.q_norm, a.eps, lane);
     __syncthreads();
-    qsa::RopeRowInPlace(row, a.inv_freq, half, pos, lane);
+    qsa::RopeRowInPlace3(row, a.inv_freq, half, pt, ph, pw, a.sec_h, a.sec_w, lane);
     __syncthreads();
     uint16_t* dst = a.q_out + (static_cast<int64_t>(t) * a.heads_q + y) * a.head_dim;
     for (int i = lane; i < a.head_dim; i += 32) dst[i] = row[i];
@@ -48,7 +51,7 @@ __global__ __launch_bounds__(32) void PrepKernel(Q4QsaPrepArgs a) {
     __syncthreads();
     qsa::NormRowInPlace<256>(row, a.k_norm, a.eps, lane);
     __syncthreads();
-    qsa::RopeRowInPlace(row, a.inv_freq, half, pos, lane);
+    qsa::RopeRowInPlace3(row, a.inv_freq, half, pt, ph, pw, a.sec_h, a.sec_w, lane);
     __syncthreads();
     if (pos < 0) return;  // -1 = skip the cache write (padded token)
     const int block_id = pos / a.block_size;
@@ -74,7 +77,7 @@ __global__ __launch_bounds__(32) void PrepKernel(Q4QsaPrepArgs a) {
     __syncthreads();
     qsa::NormRowInPlace<128>(row, a.idx_q_norm, a.eps, lane);
     __syncthreads();
-    qsa::RopeRowInPlace(row, a.inv_freq, half, pos, lane);
+    qsa::RopeRowInPlace3(row, a.inv_freq, half, pt, ph, pw, a.sec_h, a.sec_w, lane);
     __syncthreads();
     uint16_t* dst = a.idx_q_out + (static_cast<int64_t>(t) * a.index_heads + iy) * a.index_dim;
     for (int i = lane; i < a.index_dim; i += 32) dst[i] = row[i];
@@ -82,6 +85,12 @@ __global__ __launch_bounds__(32) void PrepKernel(Q4QsaPrepArgs a) {
   }
 
   if (pos < 0) return;
+  if (lane == 0) {  // the slot's rope position, for the block-key kernel
+    int32_t* rt = a.rope_table + 3 * static_cast<int64_t>(pos);
+    rt[0] = pt;
+    rt[1] = ph;
+    rt[2] = pw;
+  }
   const uint16_t* src = idx + static_cast<int64_t>(a.index_heads) * a.index_dim;
   uint16_t* dst = a.raw_keys + static_cast<int64_t>(pos) * a.index_dim;
   for (int i = lane; i < a.index_dim; i += 32) dst[i] = src[i];
@@ -104,7 +113,8 @@ __global__ __launch_bounds__(32) void BlockKeyKernel(Q4QsaBlockKeyArgs a) {
   __syncthreads();
   qsa::NormRowInPlace<128>(row, a.idx_k_norm, a.eps, lane);
   __syncthreads();
-  qsa::RopeRowInPlace(row, a.inv_freq, a.rotary_dim / 2, b * a.ratio, lane);
+  const int32_t* rt = a.rope_table + 3 * static_cast<int64_t>(b) * a.ratio;  // the block's first slot
+  qsa::RopeRowInPlace3(row, a.inv_freq, a.rotary_dim / 2, rt[0], rt[1], rt[2], a.sec_h, a.sec_w, lane);
   __syncthreads();
   uint16_t* dst = a.block_keys + static_cast<int64_t>(b) * a.index_dim;
   for (int i = lane; i < a.index_dim; i += 32) dst[i] = row[i];
@@ -114,7 +124,7 @@ __global__ __launch_bounds__(32) void BlockKeyKernel(Q4QsaBlockKeyArgs a) {
 
 extern "C" hipError_t r4dx_q4_qsa_prep(const Q4QsaPrepArgs* a, hipStream_t stream) {
   if (a->T <= 0) return hipSuccess;
-  if (a->head_dim != 256 || a->index_dim != 128 || a->rotary_dim / 2 > 32 || a->rotary_dim % 2 != 0) {
+  if (a->head_dim != 256 || a->index_dim != 128 || a->rotary_dim / 2 > 32 || a->rotary_dim % 2 != 0 || !a->rope_table) {
     return hipErrorInvalidValue;
   }
   const dim3 grid(static_cast<unsigned>(a->T),
@@ -125,7 +135,7 @@ extern "C" hipError_t r4dx_q4_qsa_prep(const Q4QsaPrepArgs* a, hipStream_t strea
 
 extern "C" hipError_t r4dx_q4_qsa_block_keys(const Q4QsaBlockKeyArgs* a, hipStream_t stream) {
   if (a->T <= 0) return hipSuccess;
-  if (a->index_dim != 128 || a->ratio <= 0 || a->rotary_dim / 2 > 32) return hipErrorInvalidValue;
+  if (a->index_dim != 128 || a->ratio <= 0 || a->rotary_dim / 2 > 32 || !a->rope_table) return hipErrorInvalidValue;
   const unsigned grid = static_cast<unsigned>((a->T + a->ratio - 1) / a->ratio + 1);
   hipLaunchKernelGGL(BlockKeyKernel, dim3(grid), dim3(32), 0, stream, *a);
   return hipGetLastError();

@@ -64,4 +64,18 @@ __device__ __forceinline__ void RopeRowInPlace(uint16_t* row, const float* __res
   }
 }
 
+// The interleaved 3-axis mrope of HF Qwen4MoeTextRotaryEmbedding.recomposition_frequencies (mrope_interleaved, sections
+// [s_t, s_h, s_w]): rotation pair i takes the H position when i % 3 == 1 and i < 3 * s_h, the W position when i % 3 == 2
+// and i < 3 * s_w, else the T position. With pt == ph == pw this is RopeRowInPlace(pos) bit for bit (text tokens).
+__device__ __forceinline__ int MropeAxisPos(int lane, int pt, int ph, int pw, int sec_h, int sec_w) {
+  const int m = lane % 3;
+  if (m == 1 && lane < 3 * sec_h) return ph;
+  if (m == 2 && lane < 3 * sec_w) return pw;
+  return pt;
+}
+
+__device__ __forceinline__ void RopeRowInPlace3(uint16_t* row, const float* __restrict__ inv_freq, int half, int pt,
+                                                int ph, int pw, int sec_h, int sec_w, int lane) {
+  if (lane < half) RopeRowInPlace(row, inv_freq, half, MropeAxisPos(lane, pt, ph, pw, sec_h, sec_w), lane);
+}
 }  // namespace r4dx::model::qwen4moe::qsa

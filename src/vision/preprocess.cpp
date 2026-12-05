@@ -149,10 +149,16 @@ void TransposeHwc(const uint8_t* src, int rows, int cols, int channels, uint8_t*
   }
 }
 
-// One image's patches, appended to `out`. See preprocess.h's point 2: the row order here is the
-// whole reason the tower's merger can be a plain reshape.
-void PatchifyInto(const DecodedImage& img, const ImageProcessorConfig& cfg, const GridThw& grid,
-                   std::vector<float>* out) {
+}  // namespace
+
+// One image's (f0 == f1) or one video frame pair's patches, appended to `out`. See preprocess.h's point 2: the row
+// order here is the whole reason the tower's merger can be a plain reshape. Temporal slot t of a patch row reads frame t.
+void PatchifyPairInto(const DecodedImage& f0, const DecodedImage& f1, const ImageProcessorConfig& cfg, const GridThw& grid,
+                      std::vector<float>* out) {
+  const DecodedImage& img = f0;
+  if (cfg.temporal_patch_size != 2 || f1.width != f0.width || f1.height != f0.height) {
+    throw std::runtime_error("PatchifyPairInto: two frames of one size and temporal_patch_size 2");
+  }
   // The loop nest below walks one frame; a t > 1 grid would size the output for t frames and fill
   // only the first. PreprocessImages only ever builds t == 1 grids, so this is a guard against a
   // future video caller, not a live case.
@@ -183,21 +189,19 @@ void PatchifyInto(const DecodedImage& img, const ImageProcessorConfig& cfg, cons
           const int64_t grid_row = br * merge + in_row;
           const int64_t grid_col = bc * merge + in_col;
           float* dst = dst_all + patch_index * patch_dim;
-          // Within a patch row the layout is [channel][temporal][patch_y][patch_x]; the temporal
-          // axis holds temporal_patch_size identical copies of the single frame (the reference's
-          // unsqueeze(6).expand(...) over a still image).
+          // Within a patch row the layout is [channel][temporal][patch_y][patch_x]; temporal slot t holds frame t (a still
+          // image passes itself twice: the reference's unsqueeze(6).expand(...)).
           for (int c = 0; c < 3; ++c) {
-            for (int py = 0; py < patch; ++py) {
-              const int64_t y = grid_row * patch + py;
-              const uint8_t* src_row = img.rgb.data() +
-                                       (static_cast<size_t>(y) * img.width +
-                                        static_cast<size_t>(grid_col * patch)) * 3;
-              for (int px = 0; px < patch; ++px) {
-                const float v =
-                    (static_cast<float>(src_row[static_cast<size_t>(px) * 3 + c]) - mean[c]) /
-                    std[c];
-                for (int t = 0; t < cfg.temporal_patch_size; ++t) {
-                  dst[((static_cast<int64_t>(c) * cfg.temporal_patch_size + t) * patch + py) * patch + px] = v;
+            for (int t = 0; t < 2; ++t) {
+              const DecodedImage& fr = t == 0 ? f0 : f1;
+              for (int py = 0; py < patch; ++py) {
+                const int64_t y = grid_row * patch + py;
+                const uint8_t* src_row = fr.rgb.data() +
+                                         (static_cast<size_t>(y) * fr.width +
+                                          static_cast<size_t>(grid_col * patch)) * 3;
+                for (int px = 0; px < patch; ++px) {
+                  dst[((static_cast<int64_t>(c) * 2 + t) * patch + py) * patch + px] =
+                      (static_cast<float>(src_row[static_cast<size_t>(px) * 3 + c]) - mean[c]) / std[c];
                 }
               }
             }
@@ -206,9 +210,8 @@ void PatchifyInto(const DecodedImage& img, const ImageProcessorConfig& cfg, cons
       }
     }
   }
+  (void)img;
 }
-
-}  // namespace
 
 void SmartResize(int64_t height, int64_t width, int64_t factor, int64_t min_pixels,
                   int64_t max_pixels, int64_t* out_height, int64_t* out_width) {
@@ -325,7 +328,7 @@ PreprocessedImages PreprocessImages(const std::vector<DecodedImage>& images,
     grid.t = 1;
     grid.h = rh / cfg.patch_size;
     grid.w = rw / cfg.patch_size;
-    PatchifyInto(resized, cfg, grid, &out.pixel_values);
+    PatchifyPairInto(resized, resized, cfg, grid, &out.pixel_values);
     out.grid_thw.push_back(grid);
   }
   return out;

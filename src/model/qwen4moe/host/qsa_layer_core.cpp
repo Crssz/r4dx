@@ -58,6 +58,8 @@ QsaLayerCore::QsaLayerCore(const QsaDims& dims) : dims_(dims) {
   if (dims_.compress_ratio <= 0 || dims_.compress_ratio > 64) bad("compress_ratio must be in 1..64");
   if (dims_.budget <= 0 || dims_.budget % dims_.compress_ratio != 0) bad("budget must be a positive multiple of compress_ratio");
   if (dims_.max_ctx <= 0) bad("max_ctx must be positive");
+  if (dims_.mrope_sec_h < 0 || dims_.mrope_sec_w < 0 || 3 * dims_.mrope_sec_h > dims_.rotary_dim / 2 + 2 ||
+      3 * dims_.mrope_sec_w > dims_.rotary_dim / 2 + 2) bad("mrope sections out of range for rotary_dim");
   if (!(dims_.rope_theta > 1.0)) bad("rope_theta must be > 1");
 
   topk_ = dims_.budget / dims_.compress_ratio;
@@ -85,6 +87,8 @@ QsaLayerCore::QsaLayerCore(const QsaDims& dims) : dims_(dims) {
   sel_count_.Resize(kMaxChunk);
   raw_keys_.Zero();
   block_keys_.Zero();
+  rope_table_.Resize(static_cast<size_t>(dims_.max_ctx) * 3);
+  rope_table_.Zero();
 }
 
 void QsaLayerCore::TruncateTo(int pos) {
@@ -107,7 +111,8 @@ size_t QsaLayerCore::ArenaBytes(int T) const {
 }
 
 uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const QsaInputs& in, const QsaWeights& w,
-                                attention::PagedKvCache& kv, int first_pos, int T, const int32_t* positions) {
+                                attention::PagedKvCache& kv, int first_pos, int T, const int32_t* positions,
+                                const int32_t* rope3) {
   if (T < 1 || T > kMaxChunk) throw std::invalid_argument("QsaLayerCore::Forward: T must be in 1..256");
   if (first_pos < 0 || first_pos > valid_pos_) {
     throw std::runtime_error("QsaLayerCore::Forward: first_pos " + std::to_string(first_pos) +
@@ -162,6 +167,10 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
   prep.v_descale = w.v_descale;
   prep.inv_freq = inv_freq_.data();
   prep.positions = positions;
+  prep.rope3 = rope3;
+  prep.sec_h = dims_.mrope_sec_h;
+  prep.sec_w = dims_.mrope_sec_w;
+  prep.rope_table = rope_table_.data();
   prep.q_out = q_out;
   prep.idx_q_out = idx_q;
   prep.raw_keys = raw_keys_.data();
@@ -186,6 +195,9 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
   bk.idx_k_norm = w.idx_k_norm;
   bk.inv_freq = inv_freq_.data();
   bk.positions = positions;
+  bk.rope_table = rope_table_.data();
+  bk.sec_h = dims_.mrope_sec_h;
+  bk.sec_w = dims_.mrope_sec_w;
   bk.block_keys = block_keys_.data();
   bk.T = T;
   bk.ratio = ratio;

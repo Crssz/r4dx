@@ -37,6 +37,8 @@
 #include <vector>
 
 #include "dflash_draft.h"
+#include "model_types.h"  // ImageSpan
+#include "qwen35moe_vision.h"  // the tower (same as Qwen3.5's; docs/qwen4moe-vision.md)
 #include "model_config.h"
 #include "qwen4moe_config.h"
 #include "qwen4moe_container.h"
@@ -163,6 +165,13 @@ struct Qwen4MoeModelOptions {
   const Qwen4MoeContainerInfo* pre_inspected = nullptr;
   // Optional TP=2 shared expert batch reader.
   std::shared_ptr<TpExpertBatchShare> tp_expert_share;
+
+  // ---- vision (docs/qwen4moe-vision.md) ----
+  // -1 auto (load the tower iff the container has vision.*), 0 off, 1 on (throws without one). Under TP only the rank with
+  // vision_on_rank == tp_rank loads it (-1 = rank 0); the others take host rows.
+  int vision = -1;
+  int vision_device = -1;  // -1 = R4DX_Q4_VISION_DEVICE, else the last stage's device
+  bool vision_load_tower = true;  // false: never load the tower (a TP follower rank); images still prefill from host rows
 };
 
 class Qwen4MoeModel {
@@ -224,6 +233,22 @@ class Qwen4MoeModel {
   std::string DflashStatsLine() const;
   int64_t MtpDraftK() const { return mtp_draft_k_; }
   int64_t SpecWindow() const { return spec_window_; }
+
+  // ---- vision ------------------------------------------------------------------------------------------------------------
+  bool HasVision() const { return vision_ != nullptr; }
+  int64_t ImageTokenId() const { return image_token_id_; }
+  int64_t VideoTokenId() const { return video_token_id_; }
+  int64_t VisionMergeSize() const { return vision_ ? vision_->MergeSize() : 2; }
+  // HOST bf16 rows [merged tokens, hidden]. A video is encoded frame by frame as grids (1, h, w) (HF: the tower attends per
+  // temporal patch, so this is the same computation).
+  void EncodeImages(const float* pixel_values, int64_t total_patches, const std::vector<vision::GridThw>& grids,
+                    std::vector<uint16_t>* rows, vision::VisionEncodeStats* stats = nullptr);
+  // Prefill with image rows spliced over the placeholder tokens and 3-axis M-RoPE positions (HF get_rope_index). Every span
+  // is one image or one video frame (grid t == 1, the token under it the image or the video placeholder id); the spans need
+  // host rows. Later tokens rope at index + delta on every axis until Reset.
+  std::vector<float> PrefillMultimodal(const std::vector<int32_t>& token_ids, const std::vector<ImageSpan>& images);
+  bool MropeActive() const { return mrope_active_; }
+  int64_t MropeDelta() const { return mrope_delta_; }
 
   // ---- sequence state -----------------------------------------------------------------------------------------------
   void Reset();
@@ -381,6 +406,24 @@ class Qwen4MoeModel {
   int64_t tap_min_pos_ = 0;  // RunChunk skips the taps of positions below this (a long prompt's rows older than the drafter's window)
   std::vector<int32_t> last_drafts_;
   DflashStats dflash_stats_;
+
+  // ---- vision state ----
+  std::unique_ptr<Qwen35MoeVision> vision_;
+  int64_t image_token_id_ = -1, video_token_id_ = -1;
+  bool vision_rows_ok_ = false;  // the container is a vision model: PrefillMultimodal takes host rows even without a tower here
+  bool mrope_active_ = false;    // a conversation that has seen an image: every chunk carries explicit rope rows
+  int64_t mrope_delta_ = 0;
+  std::vector<int32_t> mrope_block_;  // axis-major [3][n]: the PrefillMultimodal block's rows
+  int64_t mrope_block_base_ = 0;
+  std::vector<ImageSpan> mrope_block_images_;
+  bool ckpt_mrope_active_ = false;
+  int64_t ckpt_mrope_delta_ = 0;
+  std::vector<int32_t> rope_rows_scratch_[2];  // per chunk buffer b: axis-major [3][rows]
+  // axis-major [3][rows] rope rows of sequence [start, start + rows) into out (Qwen35MoeModel::RopeRowsHost's rule)
+  void RopeRowsHost(int64_t start, int64_t rows, std::vector<int32_t>* out3) const;
+  void SpliceImageRows(int64_t start, int64_t rows, uint16_t* embed_dst) const;
+  // The chunk's rope rows (null for a text-only conversation) for sequence [start, start + rows), into scratch b.
+  const int32_t* ChunkRope(int64_t start, int64_t rows, int b);
 
   int64_t pos_ = 0;
   int64_t mtp_draft_k_ = 0;

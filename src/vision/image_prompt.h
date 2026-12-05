@@ -60,12 +60,13 @@ inline ExpandedImagePrompt ExpandImagePlaceholders(const std::vector<int32_t>& r
                                                     int32_t image_token_id,
                                                     const std::vector<ImagePlaceholderSpan>& images,
                                                     int merge_size, int32_t boi_id = -1,
-                                                    int32_t eoi_id = -1) {
+                                                    int32_t eoi_id = -1, int32_t video_token_id = -1) {
   ExpandedImagePrompt out;
   out.tokens.reserve(raw_tokens.size());
   size_t next_image = 0;
   for (const int32_t id : raw_tokens) {
-    if (id != image_token_id) {
+    // a video frame pair's single <|video_pad|> (the engine wrote one per pair) expands like an image, keeping its own id
+    if (id != image_token_id && (video_token_id < 0 || id != video_token_id)) {
       out.tokens.push_back(id);
       continue;
     }
@@ -78,7 +79,7 @@ inline ExpandedImagePrompt ExpandImagePlaceholders(const std::vector<int32_t>& r
     sp.offset = static_cast<int64_t>(out.tokens.size());
     sp.tokens = sp.grid.MergedTokenCount(merge_size);
     out.spans.push_back(sp);
-    out.tokens.insert(out.tokens.end(), static_cast<size_t>(sp.tokens), image_token_id);
+    out.tokens.insert(out.tokens.end(), static_cast<size_t>(sp.tokens), id);
     if (eoi_id >= 0) out.tokens.push_back(eoi_id);
     ++next_image;
   }

@@ -1,4 +1,5 @@
 #include "openai_types.h"
+#include "video.h"  // src/vision: DecodeAndPreprocessVideo
 
 #include <algorithm>
 #include <cctype>
@@ -194,6 +195,59 @@ ImagePart DecodeImageUrl(const std::string& url, const vision::ImageProcessorCon
   return out;
 }
 
+// Decodes one video content part (docs/qwen4moe-vision.md): a `data:video/<any>;base64,<payload>` URI under `video_url`
+// (object with `url`, or a bare string) or `video`. ffmpeg decodes it (src/vision/video.h); the sampled frames become
+// image-shaped pairs the engine feeds after their timestamp text.
+VideoPart DecodeVideoPart(const nlohmann::json& part, const vision::ImageProcessorConfig& image_cfg) {
+  std::string url;
+  for (const char* key : {"video_url", "video"}) {
+    if (!part.contains(key) || part.at(key).is_null()) continue;
+    const nlohmann::json& v = part.at(key);
+    if (v.is_string()) url = v.get<std::string>();
+    else if (v.is_object() && v.contains("url") && v.at("url").is_string()) url = v.at("url").get<std::string>();
+    else throw ApiError{400, "invalid_request_error", std::string("messages[].content: '") + key + "' must be a string or an object with a string 'url'"};
+    break;
+  }
+  if (url.empty()) throw ApiError{400, "invalid_request_error", "messages[].content: video part is missing its data ('video_url' or 'video')"};
+  if (url.rfind("data:", 0) != 0) {
+    throw ApiError{400, "invalid_request_error",
+                    "messages[].content: video_url must be a data: URI (\"data:video/mp4;base64,...\"); remote URLs are not fetched"};
+  }
+  const size_t comma = url.find(',');
+  const size_t semicolon = url.find(';');
+  if (comma == std::string::npos || semicolon == std::string::npos || semicolon > comma ||
+      url.compare(semicolon + 1, 7, "base64,") != 0 || url.compare(5, 6, "video/") != 0) {
+    throw ApiError{400, "invalid_request_error", "messages[].content: video_url must be a \"data:video/<type>;base64,<payload>\" URI"};
+  }
+  const std::string payload = url.substr(comma + 1);
+  if (payload.size() > kMaxVideoBase64Chars) {
+    throw ApiError{400, "invalid_request_error", "messages[].content: video data too large (" + std::to_string(payload.size()) +
+                                                      " base64 chars, max " + std::to_string(kMaxVideoBase64Chars) + ")"};
+  }
+  const std::vector<uint8_t> raw = Base64Decode(payload, "messages[].content.video_url");
+  if (raw.empty()) throw ApiError{400, "invalid_request_error", "messages[].content: video data decoded to zero bytes"};
+  vision::PreprocessedVideo pv;
+  try {
+    pv = vision::DecodeAndPreprocessVideo(raw.data(), raw.size(), vision::VideoProcessorConfig{}, image_cfg);
+  } catch (const std::exception& e) {
+    throw ApiError{400, "invalid_request_error", std::string("messages[].content: could not decode video: ") + e.what()};
+  }
+  VideoPart out;
+  out.content_hash = Fnv1a64(raw);
+  const int64_t rows = pv.pair_grid.PatchCount();
+  for (int64_t p = 0; p < pv.pairs; ++p) {
+    ImagePart ip;
+    ip.grid = pv.pair_grid;
+    ip.patch_dim = pv.patch_dim;
+    ip.pixel_values.assign(pv.pixel_values.begin() + static_cast<std::ptrdiff_t>(p * rows * pv.patch_dim),
+                           pv.pixel_values.begin() + static_cast<std::ptrdiff_t>((p + 1) * rows * pv.patch_dim));
+    ip.content_hash = (out.content_hash ^ (0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(p + 1))) * 1099511628211ULL;
+    out.pairs.push_back(std::move(ip));
+    out.stamps.push_back(vision::VideoTimestampText(pv.timestamps[static_cast<size_t>(p)]));
+  }
+  return out;
+}
+
 // Decodes one `input_audio` content part (docs/gemma4-audio.md): `{"type":"input_audio","input_audio":
 // {"data":"<base64>","format":"wav"}}` (OpenAI's shape; `data` may also carry a "data:audio/wav;base64," prefix).
 // WAV only (PCM 8/16/24/32 or float, any channel count -> mono mean). The model hears exactly 16 kHz, so any
@@ -313,6 +367,16 @@ void ParseMessageContent(const nlohmann::json& content, const std::string& role,
         cp.image = DecodeImageUrl(url, image_cfg);
         parts.push_back(std::move(cp));
         has_image = true;
+      } else if (type == "video_url" || type == "input_video" || type == "video") {
+        if (++*image_count > kMaxImagesPerRequest) {  // a video counts as one visual part of the request-wide cap
+          throw ApiError{400, "invalid_request_error",
+                          "too many images / videos in this request (max " + std::to_string(kMaxImagesPerRequest) + ")"};
+        }
+        ContentPart cp;
+        cp.is_video = true;
+        cp.video = DecodeVideoPart(part, image_cfg);
+        parts.push_back(std::move(cp));
+        has_image = true;  // a visual part: render the message from its parts
       } else if (type == "input_audio") {
         if (++*audio_count > kMaxAudioPerRequest) {
           throw ApiError{400, "invalid_request_error",
@@ -327,7 +391,7 @@ void ParseMessageContent(const nlohmann::json& content, const std::string& role,
       } else {
         throw ApiError{400, "invalid_request_error",
                         "messages[].content: part type '" + type + "' is not supported "
-                        "(supported: 'text', 'image_url', 'input_image', 'input_audio')"};
+                        "(supported: 'text', 'image_url', 'input_image', 'video_url', 'input_audio')"};
       }
     }
     *text_out = out;

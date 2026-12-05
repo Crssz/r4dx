@@ -101,3 +101,9 @@ q4moe_add_test(test_gpu_qsa_wmma KERNELS GPU SINGLE_DEVICE)
 add_executable(tool_q4moe_dflash tool_q4moe_dflash.cpp)
 target_include_directories(tool_q4moe_dflash PRIVATE ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(tool_q4moe_dflash PRIVATE r4dx_model r4dx_tokenizer r4dx_core r4d_core)
+
+# Qwen4-35B vision vs HF goldens (tools/reference/qwen4moe/vision_golden_q4.py): preprocessing, video, mrope ids, tower.
+add_executable(test_q4moe_vision test_q4moe_vision.cpp)
+target_include_directories(test_q4moe_vision PRIVATE ${CMAKE_SOURCE_DIR}/third_party)
+target_link_libraries(test_q4moe_vision PRIVATE r4dx_model r4dx_core r4d_core)
+

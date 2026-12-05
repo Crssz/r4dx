@@ -45,6 +45,13 @@ struct Q4QsaPrepArgs {
   const float* v_descale;      // fp32 [heads_kv]
   const float* inv_freq;       // fp32 [rotary_dim / 2]
   const int32_t* positions;    // int32 [T]
+  // 3-axis mrope (images): rope3 int32 [T][3] = (t, h, w) rope position of row t, or null = positions[t] on every axis.
+  // sec_h / sec_w: mrope_section[1] / [2] of the interleaved layout (MropeAxisPos); 0 / 0 = 1-D rope.
+  const int32_t* rope3;
+  int sec_h, sec_w;
+  // int32 [max_ctx][3]: the (t, h, w) rope position of every cache slot, written here for each row (the block-key kernel
+  // ropes a block at its FIRST slot's position, which an earlier chunk may have written).
+  int32_t* rope_table;
   // outputs
   uint16_t* q_out;      // [T, heads_q, head_dim]   normed, rope'd q
   uint16_t* idx_q_out;  // [T, index_heads, index_dim]  q_layernorm'ed, rope'd indexer queries
@@ -63,12 +70,14 @@ struct Q4QsaBlockKeyArgs {
   const uint16_t* idx_k_norm;  // bf16 [index_dim]
   const float* inv_freq;       // fp32 [rotary_dim / 2]
   const int32_t* positions;    // int32 [T] of the chunk
+  const int32_t* rope_table;   // int32 [max_ctx][3] (Q4QsaPrepArgs::rope_table): the block ropes at its first slot's row
+  int sec_h, sec_w;
   uint16_t* block_keys;        // [max_ctx / ratio, index_dim]
   int T, ratio, index_dim, rotary_dim;
   float eps;
 };
 // Completes every block b with ratio*b + ratio - 1 in [positions[0], positions[T-1]]: pool, k_layernorm, rope at
-// ratio*b, store block_keys[b]. Block b = positions[0]/ratio + blockIdx.x; grid ceil(T / ratio) + 1, extra
+// rope_table[ratio*b] (== ratio*b for text), store block_keys[b]. Block b = positions[0]/ratio + blockIdx.x; grid ceil(T / ratio) + 1, extra
 // blocks return. Needs the raw keys of the chunk written by r4dx_q4_qsa_prep on the same stream.
 hipError_t r4dx_q4_qsa_block_keys(const Q4QsaBlockKeyArgs* a, hipStream_t stream);
 

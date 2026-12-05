@@ -41,12 +41,143 @@ uint64_t Fnv(const std::vector<uint16_t>& v) {
   return h;
 }
 
+// --decode T: the decode / verify expert GEMVs (r4dx_gemm_mxfp8_moe_decode) for T tokens x top-8 pairs, each launch of
+// 64 captured in one HIP graph on its own random expert set (the 384 MiB of experts cannot sit in L3), timed by replay.
+int RunDecode(int T, int reps) {
+  constexpr int E = 256, kTop = 8, H = 2048, I = 256, kSets = 64;
+  const int pairs = T * kTop;
+  struct Shape {
+    const char* name;
+    int N, K, group;
+  };
+  const Shape shapes[] = {{"gate_up", 2 * I, H, kTop}, {"down", H, I, 1}};
+  std::mt19937 g(99);
+  std::vector<DeviceBuffer<int32_t>> ids;
+  for (int s = 0; s < kSets; ++s) {
+    std::vector<int32_t> v;
+    for (int t = 0; t < T; ++t) {
+      std::set<int> pick;
+      while (static_cast<int>(pick.size()) < kTop) pick.insert(static_cast<int>(g() % E));
+      for (int e : pick) v.push_back(e);
+    }
+    ids.emplace_back(v.size());
+    ids.back().CopyFromHost(v);
+  }
+  hipStream_t st;
+  R4DX_HIP_CHECK(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
+  for (const Shape& s : shapes) {
+    const int N = s.N, K = s.K;
+    std::vector<DeviceBuffer<uint8_t>> wq, ws;
+    std::vector<uint64_t> qp(E), sp(E);
+    std::mt19937 gw(7);
+    for (int e = 0; e < E; ++e) {
+      std::vector<uint8_t> q(static_cast<size_t>(N) * K), sc(static_cast<size_t>(N) * (K / 32));
+      for (auto& b : q) {
+        uint8_t v = static_cast<uint8_t>(gw() & 0xff);
+        if ((v & 0x7f) == 0x7f) v ^= 1;
+        b = v;
+      }
+      for (auto& b : sc) b = static_cast<uint8_t>(118 + (gw() % 6));
+      wq.emplace_back(q.size());
+      wq.back().CopyFromHost(q.data(), q.size());
+      ws.emplace_back(sc.size());
+      ws.back().CopyFromHost(sc.data(), sc.size());
+      qp[e] = static_cast<uint64_t>(P(wq.back().data()));
+      sp[e] = static_cast<uint64_t>(P(ws.back().data()));
+    }
+    DeviceBuffer<uint64_t> dq(E), ds(E);
+    dq.CopyFromHost(qp);
+    ds.CopyFromHost(sp);
+    const int arows = pairs / s.group;
+    std::vector<uint16_t> ah(static_cast<size_t>(arows) * K);
+    for (auto& x : ah) x = static_cast<uint16_t>(0x3c00 + (gw() % 0x400) - 0x200) ^ ((gw() & 1) << 15);
+    DeviceBuffer<uint16_t> a(ah.size()), c(static_cast<size_t>(pairs) * N);
+    a.CopyFromHost(ah.data(), ah.size());
+    const double bytes = static_cast<double>(pairs) * N * K * (1.0 + 1.0 / 32);
+    struct Res {
+      double us;
+      int WV, SK, NPW, NT;
+      uint64_t h;
+    };
+    std::vector<Res> res;
+    for (int SK : {1, 2, 4, 8, 16})
+      for (int WV : {1, 2, 4, 8})
+        for (int NPW : {1, 4})
+          for (int NT : {0, 1}) {
+            if (K % (SK * 32) != 0 || WV * SK * 32 > 1024 || WV * NPW * SK > 64) continue;
+            auto launch = [&](int set, hipStream_t sx) {
+              r4dx_gemm_mxfp8_moe_decode(P(a.data()), P(dq.data()), P(ds.data()), P(ids[set].data()), P(c.data()), pairs,
+                                         s.group, E, K, N, WV, SK, NPW, NT, reinterpret_cast<int64_t>(sx));
+            };
+            try {
+              launch(0, st);
+            } catch (const std::exception&) {
+              (void)hipGetLastError();
+              continue;
+            }
+            R4DX_HIP_CHECK(hipStreamSynchronize(st));
+            const uint64_t h = Fnv(c.CopyToHost());
+            hipGraph_t gr;
+            hipGraphExec_t ge;
+            R4DX_HIP_CHECK(hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal));
+            for (int i = 0; i < kSets; ++i) launch(i, st);
+            R4DX_HIP_CHECK(hipStreamEndCapture(st, &gr));
+            R4DX_HIP_CHECK(hipGraphInstantiate(&ge, gr, nullptr, nullptr, 0));
+            R4DX_HIP_CHECK(hipGraphLaunch(ge, st));
+            R4DX_HIP_CHECK(hipStreamSynchronize(st));
+            std::vector<double> tm;
+            for (int r = 0; r < 5; ++r) {
+              const auto t0 = std::chrono::steady_clock::now();
+              for (int i = 0; i < reps; ++i) R4DX_HIP_CHECK(hipGraphLaunch(ge, st));
+              R4DX_HIP_CHECK(hipStreamSynchronize(st));
+              tm.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
+                           (reps * kSets));
+            }
+            R4DX_HIP_CHECK(hipGraphExecDestroy(ge));
+            R4DX_HIP_CHECK(hipGraphDestroy(gr));
+            std::sort(tm.begin(), tm.end());
+            res.push_back({tm[2], WV, SK, NPW, NT, h});
+          }
+    // production: Mxfp8FallbackTuning at M = 1 (WV by N, SK largest legal, NPW 1, NT 1)
+    const int pwv = (N / 16 < 512) ? 1 : 4;
+    int psk = 1;
+    for (int sk : {8, 4, 2, 1})
+      if (K % (sk * 32) == 0 && pwv * sk * 32 <= 1024 && pwv * sk <= 64) {
+        psk = sk;
+        break;
+      }
+    const Res* prod = nullptr;
+    for (const Res& r : res)
+      if (r.WV == pwv && r.SK == psk && r.NPW == 1 && r.NT == 1) prod = &r;
+    if (prod == nullptr) continue;
+    const Res pr = *prod;
+    std::sort(res.begin(), res.end(), [](const Res& x, const Res& y) { return x.us < y.us; });
+    std::printf("\ndecode T=%d %s [N %d, K %d] %d pairs: production WV%d SK%d NPW1 NT1 %.2f us (%.0f GB/s)\n", T, s.name, N,
+                K, pairs, pwv, psk, pr.us, bytes / (pr.us * 1e3));
+    int shown = 0;
+    for (const Res& r : res) {
+      if (shown++ >= 10) break;
+      std::printf("  WV%d SK%-2d NPW%d NT%d  %7.2f us  x%.2f  %4.0f GB/s  %s\n", r.WV, r.SK, r.NPW, r.NT, r.us, pr.us / r.us,
+                  bytes / (r.us * 1e3), r.h == pr.h ? "bit-identical" : "differs");
+    }
+    for (const Res& r : res)
+      if (r.h == pr.h) {
+        std::printf("  best bit-identical: WV%d SK%d NPW%d NT%d %.2f us (x%.2f)\n", r.WV, r.SK, r.NPW, r.NT, r.us,
+                    pr.us / r.us);
+        break;
+      }
+  }
+  R4DX_HIP_CHECK(hipStreamDestroy(st));
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   int rows = 1024, reps = 20;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
+    if (a == "--decode" && i + 1 < argc) return RunDecode(std::atoi(argv[++i]), reps);
     if (a == "--rows" && i + 1 < argc) rows = std::atoi(argv[++i]);
     else if (a == "--reps" && i + 1 < argc) reps = std::atoi(argv[++i]);
     else {

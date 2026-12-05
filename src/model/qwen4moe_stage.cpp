@@ -1635,7 +1635,12 @@ void Qwen4MoeStage::Impl::RunMoeExpertsMxfp8(LayerRt& L, const uint16_t* xr, int
   uint16_t* const yp = w4moe_yp.data();
   const int32_t* pos = nullptr;
   if (pairs <= kMxDecodePairs) {
-    const LinearTuning tg = PickTuning(Layout::kMxfp8, 2 * I, H, 1), td = PickTuning(Layout::kMxfp8, H, I, 1);
+    LinearTuning tg = PickTuning(Layout::kMxfp8, 2 * I, H, 1), td = PickTuning(Layout::kMxfp8, H, I, 1);
+    // down: one 32-K group per split sums like SK 1 (see the prefill branch below), which skips the LDS reduction
+    if (static_cast<int64_t>(td.SK) * 32 == I) {
+      td.SK = 1;
+      td.WV = 2;
+    }
     r4dx_gemm_mxfp8_moe_decode(P(xr), P(mx.gate_up_wq), P(mx.gate_up_ws), P(w4moe_ids.data()), P(gu), pairs, top_k,
                                E, H, 2 * I, tg.WV, tg.SK, tg.NPW, tg.NT, st);
     PfMark("moe.gate_up");

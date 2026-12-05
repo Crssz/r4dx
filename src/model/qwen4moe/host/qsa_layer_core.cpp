@@ -42,6 +42,25 @@ int TilesPerSplit(int T, int ntiles) {
 
 }  // namespace
 
+QsaSeqState::QsaSeqState(const QsaDims& dims, int ctx) : ctx_(ctx) {
+  if (ctx <= 0 || dims.compress_ratio <= 0 || dims.index_dim <= 0) {
+    throw std::invalid_argument("QsaSeqState: ctx, compress_ratio and index_dim must be positive");
+  }
+  const int blocks = CeilDiv(ctx, dims.compress_ratio);
+  raw_keys_.Resize(static_cast<size_t>(ctx) * dims.index_dim);
+  block_keys_.Resize(static_cast<size_t>(blocks) * dims.index_dim);
+  rope_table_.Resize(static_cast<size_t>(ctx) * 3);
+  raw_keys_.Zero();
+  block_keys_.Zero();
+  rope_table_.Zero();
+}
+
+size_t QsaSeqState::BytesPerToken(const QsaDims& dims) {
+  // raw key row + block key row per `ratio` tokens + the (t, h, w) rope row, rounded up per token
+  return static_cast<size_t>(dims.index_dim) * 2 +
+         (static_cast<size_t>(dims.index_dim) * 2 + dims.compress_ratio - 1) / dims.compress_ratio + 3 * sizeof(int32_t);
+}
+
 QsaLayerCore::QsaLayerCore(const QsaDims& dims) : dims_(dims) {
   const auto bad = [&](const char* what) {
     throw std::invalid_argument(std::string("QsaLayerCore: ") + what);
@@ -112,14 +131,20 @@ size_t QsaLayerCore::ArenaBytes(int T) const {
 
 uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const QsaInputs& in, const QsaWeights& w,
                                 attention::PagedKvCache& kv, int first_pos, int T, const int32_t* positions,
-                                const int32_t* rope3) {
+                                const int32_t* rope3, QsaSeqState* seq, uint16_t* out) {
   if (T < 1 || T > kMaxChunk) throw std::invalid_argument("QsaLayerCore::Forward: T must be in 1..256");
-  if (first_pos < 0 || first_pos > valid_pos_) {
+  // the sequence's own state (batched decode) or this object's
+  int& valid_pos = seq != nullptr ? seq->valid_pos_ : valid_pos_;
+  uint16_t* const raw_keys = seq != nullptr ? seq->raw_keys_.data() : raw_keys_.data();
+  uint16_t* const block_keys = seq != nullptr ? seq->block_keys_.data() : block_keys_.data();
+  int32_t* const rope_table = seq != nullptr ? seq->rope_table_.data() : rope_table_.data();
+  const int ctx_limit = seq != nullptr ? seq->ctx_ : dims_.max_ctx;
+  if (first_pos < 0 || first_pos > valid_pos) {
     throw std::runtime_error("QsaLayerCore::Forward: first_pos " + std::to_string(first_pos) +
-                             " is beyond the valid positions (" + std::to_string(valid_pos_) +
+                             " is beyond the valid positions (" + std::to_string(valid_pos) +
                              "): the layer state would have a hole");
   }
-  if (first_pos + T > dims_.max_ctx) {
+  if (first_pos + T > ctx_limit) {
     throw std::out_of_range("QsaLayerCore::Forward: first_pos + T exceeds max_ctx");
   }
   if (kv.KvHeads() != dims_.heads_kv || kv.HeadDim() != dims_.head_dim || kv.BlockSize() != 16) {
@@ -129,7 +154,7 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
   // r4dx_q4_qsa_prep writes the KV rows at pos / block_size without the block table while r4dx_q4_qsa_attn reads them
   // through it: they agree only for the identity table PagedKvCache builds (BuildContiguousBlockTable). Checked once
   // per table (one small D2H), never in the steady state.
-  if (kv.BlockTable() != verified_table_) {
+  if (std::find(verified_tables_.begin(), verified_tables_.end(), kv.BlockTable()) == verified_tables_.end()) {
     std::vector<int32_t> table(static_cast<size_t>(kv.MaxBlocks()));
     R4DX_HIP_CHECK(hipMemcpy(table.data(), kv.BlockTable(), table.size() * sizeof(int32_t), hipMemcpyDeviceToHost));
     for (size_t i = 0; i < table.size(); ++i) {
@@ -139,7 +164,7 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
                                  "); the KV write kernel bypasses the table");
       }
     }
-    verified_table_ = kv.BlockTable();
+    verified_tables_.push_back(kv.BlockTable());
   }
   if (!in.qg || !in.k || !in.v || !in.idxqk || !w.q_norm || !w.k_norm || !w.idx_q_norm || !w.idx_k_norm ||
       !w.k_descale || !w.v_descale || !positions) {
@@ -149,7 +174,7 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
   const int hq = dims_.heads_q, hkv = dims_.heads_kv, ratio = dims_.compress_ratio;
   uint16_t* q_out = arena.Alloc<uint16_t>(static_cast<size_t>(T) * hq * dims_.head_dim);
   uint16_t* idx_q = arena.Alloc<uint16_t>(static_cast<size_t>(T) * dims_.index_heads * dims_.index_dim);
-  uint16_t* attn_out = arena.Alloc<uint16_t>(static_cast<size_t>(T) * hq * dims_.head_dim);
+  uint16_t* attn_out = out != nullptr ? out : arena.Alloc<uint16_t>(static_cast<size_t>(T) * hq * dims_.head_dim);
   const int nsplit_cap = CeilDiv(ntiles_max_, TilesPerSplit(T, ntiles_max_));  // what ArenaBytes(T) reserves
   float* part_acc = arena.Alloc<float>(static_cast<size_t>(T) * hkv * nsplit_cap * group_ * dims_.head_dim);
   float* part_ml = arena.Alloc<float>(static_cast<size_t>(T) * hkv * nsplit_cap * group_ * 2);
@@ -170,10 +195,10 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
   prep.rope3 = rope3;
   prep.sec_h = dims_.mrope_sec_h;
   prep.sec_w = dims_.mrope_sec_w;
-  prep.rope_table = rope_table_.data();
+  prep.rope_table = rope_table;
   prep.q_out = q_out;
   prep.idx_q_out = idx_q;
-  prep.raw_keys = raw_keys_.data();
+  prep.raw_keys = raw_keys;
   prep.kv_cache = kv.Data();
   prep.T = T;
   prep.heads_q = hq;
@@ -191,14 +216,14 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
 
   // ---- 2. block keys of the blocks completing in this chunk ----
   Q4QsaBlockKeyArgs bk{};
-  bk.raw_keys = raw_keys_.data();
+  bk.raw_keys = raw_keys;
   bk.idx_k_norm = w.idx_k_norm;
   bk.inv_freq = inv_freq_.data();
   bk.positions = positions;
-  bk.rope_table = rope_table_.data();
+  bk.rope_table = rope_table;
   bk.sec_h = dims_.mrope_sec_h;
   bk.sec_w = dims_.mrope_sec_w;
-  bk.block_keys = block_keys_.data();
+  bk.block_keys = block_keys;
   bk.T = T;
   bk.ratio = ratio;
   bk.index_dim = dims_.index_dim;
@@ -215,7 +240,7 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
     const int rows = std::min(score_rows_, T - r0);
     Q4QsaScoreArgs sc{};
     sc.idx_q = idx_q;
-    sc.block_keys = block_keys_.data();
+    sc.block_keys = block_keys;
     sc.positions = positions;
     sc.scores = scores_.data();
     sc.row0 = r0;
@@ -281,9 +306,26 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
   R4DX_HIP_CHECK(r4dx_q4_qsa_attn(&at, stream));
   if (mark_fn) mark_fn("qsa.attn");
 
-  valid_pos_ = first_pos + T;
+  valid_pos = first_pos + T;
   last_idx_q_ = idx_q;
   return attn_out;
+}
+
+void QsaLayerCore::ExportState(QsaSeqState& seq, int pos, hipStream_t stream) const {
+  if (pos < 0 || pos > seq.ctx_ || pos > dims_.max_ctx) {
+    throw std::out_of_range("QsaLayerCore::ExportState: pos " + std::to_string(pos) +
+                            " exceeds the slot's or the layer's context");
+  }
+  if (pos > 0) {
+    const int blocks = std::min(CeilDiv(pos, dims_.compress_ratio), max_blocks_);
+    R4DX_HIP_CHECK(hipMemcpyAsync(seq.raw_keys_.data(), raw_keys_.data(),
+                                  static_cast<size_t>(pos) * dims_.index_dim * sizeof(uint16_t), hipMemcpyDeviceToDevice, stream));
+    R4DX_HIP_CHECK(hipMemcpyAsync(seq.block_keys_.data(), block_keys_.data(),
+                                  static_cast<size_t>(blocks) * dims_.index_dim * sizeof(uint16_t), hipMemcpyDeviceToDevice, stream));
+    R4DX_HIP_CHECK(hipMemcpyAsync(seq.rope_table_.data(), rope_table_.data(), static_cast<size_t>(pos) * 3 * sizeof(int32_t),
+                                  hipMemcpyDeviceToDevice, stream));
+  }
+  seq.valid_pos_ = pos;
 }
 
 }  // namespace r4dx::model::qwen4moe

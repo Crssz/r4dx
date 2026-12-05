@@ -161,6 +161,13 @@ void Qwen4MoeGdn::Forward(hipStream_t s, core::Arena& arena, GdnStateManager& st
             Vi = static_cast<int>(V_);
   const float scale = 1.0f / std::sqrt(static_cast<float>(K_));
   const int32_t slot = states.SlotForSeq(0);
+  const bool batched = call.num_seqs > 0;
+  if (batched) {
+    if (call.is_prefill || call.num_seqs != T || call.batch_cu == nullptr || call.batch_cache_idx == nullptr ||
+        call.batch_sidx == nullptr || spec || states.WriteOnce() || states.MaxDecodeWindow() != 1) {
+      Fail("a batched call is a plain decode: T == num_seqs rows of one token, a window-1 state manager, the three batch arrays set");
+    }
+  }
 
   // Prefill: the w4a16 projections launch up to 256 rows per GEMM (one cast + one launch per 256 rows, not per 64).
   ScopedW4a16WideRows wide(call.is_prefill && T > 64 && !Legacy() ? 1024 : 0);
@@ -204,7 +211,7 @@ void Qwen4MoeGdn::Forward(hipStream_t s, core::Arena& arena, GdnStateManager& st
 
   if (call.mark != nullptr) (*call.mark)("gdn.z");
   // ---- the GDN core -----------------------------------------------------------------------------------------------
-  const int32_t* cache_idx_dev = control.CacheIdx(slot);
+  const int32_t* cache_idx_dev = batched ? call.batch_cache_idx : control.CacheIdx(slot);
   uint16_t* q_buf = arena.Alloc<uint16_t>(static_cast<size_t>(T * Hg_ * K_));
   uint16_t* k_buf = arena.Alloc<uint16_t>(static_cast<size_t>(T * Hg_ * K_));
   uint16_t* v_buf = arena.Alloc<uint16_t>(static_cast<size_t>(T * H_ * V_));
@@ -266,6 +273,19 @@ void Qwen4MoeGdn::Forward(hipStream_t s, core::Arena& arena, GdnStateManager& st
       }
       if (call.mark != nullptr) (*call.mark)("gdn.norm");
     }
+  } else if (batched) {
+    // N sequences, one token each (docs/qwen4moe-batch.md): one conv_update and one recurrent_update launch over all of them, a
+    // workgroup per sequence. cu = {0, 1, .., N}; every sequence reads and writes its own state slot (cache_idx == sidx).
+    core::r4d::GdnConvUpdate(mixed_qkv, conv_dim_, w_.conv1d_weight, /*bias=*/nullptr, states.ConvBase(), states.ConvSeqStride(),
+                             states.ConvDimStride(), states.ConvTokStride(), static_cast<int>(states.StateLenMax()),
+                             cache_idx_dev, /*ci_stride=*/1, /*num_accepted=*/nullptr, q_buf, k_buf, v_buf, call.batch_cu,
+                             /*N=*/static_cast<int>(call.num_seqs), Hi, Hgi, Ki, Vi, static_cast<int>(width_),
+                             /*max_query_len=*/static_cast<int>(states.MaxDecodeWindow()), s);
+    core::r4d::GdnRecurrentUpdate(q_buf, k_buf, v_buf, a_buf, b_buf, /*ab_stride=*/H_, /*ab_is_bf16=*/1, w_.A_log, w_.dt_bias,
+                                  states.RecurrentBase(), states.RecurrentSlotStride(), states.RecurrentHeadStride(), out_core,
+                                  call.batch_cu, call.batch_sidx, /*indices_stride=*/states.MaxDecodeWindow(),
+                                  /*num_accepted=*/nullptr, z_buf, w_.norm_weight, eps_, sigmoid_gate_ ? kActSigmoid : kActSilu,
+                                  /*N=*/static_cast<int>(call.num_seqs), Hi, Hgi, Ki, Vi, scale, kSoftplusThr, s);
   } else if (spec && !call.is_prefill) {
     // The speculative window (gdn_layer.cpp's decode / verify branch, same calls): ONE conv_update over the T rows reading its
     // history at the offset the previous window's acceptance left, then

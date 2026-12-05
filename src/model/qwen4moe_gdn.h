@@ -71,6 +71,17 @@ struct Qwen4MoeGdnCall {
   bool verify = false;
   const int32_t* num_accepted = nullptr;
   const int32_t* gdn_pending = nullptr;
+  // ---- batched decode (docs/qwen4moe-batch.md) --------------------------------------------------------------------------
+  // num_seqs > 0: T == num_seqs rows, row r the next token of sequence r, a plain decode (!is_prefill, a window-1 non-write-once
+  // state manager of max_seqs >= num_seqs): libr4d's conv_update / recurrent_update run ONE launch over all sequences with the
+  // caller's per-step device arrays instead of the control cache's single-sequence ones:
+  //   batch_cu         int32 [num_seqs + 1]  0, 1, ..., num_seqs
+  //   batch_cache_idx  int32 [num_seqs]      the physical state slot of row r (GdnStateManager::SlotForSeq)
+  //   batch_sidx       int32 [num_seqs]      the slot row r's recurrent state is written to (window 1: the same)
+  int64_t num_seqs = 0;
+  const int32_t* batch_cu = nullptr;
+  const int32_t* batch_cache_idx = nullptr;
+  const int32_t* batch_sidx = nullptr;
   // Profiling: called with a phase name right after each phase's launches are enqueued ("proj", "scan", "out_proj"); the caller records an event.
   const std::function<void(const char*)>* mark = nullptr;
 };

@@ -82,6 +82,29 @@ void PleLayer::Forward(hipStream_t stream, core::Arena& arena, uint16_t* h, cons
         "conv");
 }
 
+void PleLayer::ForwardRows(hipStream_t stream, core::Arena& arena, uint16_t* h, const uint16_t* emb, int64_t rows,
+                           const std::vector<uint16_t*>& states) {
+  if (rows <= 0) return;
+  if (static_cast<int64_t>(states.size()) != rows) Fail("ForwardRows: one conv state per row");
+  const int64_t channels = static_cast<int64_t>(cfg_.hc) * cfg_.hidden;
+  uint16_t* kp = arena.Alloc<uint16_t>(static_cast<size_t>(rows * channels));
+  uint16_t* gv = arena.Alloc<uint16_t>(static_cast<size_t>(rows * channels));
+  uint16_t* value = arena.Alloc<uint16_t>(static_cast<size_t>(rows * cfg_.hidden));
+  uint16_t* gvn = arena.Alloc<uint16_t>(static_cast<size_t>(rows * channels));
+
+  ApplyBf16Linear(stream, arena, *w_.key_proj, emb, kp, rows);
+  ApplyBf16Linear(stream, arena, *w_.value_proj, emb, value, rows);
+  Check(q4x_ple_gate_value_bf16(kp, h, value, w_.norm_key, w_.norm_query, gv, rows, cfg_.hc, cfg_.hidden, cfg_.eps,
+                                stream),
+        "gate / value");
+  Check(q4x_grouped_rmsnorm_bf16(gv, w_.norm_conv, gvn, rows, cfg_.hc, cfg_.hidden, cfg_.eps, stream), "norm_conv");
+  for (int64_t r = 0; r < rows; ++r) {
+    Check(q4x_ple_conv_bf16(gvn + r * channels, gv + r * channels, w_.conv1d, states[static_cast<size_t>(r)],
+                            h + r * channels, 1, static_cast<int>(channels), cfg_.conv_kernel, cfg_.conv_dilation, stream),
+          "conv (row)");
+  }
+}
+
 void PleLayer::CommitSpec(hipStream_t stream, const uint16_t* pre_state, const uint16_t* gvn, int n_commit) {
   const int channels = cfg_.hc * cfg_.hidden;
   const int state_len = (cfg_.conv_kernel - 1) * cfg_.conv_dilation;

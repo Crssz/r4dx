@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "quant_linear.h"
 #include "r4dx/core/arena.hpp"
@@ -69,6 +70,13 @@ class PleLayer {
   // [rows, hc * hidden] norm_conv output there before mutating `state_` (for speculative CommitSpec).
   void Forward(hipStream_t stream, core::Arena& arena, uint16_t* h, const uint16_t* emb, int64_t rows,
                uint16_t* gvn_capture = nullptr);
+
+  // Batched decode (docs/qwen4moe-batch.md): `rows` rows that are the NEXT token of `rows` independent sequences. Everything but the
+  // conv is row-independent and runs over all rows in one launch (the two projections, the gate / value launch, norm_conv); the
+  // dilated conv steps each row against its own sequence's state, states[r] (bf16 [channels, 9], as StateElems()): one conv launch per
+  // row with rows = 1, the launch a single-sequence decode step makes. This object's own state is untouched.
+  void ForwardRows(hipStream_t stream, core::Arena& arena, uint16_t* h, const uint16_t* emb, int64_t rows,
+                   const std::vector<uint16_t*>& states);
 
   // Commits `n_commit` leading rows of a verify call whose pre-verify conv state was saved in `pre_state`
   // and whose `norm_conv` output was captured into `gvn` ([>= n_commit, hc * hidden]).

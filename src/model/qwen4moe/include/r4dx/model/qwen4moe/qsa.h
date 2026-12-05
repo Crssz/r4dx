@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <vector>
 
 #include "r4dx/core/arena.hpp"
 #include "r4dx/core/device_buffer.hpp"
@@ -68,6 +69,30 @@ struct QsaInputs {
   const uint16_t* idxqk = nullptr;  // [T, (index_heads + 1) * index_dim]
 };
 
+// The per-sequence state of one QSA layer for BATCHED decode (docs/qwen4moe-batch.md): what QsaLayerCore owns for its single
+// sequence, minus the selection scratch (shared, the rows of a step run one after another on the stream) -- raw index keys
+// [ctx, index_dim], block keys [ctx / ratio, index_dim], the per-slot rope table [ctx][3] and the valid-position count. One per
+// batch slot per QSA layer, sized for the slot's context (--batch-ctx), not the model's max_ctx. The fp8 KV of the slot is a
+// PagedKvCache of the caller's, as for the single sequence.
+class QsaSeqState {
+ public:
+  QsaSeqState(const QsaDims& dims, int ctx);  // ctx tokens (a multiple of dims.compress_ratio is not required)
+  int Ctx() const { return ctx_; }
+  int ValidPositions() const { return valid_pos_; }
+  void SetValidPositions(int pos) { valid_pos_ = pos; }
+  size_t Bytes() const { return raw_keys_.bytes() + block_keys_.bytes() + rope_table_.bytes(); }
+  // Device bytes of one slot's state per token of context (raw keys + block keys + rope table), for the memory formula.
+  static size_t BytesPerToken(const QsaDims& dims);
+
+ private:
+  friend class QsaLayerCore;
+  int ctx_ = 0;
+  int valid_pos_ = 0;
+  core::DeviceBuffer<uint16_t> raw_keys_;
+  core::DeviceBuffer<uint16_t> block_keys_;
+  core::DeviceBuffer<int32_t> rope_table_;
+};
+
 class QsaLayerCore {
  public:
   static constexpr int kMaxChunk = 256;  // queries per Forward
@@ -98,9 +123,18 @@ class QsaLayerCore {
   // std::runtime_error / std::out_of_range on a violated precondition or a failed launch.
   // rope3: device int32 [T][3], the (t, h, w) rope position of each row (images: HF get_rope_index), or null = positions[t]
   // on every axis (text). Every row's rope position is also kept per cache slot (the block keys rope at their first slot's).
+  //
+  // Batched decode: `seq` != null runs the chunk against THAT sequence's state (its raw / block keys, rope table and valid-position
+  // count; `kv` is then the slot's cache) instead of this object's own, and `out` != null makes attn_out land there ([T, heads_q *
+  // head_dim] bf16, the caller's) instead of in the arena. Both default to null: the single-sequence call, unchanged. The selection /
+  // score scratch stays this object's (one launch chain after another on the stream). T == 1 is the decode launch chain, byte for byte.
   uint16_t* Forward(hipStream_t stream, core::Arena& arena, const QsaInputs& in, const QsaWeights& w,
                     attention::PagedKvCache& kv, int first_pos, int T, const int32_t* positions,
-                    const int32_t* rope3 = nullptr);
+                    const int32_t* rope3 = nullptr, QsaSeqState* seq = nullptr, uint16_t* out = nullptr);
+
+  // Copies the first `pos` positions of this layer's own state (raw keys, block keys, rope table) into `seq` and marks them valid
+  // (BatchImport). Enqueued on `stream`; `seq` must hold at least `pos` positions.
+  void ExportState(QsaSeqState& seq, int pos, hipStream_t stream) const;
 
   // ---- diagnostics / tests ----
   // Selection of the LAST Forward, rows = chunk rows: sel_tokens [kMaxChunk, SelectStride()] int32 (ascending
@@ -129,7 +163,7 @@ class QsaLayerCore {
   int score_rows_ = 0;    // query rows scored per pass (score scratch rows)
   int ntiles_max_ = 0;    // ceil((budget + ratio - 1) / 256)
   int valid_pos_ = 0;
-  const int32_t* verified_table_ = nullptr;  // the KV cache block table last checked to be the identity (Forward)
+  std::vector<const int32_t*> verified_tables_;  // the KV cache block tables checked to be the identity (Forward): one per cache seen
   float inv_freq_host_[32] = {};
   const uint16_t* last_idx_q_ = nullptr;
   core::DeviceBuffer<float> inv_freq_;

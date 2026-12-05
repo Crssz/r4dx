@@ -220,9 +220,42 @@ void LoadExpertClassSharded(const SafetensorsReader& r, const LinearLoadMeta& me
     case Layout::kW8a16:
       throw std::runtime_error(kWho + prefix + "class " + cls +
                                ": w8a16 is not supported for qwen4_moe experts");
-    case Layout::kMxfp8:
-      throw std::runtime_error(kWho + prefix + "class " + cls +
-                               ": mxfp8 is not supported for qwen4_moe experts");
+    case Layout::kMxfp8: {
+      // docs/qwen4moe-fp8.md: whole 16-row tiles / 32-K groups per rank (tp_shard.h kW8Wq at group 32 + kMxfp8Ws),
+      // all E experts back to back, plus the [E] pointer tables of the grouped MXFP8 MoE kernels.
+      const std::vector<tp::ByteRun> pq = plan_of(shape(tp::Part::kW8Wq, 32)), ps = plan_of(shape(tp::Part::kMxfp8Ws, 32));
+      const size_t perq = RunsBytes(pq), pers = RunsBytes(ps);
+      std::vector<uint8_t> hq(static_cast<size_t>(E) * perq), hs(static_cast<size_t>(E) * pers);
+      for (int64_t e = 0; e < E; ++e) {
+        const std::string base = ExpertBase(prefix, e, cls);
+        CheckMxfp8Shape(r, base, N, K);
+        GatherInto(r, base + r4dx_convert::mxfp8::kWqSuffix, pq, hq.data() + static_cast<size_t>(e) * perq);
+        GatherInto(r, base + r4dx_convert::mxfp8::kWsSuffix, ps, hs.data() + static_cast<size_t>(e) * pers);
+      }
+      st.mx_wq = core::DeviceBuffer<uint8_t>(hq.size());
+      st.mx_ws = core::DeviceBuffer<uint8_t>(hs.size());
+      CopyToDevice(st.mx_wq.data(), hq.data(), hq.size());
+      CopyToDevice(st.mx_ws.data(), hs.data(), hs.size());
+      std::vector<uint64_t> tq(static_cast<size_t>(E)), ts(static_cast<size_t>(E));
+      for (int64_t e = 0; e < E; ++e) {
+        uint8_t* dq = st.mx_wq.data() + static_cast<size_t>(e) * perq;
+        uint8_t* ds = st.mx_ws.data() + static_cast<size_t>(e) * pers;
+        tq[static_cast<size_t>(e)] = reinterpret_cast<uint64_t>(dq);
+        ts[static_cast<size_t>(e)] = reinterpret_cast<uint64_t>(ds);
+        QuantLinear q;
+        q.layout = Layout::kMxfp8;
+        q.N = rn;
+        q.K = rk;
+        q.mx_wq = core::DeviceBuffer<uint8_t>::View(dq, perq);
+        q.mx_ws = core::DeviceBuffer<uint8_t>::View(ds, pers);
+        experts[static_cast<size_t>(e)].*member = std::move(q);
+      }
+      st.mx_wq_ptrs = core::DeviceBuffer<uint64_t>(static_cast<size_t>(E));
+      st.mx_ws_ptrs = core::DeviceBuffer<uint64_t>(static_cast<size_t>(E));
+      R4DX_HIP_CHECK(hipMemcpy(st.mx_wq_ptrs.data(), tq.data(), tq.size() * 8, hipMemcpyHostToDevice));
+      R4DX_HIP_CHECK(hipMemcpy(st.mx_ws_ptrs.data(), ts.data(), ts.size() * 8, hipMemcpyHostToDevice));
+      break;
+    }
     case Layout::kTrellis: {
       const TrellisLinearSpec& ts0 = TrellisFor(meta, base0);
       const int bits = ts0.bits;
@@ -538,6 +571,7 @@ Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qw
   meta.trellis = ParseTrellisMetadata(c.info_.metadata, path);
   CheckTrellisChoice(meta.trellis, /*rotated=*/false, c.info_.body_layout, path);
   meta.w4a16 = CheckQuantGroups(c.info_.metadata, path, c.info_.body_layout, c.info_.head_layout, Layout::kBf16);
+  meta.mxfp8 = CheckMxfp8Choice(c.info_.metadata, path, c.info_.body_layout, c.info_.head_layout);
   CheckW4a16GroupTensors(reader, meta.w4a16.groups, path);
   CheckTrellisTensors(reader, meta.trellis, path);
   if (meta.w4a16.check_default_per_linear) LogW4a16Groups(meta.w4a16.groups, path);

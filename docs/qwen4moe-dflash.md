@@ -55,3 +55,18 @@ Chat template + thinking on (prompts from `r4dx-cli --think on --dump-token-ids`
 p_min 0.3 is never worse than 0 at k >= 4. TP1 (device-1 pinned, plain ~120 tok/s), k=4 p_min=0.3, 256 tokens: 1.33x-2.25x,
 all identical. Compare MTP on TP2 (server, temp 0): `--mtp 2` ~206 tok/s, adaptive 163-214. DFlash k=5 p_min=0.3 is ahead on
 code/math and level on prose. Raw files: `E:\models\r4dx\q4moe\dflash\`.
+## Sampled decode (temperature > 0)
+
+`DecodeStepDflashSampled` is sample-and-match, the same as `DecodeStepMtpSampled`. Each verify row is sampled with one uniform draw, and the
+round continues while the sample equals the draft. That is one draw per emitted token, so a fixed seed emits the plain sampled sequence.
+Verified with r4dx-cli `--tp 2 --temperature 0.7 --top-p 0.95 --top-k 20 --seed 1234` (300 tokens): the text is identical with and without
+`--dflash`, and decode is 294 vs 133 tok/s. TP2 checks the rng state on both ranks after every round.
+
+Server smoke (TP2, `--dflash-k 5 --dflash-p-min 0.3`, 600-token answers):
+- chat: 215 tok/s at temp 0, 220 at 0.7, 218 at 1.0;
+- greedy repeat byte-identical;
+- SSE stream with [DONE];
+- tool call and tool round trip;
+- multi-turn prefix reuse.
+
+Compared with `--mtp 2`: 206 tok/s at temp 0, 184 at 0.7.

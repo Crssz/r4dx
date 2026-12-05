@@ -211,6 +211,10 @@ class Qwen4MoeModel {
   // argmax confirms, inject the committed rows' taps into the drafter, commit. Returns the accepted drafts then the bonus token
   // (1..k+1 tokens): the greedy continuation, up to the verify window's batched-GEMM rounding.
   std::vector<int32_t> DecodeStepDflashGreedy(int32_t token_id, int64_t k, float p_min, int64_t n_min, int64_t* walk_len_out = nullptr);
+  // temperature > 0: sample-and-match over the verify rows (as DecodeStepMtpSampled); same emitted sequence as plain sampling.
+  std::vector<int32_t> DecodeStepDflashSampled(int32_t token_id, int64_t k, float p_min, int64_t n_min,
+                                               const kernels::SampleParams& params, std::mt19937_64& rng,
+                                               int64_t* walk_len_out = nullptr);
   const std::vector<int32_t>& LastDrafts() const { return last_drafts_; }
   struct DflashStats {
     int64_t rounds = 0, tokens = 0, drafted = 0, accepted = 0;
@@ -289,6 +293,8 @@ class Qwen4MoeModel {
   void InjectCaptured(int64_t rows, int64_t start_pos, int64_t min_pos = 0);
   std::vector<int32_t> DecodeStepMtpImpl(int32_t token_id, int64_t k, const kernels::SampleParams* params,
                                          std::mt19937_64* rng);
+  std::vector<int32_t> DecodeStepDflashImpl(int32_t token_id, int64_t k, float p_min, int64_t n_min, int64_t* walk_len_out,
+                                            const kernels::SampleParams* params, std::mt19937_64* rng);
   const uint16_t* WaitNgramRows();  // the PLE rows callback
   void DrainNgram() noexcept;
   // R4DX_Q4_PROFILE=1: every decode step's Timings is summed; the mean is printed to stderr by Reset() and the destructor.

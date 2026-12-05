@@ -47,15 +47,10 @@ std::vector<int32_t> Qwen4MoeLocalTextModel::DecodeStepDflashGreedy(int32_t toke
   return m_->DecodeStepDflashGreedy(token_id, k, p_min, n_min, walk_len_out);
 }
 
-// A temperature > 0 round is one plain sampled step (no rejection-sampled DFlash2 round for this arch).
 std::vector<int32_t> Qwen4MoeLocalTextModel::DecodeStepDflashSampled(int32_t token_id, int64_t k, float p_min, int64_t n_min,
                                                                      const kernels::SampleParams& params,
                                                                      std::mt19937_64& rng, int64_t* walk_len_out) {
-  if (params.temperature > 0.0f) {
-    if (walk_len_out != nullptr) *walk_len_out = 0;
-    return {m_->DecodeStepSampled(token_id, params, rng)};
-  }
-  return m_->DecodeStepDflashGreedy(token_id, k, p_min, n_min, walk_len_out);
+  return m_->DecodeStepDflashSampled(token_id, k, p_min, n_min, params, rng, walk_len_out);
 }
 
 StepProfile Qwen4MoeLocalTextModel::DecodeStepProfiled(int32_t) {

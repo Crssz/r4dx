@@ -834,15 +834,24 @@ std::vector<int32_t> Qwen4MoeTpModel::DecodeStepDflashGreedy(int32_t token_id, i
   if (walk_len_out != nullptr) *walk_len_out = (*walks)[0];
   return std::move(r[0]);
 }
-// A temperature > 0 round is one plain sampled step (no rejection-sampled DFlash2 round for this arch).
+// Sample-and-match (Qwen4MoeModel::DecodeStepDflashSampled): every rank draws from its own copy of the same rng over the same
+// merged verify rows, so the rounds and the rng states agree (checked, as for DecodeStepMtpSampled).
 std::vector<int32_t> Qwen4MoeTpModel::DecodeStepDflashSampled(int32_t token_id, int64_t k, float p_min, int64_t n_min,
                                                               const kernels::SampleParams& params, std::mt19937_64& rng,
                                                               int64_t* walk_len_out) {
-  if (params.temperature > 0.0f) {
-    if (walk_len_out != nullptr) *walk_len_out = 0;
-    return {DecodeStepSampled(token_id, params, rng)};
-  }
-  return DecodeStepDflashGreedy(token_id, k, p_min, n_min, walk_len_out);
+  if (!dflash_enabled_) throw std::runtime_error("Qwen4MoeTpModel::DecodeStepDflashSampled: no drafter is loaded (--dflash)");
+  auto rngs = std::make_shared<std::vector<std::mt19937_64>>(ranks_.size(), rng);
+  auto walks = std::make_shared<std::vector<int64_t>>(ranks_.size(), 0);
+  std::vector<std::vector<int32_t>> r = RunCollective([token_id, k, p_min, n_min, params, rngs, walks](Qwen4MoeModel& m, int slot) {
+    return m.DecodeStepDflashSampled(token_id, k, p_min, n_min, params, (*rngs)[static_cast<size_t>(slot)],
+                                     &(*walks)[static_cast<size_t>(slot)]);
+  });
+  RequireAllEqual(r, "DecodeStepDflashSampled round");
+  RequireAllEqual(*walks, "DecodeStepDflashSampled walk_len");
+  RequireRngsEqual(*rngs, "DecodeStepDflashSampled");
+  rng = (*rngs)[0];
+  if (walk_len_out != nullptr) *walk_len_out = (*walks)[0];
+  return std::move(r[0]);
 }
 void Qwen4MoeTpModel::SetDflashInjectionEnabled(bool enabled) {
   if (!dflash_enabled_) return;

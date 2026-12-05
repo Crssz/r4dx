@@ -1386,6 +1386,22 @@ void Qwen4MoeModel::InjectCaptured(int64_t rows, int64_t start_pos, int64_t min_
 
 std::vector<int32_t> Qwen4MoeModel::DecodeStepDflashGreedy(int32_t token_id, int64_t k, float p_min, int64_t n_min,
                                                            int64_t* walk_len_out) {
+  return DecodeStepDflashImpl(token_id, k, p_min, n_min, walk_len_out, /*params=*/nullptr, /*rng=*/nullptr);
+}
+
+// temperature > 0: sample-and-match, exactly as DecodeStepMtpImpl -- row i of the verify window is sampled with one uniform
+// draw and the round continues while the sample equals draft i. One draw per emitted token, so for a fixed seed the emitted
+// sequence is the plain sampled decode's (the drafts only decide how many rows one forward covers).
+std::vector<int32_t> Qwen4MoeModel::DecodeStepDflashSampled(int32_t token_id, int64_t k, float p_min, int64_t n_min,
+                                                            const kernels::SampleParams& params, std::mt19937_64& rng,
+                                                            int64_t* walk_len_out) {
+  if (params.temperature <= 0.0f) return DecodeStepDflashImpl(token_id, k, p_min, n_min, walk_len_out, nullptr, nullptr);
+  return DecodeStepDflashImpl(token_id, k, p_min, n_min, walk_len_out, &params, &rng);
+}
+
+std::vector<int32_t> Qwen4MoeModel::DecodeStepDflashImpl(int32_t token_id, int64_t k, float p_min, int64_t n_min,
+                                                         int64_t* walk_len_out, const kernels::SampleParams* params,
+                                                         std::mt19937_64* rng) {
   if (!dflash_) Fail("DecodeStepDflashGreedy: no drafter is loaded (Qwen4MoeModelOptions::dflash_container)");
   if (k < 0 || k > dflash_k_) Fail("DecodeStepDflashGreedy: k must be in [0, " + std::to_string(dflash_k_) + "]");
   if (!dflash_injection_) {
@@ -1438,17 +1454,49 @@ std::vector<int32_t> Qwen4MoeModel::DecodeStepDflashGreedy(int32_t token_id, int
   if (ple_enabled_) verify_ngram_pre = ngram_ids_->Snapshot();
   const auto t_verify0 = Clock::now();
   RunChunk(cands.data(), T, /*is_prefill=*/false, nullptr, nullptr, nullptr, /*verify=*/true);
-  const std::vector<int32_t> argmax = stages_.back()->HeadRows(T);
+  const bool sampled = (params != nullptr && params->temperature > 0.0f);
+  const float inv_t = sampled ? SummaryInvTemperature(*params) : 0.0f;
+  const bool use_summaries = sampled && inv_t > 0.0f;
+  std::vector<int32_t> argmax;
+  std::vector<kernels::RowSummary> summaries;
+  if (use_summaries) {
+    summaries = stages_.back()->HeadRowsSummary(T, inv_t);
+  } else if (!sampled) {
+    argmax = stages_.back()->HeadRows(T);
+  } else {
+    (void)stages_.back()->HeadRows(T);  // fills the rows' fp32 logits for LastHeadRowsLogitsRow
+  }
   const double verify_ms = MsSince(t_verify0);
 
-  // Greedy acceptance: draft i (cands[i + 1]) is confirmed iff the target's argmax after cands[i] equals it.
+  // Acceptance: row i's token (argmax, or one sample) is emitted; draft i (cands[i + 1]) is confirmed iff it equals that token.
+  const int64_t vocab = cfg_.vocab_size;
+  const int64_t m = static_cast<int64_t>(draft.tokens.size());
+  std::vector<int32_t> result;
+  result.reserve(static_cast<size_t>(T));
   int64_t accepted = 0;
-  while (accepted < static_cast<int64_t>(draft.tokens.size()) &&
-         argmax[static_cast<size_t>(accepted)] == draft.tokens[static_cast<size_t>(accepted)]) {
-    ++accepted;
+  for (;; ++accepted) {
+    int32_t tok = -1;
+    if (!sampled) {
+      tok = argmax[static_cast<size_t>(accepted)];
+    } else if (use_summaries) {
+      const double u = kernels::DrawUniform01(*rng);
+      const kernels::SummarySampleResult r = kernels::SampleFromSummary(summaries[static_cast<size_t>(accepted)], *params, u);
+      if (r.resolved) {
+        tok = r.token;
+      } else {
+        ++sampled_fallback_rows_;
+        const std::vector<float> row = stages_.back()->LastHeadRowsLogitsRow(accepted);
+        tok = kernels::SampleCanonical(row.data(), vocab, *params, u);
+      }
+    } else {
+      const std::vector<float> row = stages_.back()->LastHeadRowsLogitsRow(accepted);
+      tok = kernels::SampleCanonical(row.data(), vocab, *params, kernels::DrawUniform01(*rng));
+    }
+    result.push_back(tok);
+    if (accepted < m && tok == draft.tokens[static_cast<size_t>(accepted)]) continue;
+    break;
   }
   const int64_t committed = accepted + 1;  // the anchor + the accepted drafts
-  std::vector<int32_t> result(argmax.begin(), argmax.begin() + committed);  // accepted drafts, then the bonus token
 
   // The committed rows' own taps (rows 0 .. committed-1 of the window) go into the drafter's ring at its frontier, THEN the model
   // commits. The rejected rows' taps are never injected.

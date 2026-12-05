@@ -170,6 +170,11 @@ struct Qwen4MoeStageOptions {
   Qwen4MoeTapMode tap_mode = Qwen4MoeTapMode::kMix;
   std::optional<Qwen4MoeHcRefs> tap_hc_final;
   int64_t tap_ring = 0;  // rows of the host ring a slot owns
+  // ---- batched decode (docs/qwen4moe-batch.md). batch_slots > 0 gives every layer of this stage the state of N more sequences next to
+  // the single-sequence one: a GDN state manager of N sequences, N paged fp8 KV caches + N QSA key states per QSA layer (each batch_ctx
+  // tokens), N PLE conv states per PLE layer. Needs spec_window == 1 and no MTP layer; batch_ctx a multiple of 16 and <= max_ctx.
+  int batch_slots = 0;
+  int64_t batch_ctx = 0;
 };
 
 // Test hook: a named intermediate of the forward pass, handed to the callback with a DEVICE pointer that is valid on
@@ -189,7 +194,20 @@ struct Qwen4MoeCapture {
 };
 using Qwen4MoeCaptureFn = std::function<void(const Qwen4MoeCapture&)>;
 
+// One batched decode step (Qwen4MoeChunk::batch): row r is the NEXT token of the sequence in batch slot slots[r], at position pos[r]
+// (the slot's current length). Every row sits in its own slot, so the rows do not see each other.
+struct Qwen4MoeBatchRows {
+  int rows = 0;                          // 1..batch_slots
+  const int* slots = nullptr;            // [rows] distinct slots
+  const int64_t* pos = nullptr;          // [rows] position of row r's token
+  const int64_t* rope_delta = nullptr;   // [rows] rope position = pos + delta on all three axes (a conversation with images); null = 0
+};
+
 struct Qwen4MoeChunk {
+  // A batched decode step: rows == batch->rows, first_pos 0, !is_prefill, !verify; the stage's layers run all rows at once where an op is
+  // row-independent and per slot where it is not (GDN: one multi-sequence launch; QSA: one T == 1 chain per row on the slot's state; PLE: the
+  // conv per row on the slot's conv state). ple_rows then holds [rows, ple_embed_dim], row r the n-gram row of row r's token.
+  const Qwen4MoeBatchRows* batch = nullptr;
   int64_t rows = 0;       // 1..max_rows
   int64_t first_pos = 0;  // sequence position of row 0
   bool is_prefill = true; // false: a decode step (rows == 1) -- the GDN recurrent kernels, not the chunked scan
@@ -217,6 +235,12 @@ struct Qwen4MoeHeadRequest {
   enum class Kind { kLogits, kArgmax, kSummary };
   Kind kind = Kind::kLogits;
   float inv_temperature = 0.0f;  // kSummary
+};
+// The head of a batched step (Qwen4MoeStage::HeadBatch): tokens[r] = the greedy token of row r (every row), summaries[r] = row r's
+// top-K summary at inv_t[r] (only the rows with inv_t[r] > 0; empty when no row asked).
+struct Qwen4MoeBatchHead {
+  std::vector<int32_t> tokens;
+  std::vector<kernels::RowSummary> summaries;
 };
 struct Qwen4MoeHeadResult {
   std::vector<float> logits;  // kLogits: the last row's fp32 logits [vocab]
@@ -268,6 +292,18 @@ class Qwen4MoeStage {
   std::vector<int32_t> HeadRows(int64_t rows);
   std::vector<kernels::RowSummary> HeadRowsSummary(int64_t rows, float inv_temperature);
   std::vector<float> LastHeadRowsLogitsRow(int64_t row);
+
+  // ---- batched decode (options.batch_slots > 0; docs/qwen4moe-batch.md) ------------------------------------------------
+  int BatchSlots() const;
+  int64_t BatchCtx() const;
+  // Device bytes the batch state of this stage holds (GDN + KV + QSA keys + PLE conv, all slots).
+  int64_t BatchBytes() const;
+  // Copies the single-sequence state of the sequence at `pos` tokens (a prefill's end) into batch slot `slot`: the GDN recurrent + conv state,
+  // the QSA fp8 KV prefix and key state, the PLE conv state. Synchronous.
+  void BatchImport(int slot, int64_t pos);
+  // The head of a batched step over the residual just run (rows == chunk.batch->rows): the final mixer and lm_head on every row;
+  // inv_t[r] > 0 asks for row r's top-K summary. Under TP a collective: every rank passes the same rows and inv_t.
+  Qwen4MoeBatchHead HeadBatch(int64_t rows, const std::vector<float>& inv_t);
 
   // ---- MTP self-speculation head (HasMtp(), last stage) -------------------------------------------------------------
   void SaveMtpSeed(int64_t row);

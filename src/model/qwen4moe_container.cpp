@@ -333,7 +333,9 @@ Qwen4MoeContainerInfo Qwen4MoeContainer::Inspect(const std::string& path, std::o
   info.has_trellis = info.trellis.has_value();
   info.body_layout = body ? *body : (info.has_trellis ? Layout::kTrellis : Layout::kBf16);
   info.head_layout = head ? (*head == Layout::kTrellis ? Layout::kW4a16 : *head)
-                          : (reader.Has("lm_head.w4a16.wq") ? Layout::kW4a16 : Layout::kBf16);
+                          : (reader.Has("lm_head.w4a16.wq")   ? Layout::kW4a16
+                             : reader.Has("lm_head.mxfp8.wq") ? Layout::kMxfp8  // docs/qwen4moe-fp8.md
+                                                              : Layout::kBf16);
   const LinearLoadMeta meta = MakeMeta(reader, metadata, path, info.body_layout, info.head_layout);
 
   const int64_t H = c.hidden_size, S = c.hc_count * H, lr = c.hc_lowrank;

@@ -86,6 +86,56 @@ This is Radiance's `RADIANCE_HC_QUANT_E4M3=1` idea. Radiance reports +12.9% MTP 
 - **GPU OverDrive tuning** (-80 mV, 1385 MHz MCLK, 330 W). This is Linux sysfs; on Windows it would be a manual Adrenalin
   setting. Decode is memory-bound, so a higher memory clock would help directly.
 
+## Follow-up: lossless FP8 tuning (2026-12-05)
+
+Measured on TP2 with the FP8 container. Every change keeps the output bits.
+
+### Where decode time goes
+
+`R4DX_Q4_PROF_SKIP=<blocks>` is for profiling only, and its output is garbage. It skips the named blocks, so the drop in step
+time is each block's cost in the real TP2 pipeline. The plain decode step was 7.79 ms.
+
+| block | cost per step |
+|---|---|
+| HC | 1.52 ms |
+| GDN | 1.44 ms |
+| routed experts | 1.28 ms |
+| router + shared expert | 0.94 ms |
+| QSA | 0.91 ms |
+| all-reduce | 0.37 ms |
+| lm_head | 0.26 ms |
+| everything else | about 1.0 ms |
+
+- **lm_head:** the FP8 head GEMV already runs at bandwidth: about 640 GB/s in tool_mxfp8_gemm_bench, and the fallback tuning is
+  within 1% of the best. There is nothing lossless to gain there.
+- **Graph census** (`R4DX_Q4_GRAPH_STATS=1`): about 930 kernels per step per rank.
+
+### Changes
+
+- **MXFP8 MoE down at SK 1.** The rank's expert down has K = 256. At SK 8 each split is exactly one 32-K group, so the split
+  sum is the same fma chain as SK 1, in the same order, and each group's product times its scale is exact. SK 1 skips the
+  LDS split reduction. In `tool_mxfp8_moe_prefill_bench`:
+  - prefill down, 1024-row chunk: 1628 -> 412 us
+  - prefill down, 64-row segment: 841 -> 223 us
+  - decode down, 48 pairs: 41.5 -> 27.5 us
+  - prefill gate_up with MB 3 and NT 1: +9% (WV / MB / NPW / NT never change a row's bits)
+- **Decode router and shared expert as one GEMV.** [router | shared gate | shared up] runs as a single bf16 GEMV at the router's
+  SK. A row depends only on SK. `test_gpu_fuse_decode` FuseMoeCat checks it bit for bit. `R4DX_Q4_DEC_CAT=0` turns it off.
+
+### Results
+
+- **32k prefill TTFT:** 7.97 -> 6.20 s. The logits fnv is unchanged (b6fc6685468259f2).
+- **Plain decode:** 127.4 -> about 134 tok/s.
+- **DFlash k5:** code 211.4, C++ 201.2, math 282.5, chat 178.4, story 154.9 tok/s, with acceptance identical to the run before.
+
+### Checked, nothing found
+
+- **HC prefill tiling** (Gemm1 MT, UpMix RI): no gain at any value.
+  - `tool_q4moe_hc_prefill_bench` puts up_mix at 225 us and gemm1 at 101 us per 1024-row call, about 0.6 s of a 32k prefill.
+  - Closing that would take a kernel rewrite. It is the next prefill item.
+- **NT 0 on the decode expert GEMVs:** it looked faster in the bench only because of L3 reuse. In the model it made no difference.
+- **64-token segments:** they re-read about 330 MB of expert weights per layer, which is a bandwidth floor. Only larger chunks
+  help.
 ## Files
 
 - `src/model/qwen4moe/kernels/hc_fused.hip`: tile kernels (`SliceTile`, `HcPrep*TileKernel`) and MXFP8 kernels (`Mx*`).

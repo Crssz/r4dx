@@ -140,6 +140,42 @@ time is each block's cost in the real TP2 pipeline. The plain decode step was 7.
 - **NT 0 on the decode expert GEMVs:** it looked faster in the bench only because of L3 reuse. In the model it made no difference.
 - **64-token segments:** they re-read about 330 MB of expert weights per layer, which is a bandwidth floor. Only larger chunks
   help.
+## Follow-up 2: all-reduce overlap and GDN decode stacking (2026-12-05)
+
+Both changes are lossless. Each one has an env var that turns it off.
+
+### TP2 prefill: overlap the all-reduce with compute
+
+`Qwen4MoeStage::RunLayersOverlap`: under `--tp 2` a prefill chunk is 2048 rows, run as two 1024-row halves. Each mixer and MoE block runs on half 0, then half 1. Half 0's all-reduce runs on its own stream (`ar_stream`) while the block runs on half 1. The next block's `Prep` of a half waits only for that half's all-reduce. Both ranks issue the all-reduces in the same order (h0, h1 per block). Bits do not change: the logits do not depend on the chunk size, and the halves are the 1024-row chunks of before.
+- Eligible: TP, prefill, no capture/verify/only_layer, ≥ 1024 rows, grouped w4a16 MoE layers. Tap/PLE layers finish both halves first.
+- The default chunk under `--tp 2` is now 2048 (`qwen4moe_model.cpp`). `R4DX_Q4_AR_OVERLAP=0` restores 1024 rows and the serial path.
+
+| TP2 TTFT | off (1024 serial) | overlap 2048 | overlap 4096 |
+|---|---|---|---|
+| 8k | 1.55 s | 1.49-1.54 s | |
+| 32k | 6.18-6.20 s | 5.55-5.62 s | 5.65 s |
+
+Logits fnv: 8k 1a694a52899522e5, 32k b6fc6685468259f2. These are unchanged.
+
+### Decode: stacked GDN input projections
+
+The GDN layer used to run four input GEMVs per decode step. It now runs two:
+- `[in_proj_qkv | in_proj_z]` (MXFP8) runs as one GEMV.
+- `[in_proj_a | in_proj_b]` (bf16) runs as one GEMV.
+
+This removes 60 launches per rank per step. MXFP8 row tiles are row-tile major, so stacking along N is a byte concatenation. A row's bits depend only on its split-K, and the stacked launch asserts the same SK. The container's qkv/z become `DeviceBuffer::View`s into the stack, so VRAM does not change (18.14 GiB at 8k). `R4DX_Q4_GDN_FUSE=0` turns this off.
+
+| plain decode (TP2) | before | stacked |
+|---|---|---|
+| DFlash tool, 5 prompts | 134.3-134.6 tok/s | 137.2-138.3 tok/s |
+| prefill bench, 4k ctx | 131.9 tok/s | 133.3-134.2 tok/s |
+
+DFlash rounds and acceptance are identical on all 5 prompts, with output "identical". After both changes, DFlash runs at: code 212.8, C++ 209.1, math 287.2, chat 182.9 and story 155.6 tok/s.
+
+### Tried, no gain (reverted)
+
+- **SwiGLU fused into the MXFP8 expert down GEMV.** Each block recomputed the 256-wide `silu(g)*u` row: 40 fewer launches per rank, same bits, 137.4 vs 137.4 tok/s. The removed launch was not on the critical path. Fewer launches by itself is not the lever. Stacking GEMVs that are too small to fill the GPU is.
+- `R4DX_Q4_GRAPH_STATS=1` now also prints the kernel names of the first two captured graphs. This is the census used to choose these targets.
 ## Files
 
 - `src/model/qwen4moe/kernels/hc_fused.hip`: tile kernels (`SliceTile`, `HcPrep*TileKernel`) and MXFP8 kernels (`Mx*`).

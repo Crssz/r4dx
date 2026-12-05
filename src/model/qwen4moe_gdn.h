@@ -109,6 +109,12 @@ class Qwen4MoeGdn {
 
  private:
   Qwen4MoeGdnRefs w_;
+  // The decode step (T == 1) stacks [in_proj_qkv | in_proj_z] (MXFP8, one GEMV) and [in_proj_a | in_proj_b] (bf16, one GEMV):
+  // a row's bits depend on its split-K only, which the stacked launch keeps. R4DX_Q4_GDN_FUSE=0 turns it off.
+  // An MXFP8 qkv / z pair is moved, not copied: the refs' in_proj_qkv / in_proj_z become non-owning views into qkvz_,
+  // so they must not be used after this layer is destroyed (the stage owns the layer; the container outlives no use).
+  QuantLinear qkvz_;
+  core::DeviceBuffer<uint16_t> ab_w_;
   int64_t hidden_, Hg_, H_, K_, V_, width_, key_dim_, value_dim_, conv_dim_;
   float eps_;
   bool sigmoid_gate_;

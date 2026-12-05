@@ -98,6 +98,8 @@ bool ProfSkip(const char* key) {
   return !list.empty() && list.find("," + std::string(key) + ",") != std::string::npos;
 }
 
+int g_graph_printed = 0;  // R4DX_Q4_GRAPH_STATS: graphs whose kernel names were printed
+
 // Records `record()` into a HIP graph on `s` and instantiates it into *exec. False (nothing recorded, stream usable)
 // when capture cannot begin / end / instantiate. If `record` throws, the capture is ended and the partial graph
 // destroyed before the exception propagates, so the stream is never left in capture mode.
@@ -129,13 +131,23 @@ bool CaptureDecodeGraph(hipStream_t s, hipGraphExec_t* exec, Record&& record) {
         for (size_t i = 0; i < n; ++i) {
           hipGraphNodeType t{};
           static_cast<void>(hipGraphNodeGetType(nodes[i], &t));
-          if (t == hipGraphNodeTypeKernel) ++kern;
+          if (t == hipGraphNodeTypeKernel) {
+            ++kern;
+            if (g_graph_printed < 2) {  // the kernel sequence of the first two graphs
+              hipKernelNodeParams kp{};
+              const char* name = nullptr;
+              if (hipGraphKernelNodeGetParams(nodes[i], &kp) == hipSuccess) name = hipKernelNameRefByPtr(kp.func, nullptr);
+              std::fprintf(stderr, "  [graph %d] %zu: %s grid %u,%u,%u block %u\n", g_graph_printed, i, name ? name : "?",
+                           kp.gridDim.x, kp.gridDim.y, kp.gridDim.z, kp.blockDim.x);
+            }
+          }
           else if (t == hipGraphNodeTypeMemcpy || t == hipGraphNodeTypeMemset) ++copy;
           else ++other;
         }
       }
       std::fprintf(stderr, "[r4dx::model::Qwen4MoeStage] graph captured: %zu nodes (%zu kernels, %zu copies, %zu other)\n",
                    n, kern, copy, other);
+      ++g_graph_printed;
     }
   }
   return hipGraphInstantiate(exec, guard.graph, nullptr, nullptr, 0) == hipSuccess;
@@ -498,7 +510,7 @@ struct Qwen4MoeStage::Impl {
 
   ~Impl() {
     if (mtp_tail_graph_exec) static_cast<void>(hipGraphExecDestroy(mtp_tail_graph_exec));
-    for (hipEvent_t e : {ev_begin, ev_end, hev_begin, hev_end}) {
+    for (hipEvent_t e : {ev_begin, ev_end, hev_begin, hev_end, ov_done[0], ov_done[1], ov_ar[0], ov_ar[1]}) {
       if (e != nullptr) static_cast<void>(hipEventDestroy(e));
     }
     for (hipEvent_t e : pf_pool) static_cast<void>(hipEventDestroy(e));
@@ -611,6 +623,14 @@ struct Qwen4MoeStage::Impl {
   void RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, const int32_t* pos_dev, bool run_o_proj, int64_t row0 = 0);
   void RunQsa(LayerRt& L, const Qwen4MoeChunk& c);
   void RunMoe(LayerRt& L, const Qwen4MoeChunk& c);
+  // --tp 2 prefill with the all-reduce overlapped (RunLayersOverlap): the chunk's rows run as two halves, block by block,
+  // and each half's all-reduce goes to ar_stream while the other half computes.
+  bool OverlapEligible(const Qwen4MoeChunk& c, bool norm_fused) const;
+  void RunLayersOverlap(const Qwen4MoeChunk& c, bool bounded, int64_t unit_layers);
+  void RunGdnRows(LayerRt& L, const Qwen4MoeChunk& c, int64_t row0, int64_t n);
+  void RunMoeRows(LayerRt& L, int64_t row0, int64_t n);
+  std::unique_ptr<core::Stream> ar_stream;  // created on first use, on the stage's device
+  hipEvent_t ov_done[2] = {nullptr, nullptr}, ov_ar[2] = {nullptr, nullptr};
   void RunMtpFuse(const uint16_t* h_in, const uint16_t* emb_dev, uint16_t* out_wide, int64_t rows);
   int32_t ArgmaxFromLogitsBf16(const uint16_t* logits_bf16, bool record_head_event);
   void ComputeHeadRowsLogits(int64_t rows);
@@ -1647,8 +1667,7 @@ void Qwen4MoeStage::Impl::RunMoeExpertsMxfp8(LayerRt& L, const uint16_t* xr, int
     qwen4moe::Check(kCtx, q4x_moe_silu_mul_bf16(gu, gu + I, act, pairs, I, 2 * I, 2 * I, s), "mxfp8 moe silu_mul");
     PfMark("moe.silu");
     r4dx_gemm_mxfp8_moe_decode(P(act), P(mx.down_wq), P(mx.down_ws), P(w4moe_ids.data()), P(yp), pairs, 1, E, I, H,
-                               td.WV, td.SK, td.NPW, td.NT, st);
-    PfMark("moe.down");
+                               td.WV, td.SK, td.NPW, td.NT, st);    PfMark("moe.down");
   } else {
     r4dx_inkling2_moe_sort(P(w4moe_ids.data()), r, top_k, E, P(mx_counts.data()), P(mx_offsets.data()),
                            P(mx_sorted.data()), P(mx_pos.data()), st);
@@ -1758,8 +1777,143 @@ void Qwen4MoeStage::Impl::RunMoe(LayerRt& L, const Qwen4MoeChunk& c) {
   }
 }
 
-void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
-  Impl& m = *impl_;
+// ---- --tp 2 prefill: all-reduce overlapped with compute (docs/qwen4moe-radiance.md) --------------------------------------
+// Every block (mixer, MoE) of a layer runs on the chunk's two row halves in turn; a half's block output is all-reduced on
+// ar_stream while the stage stream computes the other half, and that half's inject waits for its own all-reduce only.
+// Bit-identical to the one-pass loop: each half is exactly what a chunk of that many rows computes (no op mixes rows
+// except the in-order GDN scan and the causal QSA cache, which see the halves in order on the stage stream), and the
+// prefill logits do not depend on the chunk size (512 / 1024 / 2048 hash the same). R4DX_Q4_AR_OVERLAP=0 turns it off.
+bool Qwen4MoeStage::Impl::OverlapEligible(const Qwen4MoeChunk& c, bool norm_fused) const {
+  static const bool off = [] {
+    const char* e = std::getenv("R4DX_Q4_AR_OVERLAP");
+    return e != nullptr && e[0] == '0';
+  }();
+  if (off || comm == nullptr || !c.is_prefill || capture || c.only_layer >= 0 || c.verify || norm_fused) return false;
+  if (c.rows < 1024 || w4moe_prefill_rows <= 0) return false;
+  for (const auto& lp : layers) {
+    if (lp->grouped || !lp->grouped_w4a16) return false;
+  }
+  return true;
+}
+
+void Qwen4MoeStage::Impl::RunGdnRows(LayerRt& L, const Qwen4MoeChunk& c, int64_t row0, int64_t n) {
+  if (ProfSkip("gdn")) return;
+  Qwen4MoeGdnCall call;
+  call.is_prefill = true;
+  call.has_init = c.first_pos + row0 > 0;
+  call.prefill_recurrent = c.gdn_prefill_recurrent;
+  if (pf_active) call.mark = &pf_mark_fn;
+  L.gdn->Forward(stream.get(), arena, *L.gdn_states, control, x.data() + row0 * hidden, blk.data() + row0 * hidden, n,
+                 call);
+}
+
+void Qwen4MoeStage::Impl::RunMoeRows(LayerRt& L, int64_t row0, int64_t n) {
+  const int64_t piece = n <= std::max(w4moe_max_rows, w4moe_prefill_rows) ? n : w4moe_prefill_rows;
+  for (int64_t r = 0; r < n; r += piece) {
+    if (r > 0) arena.Reset();
+    RunMoeGroupedW4a16(L, std::min<int64_t>(piece, n - r), row0 + r);
+  }
+}
+
+void Qwen4MoeStage::Impl::RunLayersOverlap(const Qwen4MoeChunk& c, bool bounded, int64_t unit_layers) {
+  const hipStream_t s = stream.get();
+  if (!ar_stream) {
+    ar_stream = std::make_unique<core::Stream>();
+    for (int i = 0; i < 2; ++i) {
+      R4DX_HIP_CHECK(hipEventCreateWithFlags(&ov_done[i], hipEventDisableTiming));
+      R4DX_HIP_CHECK(hipEventCreateWithFlags(&ov_ar[i], hipEventDisableTiming));
+    }
+  }
+  const hipStream_t as = ar_stream->get();
+  const int64_t T = c.rows;
+  const int64_t n0 = ((T / 2 + 63) / 64) * 64;
+  const int64_t r0s[2] = {0, n0}, ns[2] = {n0, T - n0};
+  const qwen4moe::HyperConn* pending[2] = {nullptr, nullptr};  // the block whose inject waits on that half's all-reduce
+  auto finish = [&](int hh) {
+    if (pending[hh] == nullptr) return;
+    R4DX_HIP_CHECK(hipStreamWaitEvent(s, ov_ar[hh], 0));
+    const int64_t r0 = r0s[hh];
+    pending[hh]->Inject(s, h.data() + r0 * wide, blk.data() + r0 * hidden, inj.data() + r0 * hc, ns[hh],
+                        h.data() + r0 * wide);
+    PfMark("hc");
+    pending[hh] = nullptr;
+  };
+  auto all_reduce = [&](int hh, const qwen4moe::HyperConn* block) {
+    R4DX_HIP_CHECK(hipEventRecord(ov_done[hh], s));
+    R4DX_HIP_CHECK(hipStreamWaitEvent(as, ov_done[hh], 0));
+    if (!ProfSkip("ar")) comm->AllReduceSumBf16Rows(blk.data() + r0s[hh] * hidden, ns[hh], hidden, as);
+    R4DX_HIP_CHECK(hipEventRecord(ov_ar[hh], as));
+    pending[hh] = block;
+  };
+  for (size_t li = 0; li < layers.size(); ++li) {
+    LayerRt& L = *layers[li];
+    if (bounded && L.index > first && (L.index - first) % unit_layers == 0) {
+      submit.EndUnit(s);
+      PfMark("submit");
+    }
+    const int tap = tap_dest != nullptr ? TapIndex(L.index) : -1;
+    if (tap >= 0 || L.ple) {  // both read every row of the residual: finish both halves first
+      finish(0);
+      finish(1);
+      arena.Reset();
+    }
+    if (tap >= 0) Tap(L, tap, c);
+    if (L.ple) {
+      if (!c.ple_rows) Fail("layer " + std::to_string(L.index) + " is a PLE layer but the chunk carries no n-gram rows");
+      const auto tw = Clock::now();
+      const uint16_t* rows_host = c.ple_rows();
+      last_ple_wait_ms += MsSince(tw);
+      if (rows_host == nullptr) Fail("the n-gram rows callback returned null");
+      R4DX_HIP_CHECK(hipMemcpyAsync(ple_emb.data(), rows_host, static_cast<size_t>(T * cfg.ple_embed_dim) * 2,
+                                    hipMemcpyHostToDevice, s));
+      L.ple->Forward(s, arena, h.data(), ple_emb.data(), T);
+      arena.Reset();
+      PfMark("ple");
+    }
+    // mixer
+    for (int hh = 0; hh < 2; ++hh) {
+      const int64_t r0 = r0s[hh], n = ns[hh];
+      finish(hh);
+      arena.Reset();
+      L.hc_attn->Prep(s, arena, h.data() + r0 * wide, n, x.data() + r0 * hidden, inj.data() + r0 * hc);
+      arena.Reset();
+      PfMark("hc");
+      if (L.qsa) {
+        if (!ProfSkip("qsa")) {
+          constexpr int64_t kPiece = qwen4moe::QsaLayerCore::kMaxChunk;
+          for (int64_t p = 0; p < n; p += kPiece) {
+            if (p > 0) arena.Reset();
+            RunQsaOn(L, c.first_pos + r0 + p, std::min<int64_t>(kPiece, n - p), positions.data() + r0 + p,
+                     /*run_o_proj=*/true, r0 + p);
+          }
+        }
+        PfMark("qsa");
+      } else {
+        RunGdnRows(L, c, r0, n);
+        PfMark("gdn");
+      }
+      arena.Reset();
+      all_reduce(hh, L.hc_attn.get());
+    }
+    // MoE
+    for (int hh = 0; hh < 2; ++hh) {
+      const int64_t r0 = r0s[hh], n = ns[hh];
+      finish(hh);
+      arena.Reset();
+      L.hc_mlp->Prep(s, arena, h.data() + r0 * wide, n, x.data() + r0 * hidden, inj.data() + r0 * hc);
+      arena.Reset();
+      PfMark("hc");
+      RunMoeRows(L, r0, n);
+      arena.Reset();
+      all_reduce(hh, L.hc_mlp.get());
+    }
+  }
+  finish(0);
+  finish(1);
+  arena.Reset();
+}
+
+void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
   Qwen4MoeDeviceScope dev(m.device);
   const auto t0 = Clock::now();
   m.last_ple_wait_ms = 0;
@@ -1841,7 +1995,9 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {
   const bool can_capture_decode = try_decode_graph && m.decode_steps_seen > 1;
   const bool can_capture_verify = try_verify_graph && m.verify_seen_count[T][gdn_parity] >= 1;
 
-  for (size_t li = 0; li < m.layers.size(); ++li) {
+  const bool overlap = m.OverlapEligible(c, norm_fused);
+  if (overlap) m.RunLayersOverlap(c, bounded, unit_layers);
+  for (size_t li = 0; !overlap && li < m.layers.size(); ++li) {
     LayerRt& L = *m.layers[li];
     if (c.only_layer >= 0 && L.index != c.only_layer) continue;
     if (bounded && L.index > m.first && (L.index - m.first) % unit_layers == 0) {

@@ -10,6 +10,7 @@
 #include "r4d.h"
 #include "r4dx/core/error.hpp"
 #include "r4dx/core/r4d.hpp"
+#include "r4dx/kernels/mxfp8_gemm.h"
 #include "r4dx/model/qwen4moe/gdn_sigmoid_norm.h"
 #include "r4dx/model/qwen4moe/common.h"
 #include "r4dx/model/qwen4moe/hc_bf16_gemm.h"
@@ -40,6 +41,11 @@ void CheckPtr(const void* p, const char* name) {
 int64_t SliceRows(int64_t T) { return (T <= kScanChunk || T % kScanChunk == 0) ? T : kScanChunk; }
 
 // R4DX_Q4_GDN_LEGACY=1: the pre-optimisation prefill path (64-row w4a16 GEMM launches, the old fallback tuning in linear.cpp).
+bool GdnFuseOff() {
+  static const bool v = [] { const char* e = std::getenv("R4DX_Q4_GDN_FUSE"); return e != nullptr && e[0] == '0'; }();
+  return v;
+}
+
 bool Legacy() {
   static const bool v = [] { const char* e = std::getenv("R4DX_Q4_GDN_LEGACY"); return e != nullptr && e[0] == '1'; }();
   return v;
@@ -90,6 +96,35 @@ Qwen4MoeGdn::Qwen4MoeGdn(const GdnGeometry& geo, const Qwen4MoeGdnRefs& w)
   CheckPtr(w.dt_bias, "dt_bias");
   CheckPtr(w.norm_weight, "norm_weight");
   if (hidden_ % 64 != 0) Fail("hidden size must be a multiple of 64 for the bf16 in_proj_a / in_proj_b GEMM");
+  if (!GdnFuseOff()) {
+    // decode stacks (see the header): MXFP8 row tiles and their scales are row-tile major, so stacking along N is a byte
+    // concatenation; the bf16 a / b rows are plain row-major
+    const QuantLinear &q = *w.in_proj_qkv, &z = *w.in_proj_z;
+    if (q.layout == Layout::kMxfp8 && z.layout == Layout::kMxfp8 && q.K == z.K && q.N % 16 == 0 && z.N % 16 == 0) {
+      qkvz_.layout = Layout::kMxfp8;
+      qkvz_.N = q.N + z.N;
+      qkvz_.K = q.K;
+      qkvz_.mx_wq = core::DeviceBuffer<uint8_t>(q.mx_wq.size() + z.mx_wq.size());
+      qkvz_.mx_ws = core::DeviceBuffer<uint8_t>(q.mx_ws.size() + z.mx_ws.size());
+      R4DX_HIP_CHECK(hipMemcpy(qkvz_.mx_wq.data(), q.mx_wq.data(), q.mx_wq.size(), hipMemcpyDeviceToDevice));
+      R4DX_HIP_CHECK(hipMemcpy(qkvz_.mx_wq.data() + q.mx_wq.size(), z.mx_wq.data(), z.mx_wq.size(), hipMemcpyDeviceToDevice));
+      R4DX_HIP_CHECK(hipMemcpy(qkvz_.mx_ws.data(), q.mx_ws.data(), q.mx_ws.size(), hipMemcpyDeviceToDevice));
+      R4DX_HIP_CHECK(hipMemcpy(qkvz_.mx_ws.data() + q.mx_ws.size(), z.mx_ws.data(), z.mx_ws.size(), hipMemcpyDeviceToDevice));
+      // No second copy: the container's in_proj_qkv / in_proj_z become windows onto the stack (their originals are freed);
+      // the stack lives as long as this layer, which outlives every use of its weights.
+      auto& qm = const_cast<QuantLinear&>(q);
+      auto& zm = const_cast<QuantLinear&>(z);
+      const size_t qw = q.mx_wq.size(), qs = q.mx_ws.size(), zw = z.mx_wq.size(), zs = z.mx_ws.size();
+      qm.mx_wq = core::DeviceBuffer<uint8_t>::View(qkvz_.mx_wq.data(), qw);
+      qm.mx_ws = core::DeviceBuffer<uint8_t>::View(qkvz_.mx_ws.data(), qs);
+      zm.mx_wq = core::DeviceBuffer<uint8_t>::View(qkvz_.mx_wq.data() + qw, zw);
+      zm.mx_ws = core::DeviceBuffer<uint8_t>::View(qkvz_.mx_ws.data() + qs, zs);
+    }
+    const size_t ab = static_cast<size_t>(H_ * hidden_);
+    ab_w_ = core::DeviceBuffer<uint16_t>(2 * ab);
+    R4DX_HIP_CHECK(hipMemcpy(ab_w_.data(), w.in_proj_a, ab * 2, hipMemcpyDeviceToDevice));
+    R4DX_HIP_CHECK(hipMemcpy(ab_w_.data() + ab, w.in_proj_b, ab * 2, hipMemcpyDeviceToDevice));
+  }
 }
 
 size_t Qwen4MoeGdn::ArenaBytes(int64_t T) const {
@@ -98,6 +133,7 @@ size_t Qwen4MoeGdn::ArenaBytes(int64_t T) const {
   size_t b = 0;
   b += Padded(t * static_cast<size_t>(conv_dim_) * 2);                 // mixed_qkv
   b += 2 * Padded(t * static_cast<size_t>(H_) * 2);                    // a, b
+  b += Padded(static_cast<size_t>(2 * H_) * 2);                        // the decode step's stacked [a | b]
   b += Padded(t * static_cast<size_t>(value_dim_) * 2);                // z
   b += 2 * Padded(t * static_cast<size_t>(Hg_ * K_) * 2);              // q, k
   b += Padded(t * static_cast<size_t>(H_ * V_) * 2);                   // v
@@ -129,16 +165,33 @@ void Qwen4MoeGdn::Forward(hipStream_t s, core::Arena& arena, GdnStateManager& st
   // Prefill: the w4a16 projections launch up to 256 rows per GEMM (one cast + one launch per 256 rows, not per 64).
   ScopedW4a16WideRows wide(call.is_prefill && T > 64 && !Legacy() ? 1024 : 0);
   // ---- projections ------------------------------------------------------------------------------------------------
-  uint16_t* mixed_qkv = arena.Alloc<uint16_t>(static_cast<size_t>(T * conv_dim_));
-  qwen4moe::ApplyBf16Linear(s, arena, *w_.in_proj_qkv, x, mixed_qkv, T);
+  // decode: [qkv | z] and [a | b] as one GEMV each, at the split-K the separate launches pick (bit-identical)
+  const bool fuse_qkvz = T == 1 && !call.is_prefill && qkvz_.N > 0;
+  const bool fuse_ab = T == 1 && !call.is_prefill && ab_w_.size() > 0;
+  uint16_t* mixed_qkv = arena.Alloc<uint16_t>(static_cast<size_t>(T * (conv_dim_ + (fuse_qkvz ? value_dim_ : 0))));
+  if (fuse_qkvz) {
+    const LinearTuning tq = PickTuning(Layout::kMxfp8, conv_dim_, hidden_, 1), tz = PickTuning(Layout::kMxfp8, value_dim_, hidden_, 1);
+    if (tq.SK != tz.SK) Fail("in_proj_qkv / in_proj_z decode tunings split K differently; set R4DX_Q4_GDN_FUSE=0");
+    r4dx_gemm_mxfp8_nt(reinterpret_cast<int64_t>(x), reinterpret_cast<int64_t>(qkvz_.mx_wq.data()),
+                       reinterpret_cast<int64_t>(qkvz_.mx_ws.data()), reinterpret_cast<int64_t>(mixed_qkv), 1,
+                       static_cast<int>(hidden_), static_cast<int>(qkvz_.N), tq.WV, tq.SK, tq.MB, tq.NPW, tq.NT,
+                       reinterpret_cast<int64_t>(s));
+  } else {
+    qwen4moe::ApplyBf16Linear(s, arena, *w_.in_proj_qkv, x, mixed_qkv, T);
+  }
   if (call.mark != nullptr) (*call.mark)("gdn.qkv");
   // in_proj_a / in_proj_b: plain bf16 GEMMs, <= 64 rows per launch, the 27B layer's own WV 4 / SK 4 / MB 1 (its
   // non-merged path, gdn_layer.cpp: a feeds conv_prep's `a`, b its `b`).
   uint16_t* a_buf = arena.Alloc<uint16_t>(static_cast<size_t>(T * H_));
   uint16_t* b_buf = arena.Alloc<uint16_t>(static_cast<size_t>(T * H_));
+  if (fuse_ab) {  // a and b rows of the one decode row are adjacent in the stacked output
+    a_buf = arena.Alloc<uint16_t>(static_cast<size_t>(2 * H_));
+    core::r4d::GemmBf16NtM64(x, ab_w_.data(), a_buf, 1, static_cast<int>(hidden_), static_cast<int>(2 * H_), 4, 4, 1, s);
+    b_buf = a_buf + H_;
+  }
   // Prefill (wide): ONE launch per GEMM over all T rows (the kernel is row-independent: the same bytes as the 64-row loop).
   const int64_t ab_step = (call.is_prefill && T > 64 && !Legacy()) ? std::min<int64_t>(T, 1024) : 64;
-  for (int64_t m0 = 0; m0 < T; m0 += ab_step) {
+  for (int64_t m0 = 0; !fuse_ab && m0 < T; m0 += ab_step) {
     const int m = static_cast<int>(std::min<int64_t>(ab_step, T - m0));
     core::r4d::GemmBf16NtM64(x + m0 * hidden_, w_.in_proj_a, a_buf + m0 * H_, m, static_cast<int>(hidden_),
                              Hi, 4, 4, 1, s);
@@ -146,8 +199,8 @@ void Qwen4MoeGdn::Forward(hipStream_t s, core::Arena& arena, GdnStateManager& st
                              Hi, 4, 4, 1, s);
   }
   if (call.mark != nullptr) (*call.mark)("gdn.ab");
-  uint16_t* z_buf = arena.Alloc<uint16_t>(static_cast<size_t>(T * value_dim_));
-  qwen4moe::ApplyBf16Linear(s, arena, *w_.in_proj_z, x, z_buf, T);
+  uint16_t* z_buf = fuse_qkvz ? mixed_qkv + conv_dim_ : arena.Alloc<uint16_t>(static_cast<size_t>(T * value_dim_));
+  if (!fuse_qkvz) qwen4moe::ApplyBf16Linear(s, arena, *w_.in_proj_z, x, z_buf, T);
 
   if (call.mark != nullptr) (*call.mark)("gdn.z");
   // ---- the GDN core -----------------------------------------------------------------------------------------------

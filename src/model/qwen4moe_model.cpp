@@ -358,6 +358,12 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
   if (m.gdn_recurrent_) {
     std::fprintf(stderr, "[r4dx::model::Qwen4MoeModel] GDN prefill through the recurrent decode kernels (reference path, slow)\n");
   }
+  // --tp 2: 2048-row chunks, which the stage runs as two 1024-row halves with each half's all-reduce overlapped
+  // (Qwen4MoeStage RunLayersOverlap; same bits at any chunk size). 32k TTFT 6.20 -> 5.62 s. R4DX_Q4_AR_OVERLAP=0 keeps 1024.
+  if (tp) {
+    const char* ov = std::getenv("R4DX_Q4_AR_OVERLAP");
+    if (!(ov != nullptr && ov[0] == '0')) m.chunk_rows_ = std::min<int64_t>(2 * kPrefillChunkRows, kStageMaxRows);
+  }
   if (const char* e = std::getenv("R4DX_Q4_PREFILL_CHUNK"); e != nullptr && *e != '\0') {
     const int64_t v = std::stoll(e);
     if (v < 1 || v > kStageMaxRows) {

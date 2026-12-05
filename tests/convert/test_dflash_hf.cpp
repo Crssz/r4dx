@@ -400,8 +400,21 @@ int main() try {
     ok &= bytes_ok("candidate_selector.successor_codebook", "dflash.selector.successor");
     Check(ok, "native: conv base / proj and the selector are the checkpoint's bytes");
     Check(nr.Names().size() == 1 + 2 + 3 + static_cast<size_t>(kLayers) * (7 + 4 + 2 + 2), "native: same tensor set as v1");
-  }
+    Check(nd2.at("attention").at("causal") == false && !nd2.at("attention").contains("block_causal"),
+          "native is_causal=false: container unchanged (no block_causal key)");
 
+    // is_causal = true (RadixArk/Qwen4-35B-A3B-Dflash2): accepted, recorded as attention.causal + attention.block_causal.
+    cfg["is_causal"] = true;
+    WriteDir(root / "native_causal", nat, cfg);
+    DflashHfOptions oc = o;
+    oc.input_dir = (root / "native_causal").string();
+    oc.output_path = (root / "native_causal.r4dx").string();
+    ConvertDflashHf(oc);
+    const json cd2 = ReadMeta(oc.output_path).at("dflash2");
+    Check(cd2.at("attention").at("causal") == true && cd2.at("attention").at("block_causal") == true,
+          "native is_causal=true: attention.causal and attention.block_causal set");
+    Check(!cd2.contains("variant"), "native is_causal=true: still no variant");
+  }
   fs::remove_all(root);
   std::printf("%d checks, %d failures\n", g_checks, g_fail);
   return g_fail == 0 ? 0 : 1;

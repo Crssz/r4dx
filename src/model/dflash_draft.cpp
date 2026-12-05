@@ -520,9 +520,11 @@ void DflashDraft::ForwardLayer(core::Stream& stream, core::Arena& arena, int64_t
   // z-lab DFlash v1 (variant v1_identity): sliding layers are causal WITHIN the block (is_causal ==
   // layer_type == sliding_attention, verified by tools/reference/gemma/dflash_hf_golden.py); the full layer and
   // every native DFlash2 layer are non-causal.
-  const bool causal_block = cfg_.variant == "v1_identity" &&
-                            static_cast<size_t>(il) < cfg_.attention.sliding_window_pattern.size() &&
-                            cfg_.attention.sliding_window_pattern[static_cast<size_t>(il)];
+  // A native drafter with attention.block_causal (Qwen4-35B-A3B DFlash2, is_causal = true) is causal in every layer.
+  const bool causal_block = (cfg_.variant == "v1_identity" &&
+                             static_cast<size_t>(il) < cfg_.attention.sliding_window_pattern.size() &&
+                             cfg_.attention.sliding_window_pattern[static_cast<size_t>(il)]) ||
+                            (cfg_.variant != "v1_identity" && cfg_.attention.block_causal);
   r4dx_dflash_attn_causal_bf16(
       reinterpret_cast<int64_t>(q_.data()), reinterpret_cast<int64_t>(k_.data()),
       reinterpret_cast<int64_t>(v_.data()),

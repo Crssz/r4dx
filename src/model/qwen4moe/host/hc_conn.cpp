@@ -28,6 +28,15 @@ bool LegacyHc() {
   return e != nullptr && e[0] == '1' && e[1] == 0;
 }
 
+// R4DX_Q4_PROF_SKIP containing "hc": profiling only (qwen4moe_stage.cpp ProfSkip); Prep writes nothing.
+bool SkipHc() {
+  static const bool on = [] {
+    const char* e = std::getenv("R4DX_Q4_PROF_SKIP");
+    return e != nullptr && ("," + std::string(e) + ",").find(",hc,") != std::string::npos;
+  }();
+  return on;
+}
+
 void Mark(const char* p) {
   auto& h = HcMarkHook();
   if (h) h(p);
@@ -67,7 +76,7 @@ size_t HyperConn::ArenaBytes(int64_t rows) const {
 
 void HyperConn::Prep(hipStream_t stream, core::Arena& arena, const uint16_t* h, int64_t rows, uint16_t* x_out,
                      uint16_t* inj_out) const {
-  if (rows <= 0) return;
+  if (rows <= 0 || SkipHc()) return;
   if ((w_.inject != nullptr) != (inj_out != nullptr)) {
     Fail(w_.inject != nullptr ? "inj_out is required (this block has inject weights)"
                               : "inj_out given but this block has no inject weights");
@@ -97,7 +106,7 @@ void HyperConn::Prep(hipStream_t stream, core::Arena& arena, const uint16_t* h, 
 
 void HyperConn::PrepFromNormed(hipStream_t stream, core::Arena& arena, const uint16_t* n_in, int64_t rows,
                                uint16_t* x_out, uint16_t* inj_out) const {
-  if (rows <= 0) return;
+  if (rows <= 0 || SkipHc()) return;
   if ((w_.inject != nullptr) != (inj_out != nullptr)) {
     Fail(w_.inject != nullptr ? "inj_out is required (this block has inject weights)"
                               : "inj_out given but this block has no inject weights");

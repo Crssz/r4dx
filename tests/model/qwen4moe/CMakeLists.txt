@@ -89,6 +89,8 @@ target_link_libraries(tool_q4moe_gemm_sweep PRIVATE r4dx_model r4dx_core r4d_cor
 add_executable(tool_q4moe_hc_decode_bench tool_q4moe_hc_decode_bench.cpp)
 target_include_directories(tool_q4moe_hc_decode_bench PRIVATE ${CMAKE_SOURCE_DIR}/src/convert/include)
 target_link_libraries(tool_q4moe_hc_decode_bench PRIVATE r4dx_model r4dx_model_qwen4moe_kernels r4dx_core r4d_core)
+add_executable(tool_q4moe_hc_prefill_bench tool_q4moe_hc_prefill_bench.cpp)
+target_link_libraries(tool_q4moe_hc_prefill_bench PRIVATE r4dx_model_qwen4moe_kernels r4dx_core r4d_core)
 
 q4moe_add_test(test_gpu_w4a16_wide MODEL GPU SINGLE_DEVICE)
 

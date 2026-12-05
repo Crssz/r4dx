@@ -18,6 +18,7 @@
 #include "r4dx/core/device_buffer.hpp"
 #include "r4dx/core/dtype.hpp"
 #include "r4dx/core/error.hpp"
+#include "r4dx/core/r4d.hpp"
 #include "r4dx/core/stream.hpp"
 #include "r4dx/model/qwen4moe/fuse_flags.h"
 #include "r4dx/model/qwen4moe/hc_bf16_gemm.h"
@@ -164,8 +165,49 @@ void FuseQsa() {
   if (bad != 0) g_ok = false;
 }
 
-}  // namespace
+// The decode step's stacked [router | shared gate | shared up] GEMV (qwen4moe_stage.cpp DecodeCat): one N = E + 2 si launch
+// at the router's SK against the three separate ApplyBf16Linear calls, bit for bit, at several WV (the row result must not
+// depend on WV / N, only on SK).
+void FuseMoeCat() {
+  constexpr int kH = 2048, kE = 256, kSi = 256, kNd = kE + 2 * kSi;
+  core::Stream stream;
+  core::Arena arena(size_t{8} << 20);
+  int cases = 0, bad = 0;
+  for (int set = 0; set < 3; ++set) {
+    const auto wr = RandBf16(size_t{kE} * kH, 51 + set, 0.05f), wg = RandBf16(size_t{kSi} * kH, 61 + set, 0.05f),
+               wu = RandBf16(size_t{kSi} * kH, 71 + set, 0.05f);
+    QuantLinear r = MakeBf16Linear(wr.data(), kE, kH), g = MakeBf16Linear(wg.data(), kSi, kH),
+                u = MakeBf16Linear(wu.data(), kSi, kH);
+    std::vector<uint16_t> cat(wr);
+    cat.insert(cat.end(), wg.begin(), wg.end());
+    cat.insert(cat.end(), wu.begin(), wu.end());
+    auto dcat = Up(cat);
+    for (int mag = 0; mag < 3; ++mag) {
+      auto x = Up(RandBf16(kH, 300 + 5 * set + mag, mag == 0 ? 1.0f : mag == 1 ? 30.0f : 0.02f));
+      core::DeviceBuffer<uint16_t> ref(kNd), got(kNd);
+      arena.Reset();
+      ApplyBf16Linear(stream.get(), arena, r, x.data(), ref.data(), 1);
+      ApplyBf16Linear(stream.get(), arena, g, x.data(), ref.data() + kE, 1);
+      ApplyBf16Linear(stream.get(), arena, u, x.data(), ref.data() + kE + kSi, 1);
+      R4DX_HIP_CHECK(hipStreamSynchronize(stream.get()));
+      const auto rh = ref.CopyToHost();
+      for (const int wv : {1, 2, 4}) {
+        core::r4d::GemmBf16NtM64(x.data(), dcat.data(), got.data(), 1, kH, kNd, wv, /*SK=*/4, /*MB=*/1, stream.get());
+        R4DX_HIP_CHECK(hipStreamSynchronize(stream.get()));
+        ++cases;
+        if (got.CopyToHost() != rh) {
+          ++bad;
+          std::printf("  MISMATCH moe cat set=%d mag=%d WV=%d\n", set, mag, wv);
+        }
+      }
+    }
+  }
+  std::printf("  %-52s %d / %d cases bit-identical\n", "decode [router | shared gate | up] one GEMV vs three", cases - bad,
+              cases);
+  if (bad != 0) g_ok = false;
+}
 
+}  // namespace
 int main() {
   try {
     int n = 0;
@@ -178,6 +220,7 @@ int main() {
       FuseHcRows(2048, 256, rows);
     }
     FuseQsa();
+    FuseMoeCat();
     std::printf(g_ok ? "test_gpu_fuse_decode: PASS\n" : "test_gpu_fuse_decode: FAIL\n");
     return g_ok ? 0 : 1;
   } catch (const std::exception& e) {

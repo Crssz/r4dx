@@ -2,8 +2,9 @@
 // Random weights and activations at the real shapes (hc 4 x hidden 2560, lowrank 320), several magnitudes (bf16 rounding points
 // matter most where silu / sigmoid saturate), several weight sets. No fixtures: the unfused chain IS the reference (the same
 // kernels the production prefill path and R4DX_Q4_FUSE_*=0 run).
-//   * R4DX_Q4_FUSE_HC: HyperConn::Prep (one row) fused vs R4DX_Q4_FUSE_HC=0, both with and without inject weights (the layer's
-//     mixer and the final mixer), x_out and inj_out compared bit for bit.
+//   * R4DX_Q4_FUSE_HC: HyperConn::Prep fused vs R4DX_Q4_FUSE_HC=0, both with and without inject weights (the layer's mixer and
+//     the final mixer), x_out and inj_out compared bit for bit, at 1 row (decode) and 2 / 6 / 16 / 23 rows (verify: the
+//     multi-row tile kernels, one and two 16-row tiles), at both real shapes (2560 / 320 and 2048 / 256).
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +18,7 @@
 #include "r4dx/core/device_buffer.hpp"
 #include "r4dx/core/dtype.hpp"
 #include "r4dx/core/error.hpp"
+#include "r4dx/core/r4d.hpp"
 #include "r4dx/core/stream.hpp"
 #include "r4dx/model/qwen4moe/fuse_flags.h"
 #include "r4dx/model/qwen4moe/hc_bf16_gemm.h"
@@ -53,33 +55,37 @@ void SetFuse(const char* name, bool on) {
 #endif
 }
 
-void FuseHc() {
-  constexpr int kHc = 4, kH = 2560, kL = 320;
-  constexpr int64_t kWide = int64_t{kHc} * kH;
+// rows 1 (the decode step) and 2..23 (verify rows: the multi-row tile kernels, one and two 16-row tiles), at both real shapes.
+void FuseHcRows(int kH, int kL, int rows) {
+  constexpr int kHc = 4;
+  const int64_t kWide = int64_t{kHc} * kH;
   core::Stream stream;
-  core::Arena arena(size_t{8} << 20);
+  core::Arena arena(size_t{32} << 20);
   int cases = 0, bad = 0;
   for (int with_inject = 1; with_inject >= 0; --with_inject) {
     for (int set = 0; set < 3; ++set) {
-      auto norm_w = Up(RandBf16(kWide, 11 + set, 0.2f));
-      QuantLinear down = MakeBf16Linear(RandBf16(size_t{kL} * kWide, 21 + set, 0.03f).data(), kL, kWide);
-      QuantLinear up = MakeBf16Linear(RandBf16(size_t{kWide} * kL, 31 + set, 0.08f).data(), kWide, kL);
+      auto norm_w = Up(RandBf16(static_cast<size_t>(kWide), 11 + set, 0.2f));
+      QuantLinear down = MakeBf16Linear(RandBf16(static_cast<size_t>(kL * kWide), 21 + set, 0.03f).data(), kL, kWide);
+      QuantLinear up = MakeBf16Linear(RandBf16(static_cast<size_t>(kWide * kL), 31 + set, 0.08f).data(), kWide, kL);
       QuantLinear inject;
       HyperConnWeights w{norm_w.data(), &down, &up, nullptr};
       if (with_inject != 0) {
-        inject = MakeBf16Linear(RandBf16(size_t{kHc} * kWide, 41 + set, 0.03f).data(), kHc, kWide);
+        inject = MakeBf16Linear(RandBf16(static_cast<size_t>(kHc * kWide), 41 + set, 0.03f).data(), kHc, kWide);
         w.inject = &inject;
       }
-      HyperConn hc(HyperConnConfig{}, w);
+      HyperConnConfig hcfg;
+      hcfg.hidden = kH;
+      hcfg.lowrank = kL;
+      HyperConn hc(hcfg, w);
       for (int mag = 0; mag < 5; ++mag) {
         const float amp = mag == 0 ? 1.0f : mag == 1 ? 8.0f : mag == 2 ? 0.05f : mag == 3 ? 100.0f : 3000.0f;
-        auto h = Up(RandBf16(kWide, 100 + 7 * set + mag, amp));
+        auto h = Up(RandBf16(static_cast<size_t>(kWide * rows), 100 + 7 * set + mag, amp));
         std::vector<uint16_t> x_ref, x_got, i_ref, i_got;
         for (int fused = 0; fused < 2; ++fused) {
           SetFuse("R4DX_Q4_FUSE_HC", fused != 0);
-          core::DeviceBuffer<uint16_t> x(kH), inj(kHc);
+          core::DeviceBuffer<uint16_t> x(static_cast<size_t>(kH) * rows), inj(static_cast<size_t>(kHc) * rows);
           arena.Reset();
-          hc.Prep(stream.get(), arena, h.data(), 1, x.data(), with_inject != 0 ? inj.data() : nullptr);
+          hc.Prep(stream.get(), arena, h.data(), rows, x.data(), with_inject != 0 ? inj.data() : nullptr);
           R4DX_HIP_CHECK(hipStreamSynchronize(stream.get()));
           (fused != 0 ? x_got : x_ref) = x.CopyToHost();
           if (with_inject != 0) (fused != 0 ? i_got : i_ref) = inj.CopyToHost();
@@ -90,14 +96,15 @@ void FuseHc() {
           ++bad;
           size_t nx = 0;
           for (size_t i = 0; i < x_ref.size(); ++i) nx += x_ref[i] != x_got[i];
-          std::printf("  MISMATCH inject=%d set=%d amp=%g: x differs in %zu / %d, inj %s\n", with_inject, set, amp, nx, kH,
-                      i_ref == i_got ? "equal" : "differs");
+          std::printf("  MISMATCH hidden=%d rows=%d inject=%d set=%d amp=%g: x differs in %zu / %zu, inj %s\n", kH, rows,
+                      with_inject, set, amp, nx, x_ref.size(), i_ref == i_got ? "equal" : "differs");
         }
       }
     }
   }
   SetFuse("R4DX_Q4_FUSE_HC", true);
-  std::printf("  %-52s %d / %d cases bit-identical\n", "HyperConn::Prep, R4DX_Q4_FUSE_HC=1 vs =0 (rows = 1)", cases - bad, cases);
+  std::printf("  HyperConn::Prep, R4DX_Q4_FUSE_HC=1 vs =0 (hidden %d, rows %2d)       %d / %d cases bit-identical\n", kH, rows,
+              cases - bad, cases);
   if (bad != 0) g_ok = false;
 }
 
@@ -158,8 +165,49 @@ void FuseQsa() {
   if (bad != 0) g_ok = false;
 }
 
-}  // namespace
+// The decode step's stacked [router | shared gate | shared up] GEMV (qwen4moe_stage.cpp DecodeCat): one N = E + 2 si launch
+// at the router's SK against the three separate ApplyBf16Linear calls, bit for bit, at several WV (the row result must not
+// depend on WV / N, only on SK).
+void FuseMoeCat() {
+  constexpr int kH = 2048, kE = 256, kSi = 256, kNd = kE + 2 * kSi;
+  core::Stream stream;
+  core::Arena arena(size_t{8} << 20);
+  int cases = 0, bad = 0;
+  for (int set = 0; set < 3; ++set) {
+    const auto wr = RandBf16(size_t{kE} * kH, 51 + set, 0.05f), wg = RandBf16(size_t{kSi} * kH, 61 + set, 0.05f),
+               wu = RandBf16(size_t{kSi} * kH, 71 + set, 0.05f);
+    QuantLinear r = MakeBf16Linear(wr.data(), kE, kH), g = MakeBf16Linear(wg.data(), kSi, kH),
+                u = MakeBf16Linear(wu.data(), kSi, kH);
+    std::vector<uint16_t> cat(wr);
+    cat.insert(cat.end(), wg.begin(), wg.end());
+    cat.insert(cat.end(), wu.begin(), wu.end());
+    auto dcat = Up(cat);
+    for (int mag = 0; mag < 3; ++mag) {
+      auto x = Up(RandBf16(kH, 300 + 5 * set + mag, mag == 0 ? 1.0f : mag == 1 ? 30.0f : 0.02f));
+      core::DeviceBuffer<uint16_t> ref(kNd), got(kNd);
+      arena.Reset();
+      ApplyBf16Linear(stream.get(), arena, r, x.data(), ref.data(), 1);
+      ApplyBf16Linear(stream.get(), arena, g, x.data(), ref.data() + kE, 1);
+      ApplyBf16Linear(stream.get(), arena, u, x.data(), ref.data() + kE + kSi, 1);
+      R4DX_HIP_CHECK(hipStreamSynchronize(stream.get()));
+      const auto rh = ref.CopyToHost();
+      for (const int wv : {1, 2, 4}) {
+        core::r4d::GemmBf16NtM64(x.data(), dcat.data(), got.data(), 1, kH, kNd, wv, /*SK=*/4, /*MB=*/1, stream.get());
+        R4DX_HIP_CHECK(hipStreamSynchronize(stream.get()));
+        ++cases;
+        if (got.CopyToHost() != rh) {
+          ++bad;
+          std::printf("  MISMATCH moe cat set=%d mag=%d WV=%d\n", set, mag, wv);
+        }
+      }
+    }
+  }
+  std::printf("  %-52s %d / %d cases bit-identical\n", "decode [router | shared gate | up] one GEMV vs three", cases - bad,
+              cases);
+  if (bad != 0) g_ok = false;
+}
 
+}  // namespace
 int main() {
   try {
     int n = 0;
@@ -167,8 +215,12 @@ int main() {
       std::fprintf(stderr, "[SKIP] no HIP device\n");
       return 77;
     }
-    FuseHc();
+    for (const int rows : {1, 2, 6, 16, 23}) {
+      FuseHcRows(2560, 320, rows);
+      FuseHcRows(2048, 256, rows);
+    }
     FuseQsa();
+    FuseMoeCat();
     std::printf(g_ok ? "test_gpu_fuse_decode: PASS\n" : "test_gpu_fuse_decode: FAIL\n");
     return g_ok ? 0 : 1;
   } catch (const std::exception& e) {

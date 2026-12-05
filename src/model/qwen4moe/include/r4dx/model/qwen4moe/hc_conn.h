@@ -35,6 +35,10 @@ struct HyperConnWeights {
   const QuantLinear* down = nullptr;   // [lowrank, hc * hidden]
   const QuantLinear* up = nullptr;     // [hc * hidden, lowrank]
   const QuantLinear* inject = nullptr; // [hc, hc * hidden]; nullptr for the final mixer
+  // Optional MXFP8 copies of down / up (R4DX_Q4_HC_FP8=1): when both are set, the small-row (decode / verify) fused path
+  // reads these instead of the bf16 weights (half the bytes, not bit-exact). The prefill path always reads bf16.
+  const QuantLinear* down_mx = nullptr;
+  const QuantLinear* up_mx = nullptr;
 };
 
 // Profiler hook (thread-local): when set, HyperConn::Prep / Inject call it after each sub-step with a phase name.

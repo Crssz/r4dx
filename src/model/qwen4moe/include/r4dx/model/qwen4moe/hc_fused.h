@@ -32,4 +32,13 @@ int q4x_hc_prep_up_mix_bf16(const void* mid, const void* w_up, const void* n, vo
 int q4x_hc_prep_up_mix_rows_bf16(const void* mid, const void* w_up, const void* n, void* x, int hc, int hidden,
                                  int lowrank, int rows, void* stream);
 
+// MXFP8 down / up weights (R4DX_Q4_HC_FP8=1): the same two steps with w_down / w_up in the mxfp8 layout (wq + ws, see
+// mxfp8_gemm.h); inject stays bf16. NOT bit-exact with the bf16 kernels (fp8 weights, f16 WMMA). rows >= 1 (16 a block row).
+// Only hc 4 / hidden 2048 / lowrank 256 (Qwen4-35B-A3B). R4DX_Q4_HC_FP8_SK = 4 | 8 (default) | 16: the down GEMM's k split.
+int q4x_hc_fused_mx_supported(int hc, int hidden, int lowrank);
+int q4x_hc_prep_gemm1_rows_mxfp8(const void* n, const void* down_wq, const void* down_ws, const void* w_inject, void* mid,
+                                 void* inj, int hc, int hidden, int lowrank, int rows, float silu_scale, void* stream);
+int q4x_hc_prep_up_mix_rows_mxfp8(const void* mid, const void* up_wq, const void* up_ws, const void* n, void* x, int hc,
+                                  int hidden, int lowrank, int rows, void* stream);
+
 }  // extern "C"

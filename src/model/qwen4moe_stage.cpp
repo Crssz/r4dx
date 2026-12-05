@@ -13,6 +13,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "gdn_state.h"
 #include "gdn_write_once.h"
@@ -31,6 +32,7 @@
 #include "r4dx/model/qwen4moe/fuse_flags.h"
 #include "r4dx/model/qwen4moe/hc_bf16_gemm.h"
 #include "r4dx/model/qwen4moe/hc_conn.h"
+#include "r4dx/model/qwen4moe/hc_fused.h"
 #include "r4dx/model/qwen4moe/hc_kernels.h"
 #include "r4dx/model/qwen4moe/moe_block.h"
 #include "r4dx/model/qwen4moe/moe_kernels.h"
@@ -86,6 +88,16 @@ bool GroupedMxfp8Supported(const Qwen4MoeConfig& cfg, const Qwen4MoeMoeMxfp8Poin
          cfg.num_experts_per_tok <= 16 && cfg.num_experts >= 1 && cfg.num_experts <= 256;
 }
 
+// R4DX_Q4_PROF_SKIP=<comma list of hc,gdn,qsa,moe,experts,ar,head>: PROFILING ONLY (the output is garbage). The named blocks
+// are not run, so the decode step's drop in wall time is their cost on the real (TP2) pipeline. Off when unset.
+bool ProfSkip(const char* key) {
+  static const std::string list = [] {
+    const char* e = std::getenv("R4DX_Q4_PROF_SKIP");
+    return e != nullptr ? "," + std::string(e) + "," : std::string();
+  }();
+  return !list.empty() && list.find("," + std::string(key) + ",") != std::string::npos;
+}
+
 // Records `record()` into a HIP graph on `s` and instantiates it into *exec. False (nothing recorded, stream usable)
 // when capture cannot begin / end / instantiate. If `record` throws, the capture is ended and the partial graph
 // destroyed before the exception propagates, so the stream is never left in capture mode.
@@ -104,6 +116,28 @@ bool CaptureDecodeGraph(hipStream_t s, hipGraphExec_t* exec, Record&& record) {
   record();
   guard.capturing = false;
   if (hipStreamEndCapture(s, &guard.graph) != hipSuccess) return false;
+  static const bool stats = [] {
+    const char* e = std::getenv("R4DX_Q4_GRAPH_STATS");
+    return e != nullptr && e[0] == '1';
+  }();
+  if (stats) {  // R4DX_Q4_GRAPH_STATS=1: node census of every captured decode / verify graph (kernels vs everything else)
+    size_t n = 0;
+    if (hipGraphGetNodes(guard.graph, nullptr, &n) == hipSuccess && n > 0) {
+      std::vector<hipGraphNode_t> nodes(n);
+      size_t kern = 0, copy = 0, other = 0;
+      if (hipGraphGetNodes(guard.graph, nodes.data(), &n) == hipSuccess) {
+        for (size_t i = 0; i < n; ++i) {
+          hipGraphNodeType t{};
+          static_cast<void>(hipGraphNodeGetType(nodes[i], &t));
+          if (t == hipGraphNodeTypeKernel) ++kern;
+          else if (t == hipGraphNodeTypeMemcpy || t == hipGraphNodeTypeMemset) ++copy;
+          else ++other;
+        }
+      }
+      std::fprintf(stderr, "[r4dx::model::Qwen4MoeStage] graph captured: %zu nodes (%zu kernels, %zu copies, %zu other)\n",
+                   n, kern, copy, other);
+    }
+  }
   return hipGraphInstantiate(exec, guard.graph, nullptr, nullptr, 0) == hipSuccess;
 }
 
@@ -315,6 +349,7 @@ struct Qwen4MoeStage::Impl {
   core::DeviceBuffer<uint16_t> w4moe_shared_y;
   core::DeviceBuffer<uint16_t> w4moe_shared_gate_logit;
   int64_t cat_n = 0;                            // widest LayerRt::moe_cat (0 = none built)
+  bool moe_cat_rows = false;                     // R4DX_Q4_MOE_CAT=1: multi-row chunks take moe_cat too (not bit-exact)
   core::DeviceBuffer<uint16_t> w4moe_cat_out;   // [rows, cat_n]: the concatenated GEMM's output
   // MXFP8 experts (docs/qwen4moe-fp8.md): the expert sort + gathered rows of the grouped prefill GEMM.
   core::DeviceBuffer<int32_t> mx_counts, mx_offsets, mx_sorted, mx_pos;
@@ -325,6 +360,22 @@ struct Qwen4MoeStage::Impl {
   void RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t row0 = 0);
   void RunMlpDecode(LayerRt& L);  // MLP-side Prep -> grouped MoE -> Inject for one decode token
   void RunMlpSmall(LayerRt& L, int64_t T, bool pre_normed, const uint16_t* next_norm_w, float next_norm_eps);
+  // The decode step's [router | shared gate | shared up] as ONE bf16 GEMV over L.moe_cat's first E + 2 si rows. A bf16
+  // GEMV's output row depends on its split-K SK only (the per-split WMMA chain and the split sum order), so this is
+  // bit-identical to the three separate launches when all three pick the same SK (checked here; true for every fallback
+  // tuning at K = hidden). R4DX_Q4_DEC_CAT=0 restores the separate launches.
+  bool DecodeCat(const LayerRt& L, int64_t E, int64_t si) const {
+    static const bool off = [] {
+      const char* e = std::getenv("R4DX_Q4_DEC_CAT");
+      return e != nullptr && e[0] == '0';
+    }();
+    if (off || L.moe_cat.N < E + 2 * si || w4moe_cat_out.size() < static_cast<size_t>(E + 2 * si)) return false;
+    const int64_t H = L.moe_cat.K;
+    const LinearTuning tr = PickTuning(Layout::kBf16, E, H, 1), tg = PickTuning(Layout::kBf16, si, H, 1);
+    return tr.SK == tg.SK && L.moe_w.shared_gate_proj->layout == Layout::kBf16 &&
+           L.moe_w.shared_up_proj->layout == Layout::kBf16 && L.moe_w.router->layout == Layout::kBf16 &&
+           (H % 256) == 0 && (E % 16) == 0 && (si % 16) == 0;
+  }
   bool UseHcInjNorm(int64_t T) const {
     return !capture && T >= 1 && T <= 64 && (qwen4moe::FuseMask() & qwen4moe::kFuseHcInjNorm) != 0;
   }
@@ -566,7 +617,7 @@ struct Qwen4MoeStage::Impl {
 
   // --tp 2: sums blk [rows, hidden] over the ranks in place (bf16 RNE of the two fp32-added partials).
   void AllReduceBlock(int64_t rows) {
-    if (comm != nullptr) comm->AllReduceSumBf16Rows(blk.data(), rows, hidden, stream.get());
+    if (comm != nullptr && !ProfSkip("ar")) comm->AllReduceSumBf16Rows(blk.data(), rows, hidden, stream.get());
   }
   // --tp 2: gathers the full fp32 logits row from the ranks' vocab slices (collective).
   std::vector<float> GatherVocabRow() {
@@ -643,6 +694,9 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
   const int64_t R = options.max_rows;
   const int64_t ple_dim = cfg.ple_embed_dim;
   const char* const cat_env = std::getenv("R4DX_Q4_MOE_CAT");
+  const char* const dec_cat_env = std::getenv("R4DX_Q4_DEC_CAT");
+  const bool cat_rows = cat_env != nullptr && std::string(cat_env) == "1";
+  m.moe_cat_rows = cat_rows;
 
   m.layer_refs = std::move(layers);
   m.head_refs = std::move(head);
@@ -651,6 +705,14 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
   // ---- per-layer objects (the borrowed views first) -------------------------------------------------------------
   const qwen4moe::HyperConnConfig hcc{static_cast<int>(cfg.hc_count), static_cast<int>(m.hidden),
                                       static_cast<int>(cfg.hc_lowrank), static_cast<float>(cfg.rms_norm_eps)};
+  // R4DX_Q4_HC_FP8=1 (docs/qwen4moe-radiance.md, after Radiance's RADIANCE_HC_QUANT_E4M3): load-time MXFP8 copies of every
+  // layer's HC down / up, read by the decode / verify rows only (prefill keeps bf16). Not bit-exact; opt-in.
+  const bool hc_fp8 = [] {
+    const char* e = std::getenv("R4DX_Q4_HC_FP8");
+    return e != nullptr && e[0] == '1' && e[1] == 0 &&
+           q4x_hc_fused_mx_supported(4, 2048, 256) != 0;
+  }() && cfg.hc_count == 4 && m.hidden == 2048 && cfg.hc_lowrank == 256;
+  size_t hc_fp8_bytes = 0;
   const auto make_hc = [&](LayerRt& L, const Qwen4MoeHcRefs& r, const char* what) {
     qwen4moe::HyperConnWeights w;
     w.norm = r.norm;
@@ -661,6 +723,25 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     if (r.inject != nullptr) {
       L.views.push_back(BorrowedBf16Linear(r.inject, cfg.hc_count, m.wide, what));
       w.inject = &L.views.back();
+    }
+    if (hc_fp8) {  // R4DX_Q4_HC_FP8=1: owned MXFP8 copies of down / up for the decode / verify path
+      const auto quant = [&](const uint16_t* src, int64_t N, int64_t K) {
+        QuantLinear q;
+        q.layout = Layout::kMxfp8;
+        q.N = N;
+        q.K = K;
+        q.mx_wq = core::DeviceBuffer<uint8_t>(static_cast<size_t>(N * K));
+        q.mx_ws = core::DeviceBuffer<uint8_t>(static_cast<size_t>(N * K / 32));
+        r4dx_inkling2_quantize_pack_mxfp8_bf16(reinterpret_cast<int64_t>(src), reinterpret_cast<int64_t>(q.mx_wq.data()),
+                                               reinterpret_cast<int64_t>(q.mx_ws.data()), static_cast<int>(N),
+                                               static_cast<int>(K), 0);
+        R4DX_HIP_CHECK(hipStreamSynchronize(nullptr));  // the stage's streams may not sync with the null stream
+        L.views.push_back(std::move(q));
+        return &L.views.back();
+      };
+      w.down_mx = quant(r.down, cfg.hc_lowrank, m.wide);
+      w.up_mx = quant(r.up, m.wide, cfg.hc_lowrank);
+      hc_fp8_bytes += static_cast<size_t>(2 * cfg.hc_lowrank * m.wide) * 33 / 32;
     }
     return std::make_unique<qwen4moe::HyperConn>(hcc, w);
   };
@@ -777,7 +858,8 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
       L->grouped_w4a16 = true;  // the same router / shared expert / chunking path, MXFP8 expert GEMMs
       L->grouped_mx = true;
     }
-    if (L->grouped_w4a16 && cat_env != nullptr && std::string(cat_env) == "1") {
+    // built by default for the decode step (DecodeCat), and used for multi-row chunks only under R4DX_Q4_MOE_CAT=1
+    if (L->grouped_w4a16 && !(dec_cat_env != nullptr && std::string(dec_cat_env) == "0" && !cat_rows)) {
       const QuantLinear *gp = e.shared_gate_proj, *up = e.shared_up_proj;
       const QuantLinear &rt = *L->moe_w.router, &sg = *L->moe_w.shared_gate;
       const int64_t E = rt.N, si = gp->N;
@@ -846,6 +928,11 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
   };
 
   for (const Qwen4MoeLayerRefs& r : m.layer_refs) m.layers.push_back(build_layer(r, /*is_mtp=*/false));
+  if (hc_fp8) {
+    std::fprintf(stderr, "[r4dx::model::Qwen4MoeStage] R4DX_Q4_HC_FP8=1: HC down/up of %zu layers quantized to MXFP8 for "
+                         "decode / verify (%.0f MiB on the device; prefill reads bf16)\n",
+                 m.layers.size(), static_cast<double>(hc_fp8_bytes) / (1 << 20));
+  }
 
   if (m.spec_window > 1) {
     m.num_accepted_dev = core::DeviceBuffer<int32_t>(1);
@@ -1170,6 +1257,7 @@ void Qwen4MoeStage::StoreResidual(uint16_t* host_rows, int64_t rows) {
 // ---- the layers -----------------------------------------------------------------------------------------------------
 
 void Qwen4MoeStage::Impl::RunGdn(LayerRt& L, const Qwen4MoeChunk& c) {
+  if (ProfSkip("gdn")) return;
   Qwen4MoeGdnCall call;
   call.is_prefill = c.is_prefill;
   call.has_init = c.first_pos > 0;
@@ -1229,6 +1317,7 @@ void Qwen4MoeStage::Impl::RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, con
 }
 
 void Qwen4MoeStage::Impl::RunQsa(LayerRt& L, const Qwen4MoeChunk& c) {
+  if (ProfSkip("qsa")) return;
   // Pieces of at most kMaxChunk rows, in order: piece i writes its KV / block keys before piece i + 1 attends, so this is the
   // same causal computation as consecutive chunks of that size (every QSA op is per row given the cache).
   constexpr int64_t kPiece = qwen4moe::QsaLayerCore::kMaxChunk;
@@ -1390,6 +1479,7 @@ void Qwen4MoeStage::Impl::RunMoeGroupedDecode(LayerRt& L) {
 }
 
 void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t row0) {
+  if (ProfSkip("moe")) return;
   const hipStream_t s = stream.get();
   // rows [row0, row0 + rows) of x / blk: a chunk larger than the scratch (w4moe_prefill_rows) runs in pieces
   const uint16_t* const xr = x.data() + row0 * cfg.hidden_size;
@@ -1406,7 +1496,8 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t r
   const int pairs = r * top_k;
 
   // rows > 1 with the stacked weights: ONE GEMM gives [router logits | shared gate | shared up | shared_gate logit] per row
-  const bool cat = rows > 1 && L.moe_cat.N > 0 && w4moe_cat_out.size() >= static_cast<size_t>(rows * L.moe_cat.N);
+  const bool cat = moe_cat_rows && rows > 1 && L.moe_cat.N > 0 && w4moe_cat_out.size() >= static_cast<size_t>(rows * L.moe_cat.N);
+  const bool dcat = rows == 1 && DecodeCat(L, num_experts, shared_inter);
   const uint16_t* logits = w4moe_logits.data();
   int64_t logits_ld = num_experts;
   const uint16_t *sg = w4moe_shared_g.data(), *su = w4moe_shared_u.data(), *sgl = w4moe_shared_gate_logit.data();
@@ -1422,6 +1513,17 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t r
     sgl = su + shared_inter;
     sg_ld = Nt;
     gate_ld = Nt;
+  } else if (dcat) {
+    // one GEMV over [router | shared gate | shared up] (bit-identical: see DecodeCat); shared_gate keeps its own launch
+    const int64_t Nd = num_experts + 2 * shared_inter;
+    const LinearTuning t = PickTuning(Layout::kBf16, num_experts, hidden_dim, 1);
+    core::r4d::GemmBf16NtM64(xr, L.moe_cat.bf16_w.data(), w4moe_cat_out.data(), 1, hidden_dim, static_cast<int>(Nd), t.WV,
+                             t.SK, t.MB, s);
+    logits = w4moe_cat_out.data();
+    logits_ld = Nd;
+    sg = logits + num_experts;
+    su = sg + shared_inter;
+    sg_ld = Nd;
   } else {
     qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.router, xr, w4moe_logits.data(), rows);
   }
@@ -1431,7 +1533,7 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t r
                   "grouped w4a16 route");
   if (!cat) PfMark("moe.router");
 
-  if (!cat) {
+  if (!cat && !dcat) {
     qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_gate_proj, xr, w4moe_shared_g.data(), rows);
     qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_up_proj, xr, w4moe_shared_u.data(), rows);
   }
@@ -1517,6 +1619,7 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t r
 // row tile. Both write the expert outputs in bf16, combined by the w4a16 path's GroupedW4a16CombineRows.
 void Qwen4MoeStage::Impl::RunMoeExpertsMxfp8(LayerRt& L, const uint16_t* xr, int r, const uint16_t* sgl,
                                              int64_t gate_ld, uint16_t* blkr) {
+  if (ProfSkip("experts")) return;
   const hipStream_t s = stream.get();
   const auto P = [](const void* p) { return reinterpret_cast<int64_t>(p); };
   const int64_t st = reinterpret_cast<int64_t>(s);
@@ -1532,7 +1635,12 @@ void Qwen4MoeStage::Impl::RunMoeExpertsMxfp8(LayerRt& L, const uint16_t* xr, int
   uint16_t* const yp = w4moe_yp.data();
   const int32_t* pos = nullptr;
   if (pairs <= kMxDecodePairs) {
-    const LinearTuning tg = PickTuning(Layout::kMxfp8, 2 * I, H, 1), td = PickTuning(Layout::kMxfp8, H, I, 1);
+    LinearTuning tg = PickTuning(Layout::kMxfp8, 2 * I, H, 1), td = PickTuning(Layout::kMxfp8, H, I, 1);
+    // down: one 32-K group per split sums like SK 1 (see the prefill branch below), which skips the LDS reduction
+    if (static_cast<int64_t>(td.SK) * 32 == I) {
+      td.SK = 1;
+      td.WV = 2;
+    }
     r4dx_gemm_mxfp8_moe_decode(P(xr), P(mx.gate_up_wq), P(mx.gate_up_ws), P(w4moe_ids.data()), P(gu), pairs, top_k,
                                E, H, 2 * I, tg.WV, tg.SK, tg.NPW, tg.NT, st);
     PfMark("moe.gate_up");
@@ -1548,9 +1656,20 @@ void Qwen4MoeStage::Impl::RunMoeExpertsMxfp8(LayerRt& L, const uint16_t* xr, int
                                   P(mx_offsets.data() + E), st);
     PfMark("moe.plan");
     const int64_t m_tune = std::min<int64_t>(r, 64);
-    const LinearTuning tg = PickTuning(Layout::kMxfp8, 2 * I, H, m_tune), td = PickTuning(Layout::kMxfp8, H, I, m_tune);
+    LinearTuning tg = PickTuning(Layout::kMxfp8, 2 * I, H, m_tune), td = PickTuning(Layout::kMxfp8, H, I, m_tune);
+    // tool_mxfp8_moe_prefill_bench at the TP2 rank shapes (gate_up [512, 2048], down [2048, 256], 256 experts):
+    // MB 3 at a full chunk (2 for short segments) and non-temporal weight loads, which do not change a row's bits
+    // (mxfp8_gemm.h). Down: when every split is one 32-K group (K == SK * 32), the split sum
+    // ((0 + g0*s0) + g1*s1) + ... is SK = 1's fma chain over the groups in the same order (each g*s is exact: the scale
+    // is a power of two), so SK = 1 gives the same bits and skips the LDS reduction (3.8x on down).
     const int avg = pairs / std::max(1, E);
-    const int mb = avg >= 48 ? 4 : (avg >= 24 ? 2 : 1);  // inkling2_model.cpp PickMoePrefillMb
+    const int mb = avg >= 24 ? 3 : 2;
+    tg.NT = 1;
+    td.NT = 1;
+    if (static_cast<int64_t>(td.SK) * 32 == I) {
+      td.SK = 1;
+      td.WV = 2;
+    }
     r4dx_gemm_mxfp8_moe_prefill_mb(P(mx_xs.data()), P(mx.gate_up_wq), P(mx.gate_up_ws), P(mx_offsets.data()), P(gu),
                                    pairs, E, H, 2 * I, tg.WV, tg.SK, mb, tg.NPW, tg.NT, st);
     PfMark("moe.gate_up");
@@ -1981,7 +2100,7 @@ Qwen4MoeHeadResult Qwen4MoeStage::Head(int64_t rows, const Qwen4MoeHeadRequest& 
   const uint16_t* h_last = m.h.data() + (rows - 1) * m.wide;
   m.hc_final->Mix(s, m.arena, h_last, 1, m.x.data());
   uint16_t* logits_bf16 = m.arena.Alloc<uint16_t>(static_cast<size_t>(m.vocab_local));
-  qwen4moe::ApplyBf16Linear(s, m.arena, lm, m.x.data(), logits_bf16, 1);
+  if (!ProfSkip("head")) qwen4moe::ApplyBf16Linear(s, m.arena, lm, m.x.data(), logits_bf16, 1);
 
   Qwen4MoeHeadResult out;
   switch (req.kind) {
@@ -2054,7 +2173,7 @@ void Qwen4MoeStage::Impl::ComputeHeadRowsLogits(int64_t rows) {
   arena.Reset();
   hc_final->Mix(s, arena, h.data(), rows, x.data());
   uint16_t* logits_bf16 = arena.Alloc<uint16_t>(static_cast<size_t>(rows * vocab_local));
-  qwen4moe::ApplyBf16Linear(s, arena, *head_refs->lm_head, x.data(), logits_bf16, rows);
+  if (!ProfSkip("head")) qwen4moe::ApplyBf16Linear(s, arena, *head_refs->lm_head, x.data(), logits_bf16, rows);
   r4dx_model_widen_bf16_to_f32(reinterpret_cast<int64_t>(logits_bf16), reinterpret_cast<int64_t>(logits_rows.data()),
                                rows * vocab_local, reinterpret_cast<int64_t>(s));
 }

@@ -28,6 +28,15 @@ bool LegacyHc() {
   return e != nullptr && e[0] == '1' && e[1] == 0;
 }
 
+// R4DX_Q4_PROF_SKIP containing "hc": profiling only (qwen4moe_stage.cpp ProfSkip); Prep writes nothing.
+bool SkipHc() {
+  static const bool on = [] {
+    const char* e = std::getenv("R4DX_Q4_PROF_SKIP");
+    return e != nullptr && ("," + std::string(e) + ",").find(",hc,") != std::string::npos;
+  }();
+  return on;
+}
+
 void Mark(const char* p) {
   auto& h = HcMarkHook();
   if (h) h(p);
@@ -47,6 +56,12 @@ HyperConn::HyperConn(const HyperConnConfig& cfg, const HyperConnWeights& w) : cf
   CheckLinear(kCtx, w.down, "down", cfg.lowrank, wide);
   CheckLinear(kCtx, w.up, "up", wide, cfg.lowrank);
   if (w.inject != nullptr) CheckLinear(kCtx, w.inject, "inject", cfg.hc, wide);
+  if ((w.down_mx != nullptr) != (w.up_mx != nullptr)) Fail("down_mx and up_mx come together");
+  if (w.down_mx != nullptr) {
+    CheckLinear(kCtx, w.down_mx, "down_mx", cfg.lowrank, wide);
+    CheckLinear(kCtx, w.up_mx, "up_mx", wide, cfg.lowrank);
+    if (w.down_mx->layout != Layout::kMxfp8 || w.up_mx->layout != Layout::kMxfp8) Fail("down_mx / up_mx must be mxfp8");
+  }
 }
 
 size_t HyperConn::ArenaBytes(int64_t rows) const {
@@ -61,7 +76,7 @@ size_t HyperConn::ArenaBytes(int64_t rows) const {
 
 void HyperConn::Prep(hipStream_t stream, core::Arena& arena, const uint16_t* h, int64_t rows, uint16_t* x_out,
                      uint16_t* inj_out) const {
-  if (rows <= 0) return;
+  if (rows <= 0 || SkipHc()) return;
   if ((w_.inject != nullptr) != (inj_out != nullptr)) {
     Fail(w_.inject != nullptr ? "inj_out is required (this block has inject weights)"
                               : "inj_out given but this block has no inject weights");
@@ -91,7 +106,7 @@ void HyperConn::Prep(hipStream_t stream, core::Arena& arena, const uint16_t* h, 
 
 void HyperConn::PrepFromNormed(hipStream_t stream, core::Arena& arena, const uint16_t* n_in, int64_t rows,
                                uint16_t* x_out, uint16_t* inj_out) const {
-  if (rows <= 0) return;
+  if (rows <= 0 || SkipHc()) return;
   if ((w_.inject != nullptr) != (inj_out != nullptr)) {
     Fail(w_.inject != nullptr ? "inj_out is required (this block has inject weights)"
                               : "inj_out given but this block has no inject weights");
@@ -100,6 +115,19 @@ void HyperConn::PrepFromNormed(hipStream_t stream, core::Arena& arena, const uin
   uint16_t* mid = arena.Alloc<uint16_t>(static_cast<size_t>(rows * cfg_.lowrank));
   // Small chunks (decode + speculative verify, rows in [1, kPrefillMinRows)): down GEMM + silu + inject GEMM + gate
   // and up GEMM + mix collapse into two launches (hc_fused.h; bit-identical, R4DX_Q4_FUSE_HC=0 switches it off).
+  if (rows >= 1 && rows < kPrefillMinRows && w_.down_mx != nullptr && w_.up_mx != nullptr &&
+      q4x_hc_fused_mx_supported(cfg_.hc, cfg_.hidden, cfg_.lowrank) != 0 &&
+      (w_.inject == nullptr || w_.inject->layout == Layout::kBf16)) {
+    Check(q4x_hc_prep_gemm1_rows_mxfp8(n_in, w_.down_mx->mx_wq.data(), w_.down_mx->mx_ws.data(),
+                                       w_.inject != nullptr ? w_.inject->bf16_w.data() : nullptr, mid, inj_out, cfg_.hc,
+                                       cfg_.hidden, cfg_.lowrank, static_cast<int>(rows), 1.0f / static_cast<float>(cfg_.hc),
+                                       stream),
+          "hc fused down / inject (mxfp8)");
+    Check(q4x_hc_prep_up_mix_rows_mxfp8(mid, w_.up_mx->mx_wq.data(), w_.up_mx->mx_ws.data(), n_in, x_out, cfg_.hc,
+                                        cfg_.hidden, cfg_.lowrank, static_cast<int>(rows), stream),
+          "hc fused up / mix (mxfp8)");
+    return;
+  }
   if (rows >= 1 && rows < kPrefillMinRows && (FuseMask() & kFuseHc) != 0 &&
       q4x_hc_fused_supported(cfg_.hc, cfg_.hidden, cfg_.lowrank) != 0 && w_.down->layout == Layout::kBf16 &&
       w_.up->layout == Layout::kBf16 && (w_.inject == nullptr || w_.inject->layout == Layout::kBf16)) {

@@ -35,6 +35,7 @@ namespace r4dx::model {
 struct Dflash2Attention {
   int64_t head_count = 0, head_count_kv = 0, key_length = 0, value_length = 0;
   bool causal = false;
+  bool block_causal = false;  // attention.block_causal: causal attention inside the draft block (native Qwen4 DFlash2)
   double rms_eps = 1e-6;
   int64_t sliding_window = 0;
   std::vector<bool> sliding_window_pattern;
@@ -169,6 +170,7 @@ class DflashDraftWeights {
     c.attention.key_length = a.at("key_length").get<int64_t>();
     c.attention.value_length = a.at("value_length").get<int64_t>();
     c.attention.causal = a.at("causal").get<bool>();
+    c.attention.block_causal = a.contains("block_causal") && a.at("block_causal").get<bool>();
     c.attention.rms_eps = a.at("rms_eps").get<double>();
     c.attention.sliding_window = a.at("sliding_window").get<int64_t>();
     c.attention.sliding_window_pattern = a.at("sliding_window_pattern").get<std::vector<bool>>();

@@ -1,9 +1,10 @@
-// Qwen4MoeTpModel: copy-adapted from qwen35moe_tp_model.cpp (no DFlash2 / MTP / vision yet).
+// Qwen4MoeTpModel: copy-adapted from qwen35moe_tp_model.cpp (DFlash2 and MTP wired up, exclusive of each other; no vision yet).
 #include "qwen4moe_tp_model.h"
 
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +15,7 @@
 #include <thread>
 #include <utility>
 
+#include "async_uploader.h"
 #include "model.h"                    // ModelOptions
 #include "qwen4moe_local_text_model.h"  // MakeQwen4MoeModelOptions
 #include "r4dx/core/device_buffer.hpp"
@@ -119,6 +121,11 @@ struct DeviceProbe {
 // ---- load ---------------------------------------------------------------------------------------
 
 std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts, const TpOptions& tp_arg) {
+  const bool load_prof = LoadProfileEnabled();
+  const auto t_load0 = std::chrono::steady_clock::now();
+  const auto ms_since = [](std::chrono::steady_clock::time_point a) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+  };
   TpOptions tp = tp_arg;
   const std::string fault_env = GetEnvVar("R4DX_TP_FAULT");
   if (!fault_env.empty()) {
@@ -141,6 +148,9 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
     }
   }
   Qwen4MoeModelOptions g = MakeQwen4MoeModelOptions(opts);
+  // DFlash2 under TP: every rank loads the (small) drafter next to its shard and runs it redundantly on the replicated taps; the codebooks are read
+  // ONCE here, on the facade thread (CPU only), and shared.
+  if (!g.dflash_container.empty()) g.dflash_codebooks = DflashDraft::LoadHostCodebooks(g.dflash_container);
   if (g.mtp_draft_k > 7) {
     throw std::invalid_argument("Qwen4MoeTpModel::Load: --mtp must be <= 7 under tensor parallelism (got " +
                                 std::to_string(g.mtp_draft_k) + ")");
@@ -263,6 +273,7 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
     m->ranks_.push_back(std::move(s));
   }
 
+  const auto t_probe0 = std::chrono::steady_clock::now();
   m->Run(m->AllSlots(),
          [&](RankSlot& s) {
            hipDeviceProp_t p;
@@ -312,6 +323,8 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
     }
   }
 
+  const double probe_ms = ms_since(t_probe0);
+  const auto t_comm0 = std::chrono::steady_clock::now();
   if (noop) {
     m->Run(m->AllSlots(), [&](RankSlot& s) { s.noop = tp::MakeNoopComm(tp.world, s.rank); }, CmdKind::kPlain, kNoStall);
   } else {
@@ -327,13 +340,23 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
   for (const auto& s : m->ranks_) s->facade_comm = s->Comm();
   std::fprintf(stderr, "[r4dx-tp] comm group ready (%s)\n", ModeName(tp.mode));
 
+  const double comm_ms = ms_since(t_comm0);
+  const auto t_embed0 = std::chrono::steady_clock::now();
   m->Run({0}, [&](RankSlot&) { shared_embed = Qwen4MoeContainer::LoadEmbeddingHost(g.container_path); }, CmdKind::kPlain, kNoStall);
   std::fprintf(stderr, "[r4dx-tp] text.embed_tokens: %.2f GiB pinned, shared by both ranks\n",
                static_cast<double>(shared_embed->bytes()) / kGiB);
+  const double embed_ms = ms_since(t_embed0);
+
+  const auto t_insp0 = std::chrono::steady_clock::now();
+  const Qwen4MoeContainerInfo tp_info = Qwen4MoeContainer::Inspect(g.container_path, g.layout, g.lm_head_layout);
+  const double inspect_ms = ms_since(t_insp0);
 
   // One n-gram reader for both ranks (they read the same rows); R4DX_Q4_NGRAM_SHARE=0 gives each rank its own again.
+  const auto t_ranks0 = std::chrono::steady_clock::now();
   std::shared_ptr<Qwen4MoeNgramShare> ngram_share;
   if (const std::string e = GetEnvVar("R4DX_Q4_NGRAM_SHARE"); e != "0") ngram_share = std::make_shared<Qwen4MoeNgramShare>();
+  std::shared_ptr<TpExpertBatchShare> expert_share;
+  if (!noop && TpSharedReadEnabled()) expert_share = std::make_shared<TpExpertBatchShare>();
   m->Run(m->AllSlots(),
          [&](RankSlot& s) {
            Qwen4MoeModelOptions ro = g;
@@ -345,10 +368,19 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
            ro.tp_submit_layers = tp.submit_layers;
            ro.tp_max_inflight_units = tp.max_inflight_units;
            ro.shared_embed_host = shared_embed;
-           s.model = Qwen4MoeModel::Load(ro);
+           ro.pre_inspected = &tp_info;
+           ro.tp_expert_share = expert_share;
+           try {
+             s.model = Qwen4MoeModel::Load(ro);
+           } catch (...) {
+             if (expert_share) expert_share->Fail();
+             throw;
+           }
            std::fprintf(stderr, "[r4dx-tp] rank %d: model loaded\n", s.rank);
          },
          CmdKind::kPlain, kNoStall);
+  const double ranks_ms = ms_since(t_ranks0);
+  const auto t_selftest0 = std::chrono::steady_clock::now();
 
   m->Run(m->AllSlots(),
          [&](RankSlot& s) {
@@ -387,6 +419,13 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
          CmdKind::kCollective);
   std::fprintf(stderr, "[r4dx-tp] all-reduce self-test OK (%s), isolated L(4 KiB) = %.2f us\n", ModeName(tp.mode),
                latency_us);
+  const double selftest_ms = ms_since(t_selftest0);
+  if (load_prof) {
+    std::fprintf(stderr,
+                 "[r4dx::load_profile] Qwen4MoeTpModel::Load: total %.1f ms | probe %.1f | comm %.1f | embed %.1f | "
+                 "inspect %.1f | ranks_load %.1f | selftest+warmup %.1f\n",
+                 ms_since(t_load0), probe_ms, comm_ms, embed_ms, inspect_ms, ranks_ms, selftest_ms);
+  }
 
   m->Run(m->AllSlots(),
          [&](RankSlot& s) {
@@ -411,6 +450,7 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
   m->cached_position_ = 0;
   m->cached_fallback_rows_ = 0;
   m->mtp_enabled_ = (g.mtp_draft_k > 0);
+  m->dflash_enabled_ = !g.dflash_container.empty();
 
   if (tp.fault_rank >= 0) m->ArmFaultInjection(tp.fault_rank, tp.fault_at_allreduce, tp.fault_kind);
   m->state_ = State::kReady;
@@ -780,14 +820,43 @@ std::vector<int32_t> Qwen4MoeTpModel::DecodeStepMtpSampled(int32_t token_id, int
   rng = (*rngs)[0];
   return r[0];
 }
-std::vector<int32_t> Qwen4MoeTpModel::DecodeStepDflashGreedy(int32_t, int64_t, float, int64_t, int64_t*) {
-  throw std::runtime_error("Qwen4MoeTpModel: DFlash is not available for qwen4_moe");
+// Every rank runs the SAME round (identical drafts -- the drafter reads the replicated taps and merges its per-rank top-16 with the peer's in rank
+// order -- and the verify window's merged argmax rows), so the accepted tokens agree; RequireAllEqual says so.
+std::vector<int32_t> Qwen4MoeTpModel::DecodeStepDflashGreedy(int32_t token_id, int64_t k, float p_min, int64_t n_min,
+                                                             int64_t* walk_len_out) {
+  if (!dflash_enabled_) throw std::runtime_error("Qwen4MoeTpModel::DecodeStepDflashGreedy: no drafter is loaded (--dflash)");
+  auto walks = std::make_shared<std::vector<int64_t>>(ranks_.size(), 0);
+  std::vector<std::vector<int32_t>> r = RunCollective([token_id, k, p_min, n_min, walks](Qwen4MoeModel& m, int slot) {
+    return m.DecodeStepDflashGreedy(token_id, k, p_min, n_min, &(*walks)[static_cast<size_t>(slot)]);
+  });
+  RequireAllEqual(r, "DecodeStepDflashGreedy round");
+  RequireAllEqual(*walks, "DecodeStepDflashGreedy walk_len");
+  if (walk_len_out != nullptr) *walk_len_out = (*walks)[0];
+  return std::move(r[0]);
 }
-std::vector<int32_t> Qwen4MoeTpModel::DecodeStepDflashSampled(int32_t, int64_t, float, int64_t,
-                                                              const kernels::SampleParams&, std::mt19937_64&, int64_t*) {
-  throw std::runtime_error("Qwen4MoeTpModel: DFlash is not available for qwen4_moe");
+// Sample-and-match (Qwen4MoeModel::DecodeStepDflashSampled): every rank draws from its own copy of the same rng over the same
+// merged verify rows, so the rounds and the rng states agree (checked, as for DecodeStepMtpSampled).
+std::vector<int32_t> Qwen4MoeTpModel::DecodeStepDflashSampled(int32_t token_id, int64_t k, float p_min, int64_t n_min,
+                                                              const kernels::SampleParams& params, std::mt19937_64& rng,
+                                                              int64_t* walk_len_out) {
+  if (!dflash_enabled_) throw std::runtime_error("Qwen4MoeTpModel::DecodeStepDflashSampled: no drafter is loaded (--dflash)");
+  auto rngs = std::make_shared<std::vector<std::mt19937_64>>(ranks_.size(), rng);
+  auto walks = std::make_shared<std::vector<int64_t>>(ranks_.size(), 0);
+  std::vector<std::vector<int32_t>> r = RunCollective([token_id, k, p_min, n_min, params, rngs, walks](Qwen4MoeModel& m, int slot) {
+    return m.DecodeStepDflashSampled(token_id, k, p_min, n_min, params, (*rngs)[static_cast<size_t>(slot)],
+                                     &(*walks)[static_cast<size_t>(slot)]);
+  });
+  RequireAllEqual(r, "DecodeStepDflashSampled round");
+  RequireAllEqual(*walks, "DecodeStepDflashSampled walk_len");
+  RequireRngsEqual(*rngs, "DecodeStepDflashSampled");
+  rng = (*rngs)[0];
+  if (walk_len_out != nullptr) *walk_len_out = (*walks)[0];
+  return std::move(r[0]);
 }
-void Qwen4MoeTpModel::SetDflashInjectionEnabled(bool) {}
+void Qwen4MoeTpModel::SetDflashInjectionEnabled(bool enabled) {
+  if (!dflash_enabled_) return;
+  RunAll([enabled](Qwen4MoeModel& m, int) { m.SetDflashInjectionEnabled(enabled); });
+}
 
 StepProfile Qwen4MoeTpModel::DecodeStepProfiled(int32_t) {
   RequireReady();

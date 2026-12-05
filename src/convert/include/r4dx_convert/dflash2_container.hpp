@@ -40,6 +40,9 @@ struct Dflash2Metadata {
   int64_t hidden = 0, block_count = 0, ffn = 0;
   int64_t head_count = 0, head_count_kv = 0, key_length = 0, value_length = 0;
   bool causal = false;
+  // Written (as attention.block_causal) only when true, so existing containers stay byte-identical. The runtime reads ONLY
+  // this key, never `causal` (the GGUF path defaults `causal` to true when the key is absent).
+  bool block_causal = false;
   double rms_eps = 1e-6;
   int64_t sliding_window = 0;
   std::vector<bool> sliding_window_pattern;
@@ -151,6 +154,7 @@ inline nlohmann::json BuildDflash2MetadataJson(const Dflash2Metadata& m) {
       {"sliding_window", m.sliding_window},
   };
   j["attention"]["sliding_window_pattern"] = m.sliding_window_pattern;
+  if (m.block_causal) j["attention"]["block_causal"] = true;
   j["rope"] = {
       {"freq_base", m.rope_freq_base},
       {"dimension_sections", m.rope_dimension_sections},

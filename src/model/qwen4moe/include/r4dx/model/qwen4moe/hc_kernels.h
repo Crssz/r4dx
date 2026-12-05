@@ -42,6 +42,12 @@ int q4x_hc_inject_gate_bf16(const void* v, void* inj, int64_t n, int hc, void* s
 int q4x_hc_inject_bf16(const void* h, const void* block_out, const void* inj, void* h_out, int64_t rows, int hc,
                         int hidden, void* stream);
 
+// Fused HcInject + next HyperConn GroupedRmsNorm: computes h_out = h + broadcast(block_out) * inj (may alias h) and
+// immediately norms h_out with w_next_norm (1 + w_next_norm) into n_out [rows, hc*hidden], keeping the rounded bf16
+// residual in registers so bit-exactness with separate Inject + GroupedRmsNorm is preserved. hidden <= 4096.
+int q4x_hc_inject_and_norm_bf16(const void* h, const void* block_out, const void* inj, const void* w_next_norm,
+                                 void* h_out, void* n_out, int64_t rows, int hc, int hidden, float eps, void* stream);
+
 // out[r, g*hidden + d] = table[ids[r], d] for g < repeat: the embedding gather with the `repeat(1, 1, hc_count)` of
 // the text model (modular_qwen4_moe.py:1014) fused. table: bf16 [vocab, hidden]; ids: int32 [rows] (device); out: bf16
 // [rows, repeat * hidden]. An id outside [0, vocab) fills that row with quiet NaNs (a device kernel cannot throw; NaN
@@ -53,5 +59,9 @@ int q4x_embed_gather_repeat_bf16(const void* table, const int32_t* ids, void* ou
 // h_proj, out: bf16 [rows, hc * hidden] (out may alias h_proj); e_proj: bf16 [rows, hidden].
 int q4x_mtp_fuse_add_bf16(const void* h_proj, const void* e_proj, void* out, int64_t rows, int hc, int hidden,
                           void* stream);
+
+// DFlash2 drafter tap: reduces the hc streams of each residual row [rows, hc * hidden] to one [rows, hidden] vector.
+// mode 0 = elementwise mean over the streams, 1 = sum, 2 = stream 0 only (fp32 accumulate, one bf16 rounding). h, out: bf16.
+int q4x_hc_reduce_bf16(const void* h, void* out, int64_t rows, int hc, int hidden, int mode, void* stream);
 
 }  // extern "C"

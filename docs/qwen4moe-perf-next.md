@@ -228,6 +228,66 @@ know the best k.
 **P6. QSA scoring and select.** Scoring is L2/key-traffic bound; try 16 rows x 2 keys. Select is barrier-latency
 bound.
 
+### Phase 2 results (2026-12-04, branch `qwen4moe-perf-next`)
+
+D1-D4 are implemented. New switches, all default on:
+- `R4DX_Q4_GRAPH`: decode and verify graphs.
+- `R4DX_Q4_TP_DEV_ARGMAX`.
+- `R4DX_Q4_FUSE_HC_INJ_NORM`.
+- `R4DX_MTP_ADAPTIVE`.
+
+Opt-in: `R4DX_TP_AR_NB_SMALL`.
+
+**Exactness.** Results from `E:\models\r4dx\q4moe\bench\phase2_gate`:
+- The 32k prefill hash equals the baseline in every switch combination on TP1 and TP2.
+- 128 greedy decode tokens are identical across all combinations.
+- Greedy server output is byte-identical across fixed and adaptive MTP.
+
+**Plain decode: no gain.**
+- TP2 runs at 134-136 tok/s with graphs on or off, over interleaved runs.
+- TP1 runs at 97 tok/s with every switch on or off.
+- `R4DX_TP_AR_NB_SMALL=1/2` is flat.
+
+D0 profile with `R4DX_Q4_PROFILE=1`, 4k context:
+- **TP2 step, 7.4 ms:** stage GPU span about 5.0 ms; about 2.0 ms is outside the GPU spans. Host enqueue (1.9 ms) is already hidden behind the GPU, so graphs only cut enqueue and do not shorten the step. The GPU work itself has to get faster: kernels and all-reduce waits inside the span.
+- **TP1 step, 10.2 ms:**
+
+  | part | ms |
+  |---|---|
+  | stage0 GPU | 3.4 |
+  | "handoff" | 4.2 |
+  | stage1 GPU | 3.5 |
+  | head | 4.7 |
+
+  The phases overlap, so they do not add up to the step. Investigate what "handoff" waits on: one row should cost about 20 us to move.
+
+**Intermittent slow mode.**
+- About 1 run in 10 decodes at 43 tok/s (23 ms per step) instead of 135. It was seen on TP1 and TP2, with graphs on and off.
+- Profile of a slow run: PLE wait 11 ms, and host enqueue 6x slower.
+- It is probably the same host-side problem as the 42 s prefill stall (P2).
+
+**Adaptive MTP** (`mtp_adaptive.hpp`): thresholds re-tuned to depend on k:
+
+| current k | move | when the EMA is |
+|---|---|---|
+| 1 | up | > 0.75 |
+| 2 or more | up | > 0.80 |
+| 2 or more | down | < 0.50 |
+
+The EMA uses alpha 0.1. Results are in `phase2_mtp_v2`.
+
+Server decode tok/s, TP2, mean of 2 runs:
+
+| config | tech t0 | tech t0.7 | prose t0.7 | prose t1.0 |
+|---|---|---|---|---|
+| fixed `--mtp 1` | 205 | 191 | 163 | 148 |
+| fixed `--mtp 2` | 210 | 192 | 150 | 137 |
+| adaptive, old thresholds, `--mtp 2` | 212 | 196 | 155 | 141 |
+| **adaptive, tuned, `--mtp 2`** | **214** | **199** | **163** | **148** |
+| adaptive, tuned, `--mtp 3` | 216 | 197 | 162 | 148 |
+
+Adaptive with `--mtp 2` now matches the best fixed k on both kinds of text. A larger cap does not help.
+
 ### H. Housekeeping
 
 - Rewrite `docs/qwen4moe.md`: it is stale and still describes Flash-Next.

@@ -84,6 +84,44 @@ __global__ void InjectKernel(const uint16_t* h, const uint16_t* __restrict__ blo
   h_out[i] = FloatToBf16(Bf16ToFloat(h[i]) + injection);
 }
 
+// One workgroup per (row, group): updates h_out[row, g, d] identically to InjectKernel, rounds through bf16 so the
+// RMS sum-of-squares and normalized output n_out match Inject + GroupedRmsNorm bit-for-bit.
+__global__ __launch_bounds__(dev::kBlock) void InjectAndNormKernel(
+    const uint16_t* h, const uint16_t* __restrict__ block_out, const uint16_t* __restrict__ inj,
+    const uint16_t* __restrict__ w_next_norm, uint16_t* h_out, uint16_t* __restrict__ n_out, int64_t rows, int hc,
+    int hidden, float eps) {
+  __shared__ float scratch[dev::kBlockWaves];
+  const int64_t row = blockIdx.x;
+  const int g = blockIdx.y;
+  if (row >= rows) return;
+  const int64_t base = (row * hc + g) * hidden;
+  const int64_t wbase = static_cast<int64_t>(g) * hidden;
+  const float iv = Bf16ToFloat(inj[row * hc + g]);
+
+  float v[kMaxPerThread];
+  float ss = 0.0f;
+#pragma unroll
+  for (int j = 0; j < kMaxPerThread; ++j) {
+    const int d = threadIdx.x + j * dev::kBlock;
+    if (d < hidden) {
+      const float injection = Rb(Bf16ToFloat(block_out[row * hidden + d]) * iv);
+      const uint16_t hnew_bits = FloatToBf16(Bf16ToFloat(h[base + d]) + injection);
+      h_out[base + d] = hnew_bits;
+      v[j] = Bf16ToFloat(hnew_bits);
+    } else {
+      v[j] = 0.0f;
+    }
+    ss += v[j] * v[j];
+  }
+  const float total = dev::BlockSum(ss, scratch);
+  const float inv = 1.0f / sqrtf(total / static_cast<float>(hidden) + eps);
+#pragma unroll
+  for (int j = 0; j < kMaxPerThread; ++j) {
+    const int d = threadIdx.x + j * dev::kBlock;
+    if (d < hidden) n_out[base + d] = FloatToBf16(v[j] * inv * (1.0f + Bf16ToFloat(w_next_norm[wbase + d])));
+  }
+}
+
 __global__ void MtpFuseAddKernel(const uint16_t* h_proj, const uint16_t* __restrict__ e_proj, uint16_t* out,
                                  int64_t rows, int hc, int hidden) {
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -92,6 +130,22 @@ __global__ void MtpFuseAddKernel(const uint16_t* h_proj, const uint16_t* __restr
   const int64_t r = i / width;
   const int d = static_cast<int>(i % hidden);
   out[i] = FloatToBf16(Bf16ToFloat(h_proj[i]) + Bf16ToFloat(e_proj[r * hidden + d]));
+}
+
+// DFlash2 tap reduction of the hc streams of a residual row: mode 0 = mean, 1 = sum (fp32 accumulate, g ascending, one rounding), 2 = stream 0.
+__global__ __launch_bounds__(dev::kBlock) void HcReduceKernel(const uint16_t* __restrict__ h, uint16_t* __restrict__ out,
+                                                              int64_t rows, int hc, int hidden, int mode) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * dev::kBlock + threadIdx.x;
+  if (i >= rows * hidden) return;
+  const int64_t r = i / hidden, d = i % hidden;
+  const uint16_t* row = h + r * hc * hidden + d;
+  if (mode == 2) {
+    out[i] = row[0];
+    return;
+  }
+  float acc = 0.0f;
+  for (int g = 0; g < hc; ++g) acc += Bf16ToFloat(row[static_cast<int64_t>(g) * hidden]);
+  out[i] = FloatToBf16(mode == 0 ? acc / static_cast<float>(hc) : acc);
 }
 
 unsigned Blocks(int64_t n) { return static_cast<unsigned>((n + dev::kBlock - 1) / dev::kBlock); }
@@ -141,6 +195,19 @@ extern "C" int q4x_hc_inject_bf16(const void* h, const void* block_out, const vo
   return static_cast<int>(hipGetLastError());
 }
 
+extern "C" int q4x_hc_inject_and_norm_bf16(const void* h, const void* block_out, const void* inj,
+                                            const void* w_next_norm, void* h_out, void* n_out, int64_t rows, int hc,
+                                            int hidden, float eps, void* stream) {
+  if (rows <= 0) return 0;
+  if (hc < 1 || hidden < 1 || hidden > kMaxPerThread * dev::kBlock) return hipErrorInvalidValue;
+  hipLaunchKernelGGL(InjectAndNormKernel, dim3(static_cast<unsigned>(rows), static_cast<unsigned>(hc)),
+                     dim3(dev::kBlock), 0, static_cast<hipStream_t>(stream), static_cast<const uint16_t*>(h),
+                     static_cast<const uint16_t*>(block_out), static_cast<const uint16_t*>(inj),
+                     static_cast<const uint16_t*>(w_next_norm), static_cast<uint16_t*>(h_out),
+                     static_cast<uint16_t*>(n_out), rows, hc, hidden, eps);
+  return static_cast<int>(hipGetLastError());
+}
+
 extern "C" int q4x_mtp_fuse_add_bf16(const void* h_proj, const void* e_proj, void* out, int64_t rows, int hc,
                                      int hidden, void* stream) {
   if (rows <= 0) return 0;
@@ -148,5 +215,13 @@ extern "C" int q4x_mtp_fuse_add_bf16(const void* h_proj, const void* e_proj, voi
   hipLaunchKernelGGL(MtpFuseAddKernel, dim3(Blocks(rows * hc * hidden)), dim3(dev::kBlock), 0,
                      static_cast<hipStream_t>(stream), static_cast<const uint16_t*>(h_proj),
                      static_cast<const uint16_t*>(e_proj), static_cast<uint16_t*>(out), rows, hc, hidden);
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int q4x_hc_reduce_bf16(const void* h, void* out, int64_t rows, int hc, int hidden, int mode, void* stream) {
+  if (rows <= 0) return 0;
+  if (hc < 1 || hidden < 1 || mode < 0 || mode > 2) return hipErrorInvalidValue;
+  hipLaunchKernelGGL(HcReduceKernel, dim3(Blocks(rows * hidden)), dim3(dev::kBlock), 0, static_cast<hipStream_t>(stream),
+                     static_cast<const uint16_t*>(h), static_cast<uint16_t*>(out), rows, hc, hidden, mode);
   return static_cast<int>(hipGetLastError());
 }

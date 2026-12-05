@@ -7,6 +7,7 @@
 #include <fstream>
 #include <map>
 
+#include "async_uploader.h"
 #include "r4dx/core/direct_storage.hpp"
 #include "r4dx/core/error.hpp"
 #include "r4dx/core/r4d.hpp"
@@ -26,6 +27,83 @@ nlohmann::json ReadMetadata(const std::string& path) {
   std::string header_json(static_cast<size_t>(header_len), '\0');
   f.read(header_json.data(), static_cast<std::streamsize>(header_len));
   if (!f) throw std::runtime_error("r4dx::model::Container: " + path + " header truncated");
+  // Scan top-level keys to extract ONLY __metadata__ without DOM-parsing tens of thousands of tensor entries.
+  const char* p = header_json.data();
+  const char* const end = p + header_json.size();
+  const auto skip_ws = [&] {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
+  };
+  const auto skip_str = [&]() -> bool {
+    if (p >= end || *p != '"') return false;
+    ++p;
+    while (p < end) {
+      const char c = *p++;
+      if (c == '"') return true;
+      if (c == '\\') {
+        if (p >= end) return false;
+        ++p;
+      }
+    }
+    return false;
+  };
+  const auto skip_val = [&]() -> bool {
+    skip_ws();
+    if (p >= end) return false;
+    if (*p == '"') return skip_str();
+    if (*p == '{' || *p == '[') {
+      int depth = 0;
+      while (p < end) {
+        const char ch = *p;
+        if (ch == '"') {
+          if (!skip_str()) return false;
+          continue;
+        }
+        if (ch == '{' || ch == '[') ++depth;
+        else if (ch == '}' || ch == ']') {
+          --depth;
+          if (depth == 0) {
+            ++p;
+            return true;
+          }
+        }
+        ++p;
+      }
+      return false;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') ++p;
+    return true;
+  };
+  skip_ws();
+  if (p < end && *p == '{') {
+    ++p;
+    skip_ws();
+    while (p < end && *p != '}') {
+      if (*p != '"') break;
+      const char* const k0 = p + 1;
+      if (!skip_str()) break;
+      const std::string_view key(k0, static_cast<size_t>((p - 1) - k0));
+      if (key.find('\\') != std::string_view::npos) break;
+      skip_ws();
+      if (p >= end || *p != ':') break;
+      ++p;
+      skip_ws();
+      const char* const v0 = p;
+      if (!skip_val()) break;
+      if (key == "__metadata__") {
+        return nlohmann::json::parse(v0, p);
+      }
+      skip_ws();
+      if (p < end && *p == ',') {
+        ++p;
+        skip_ws();
+        continue;
+      }
+      if (p < end && *p == '}') {
+        throw std::runtime_error("r4dx::model::Container: " + path + " has no __metadata__");
+      }
+      break;
+    }
+  }
   nlohmann::json header = nlohmann::json::parse(header_json);
   if (!header.contains("__metadata__")) {
     throw std::runtime_error("r4dx::model::Container: " + path + " has no __metadata__");
@@ -152,7 +230,8 @@ constexpr const char* kTrellisSuffixes[] = {".trellis.w", ".trellis.suh", ".trel
 // tensor at all. Checked once per load, before any upload.
 void CheckTrellisTensors(const SafetensorsReader& r, const std::optional<TrellisSpec>& trellis,
                          const std::string& path) {
-  for (const std::string& name : r.Names()) {
+  for (const auto& kv : r.Tensors()) {
+    const std::string& name = kv.first;
     for (const char* suffix : kTrellisSuffixes) {
       const size_t n = std::strlen(suffix);
       if (name.size() <= n || name.compare(name.size() - n, n, suffix) != 0) continue;
@@ -290,6 +369,10 @@ core::DeviceBuffer<T> UploadRawT(const SafetensorsReader& r, const std::string& 
   const int64_t n = ElemCountBySize(r, name, static_cast<int64_t>(sizeof(T)));
   core::DeviceBuffer<T> buf(static_cast<size_t>(n));
   const uint64_t bytes = static_cast<uint64_t>(n) * sizeof(T);
+  if (AsyncUploader* u = AsyncUploadScope::Current()) {
+    u->UploadFromFile(r.Path(), r.FileOffset(name), bytes, buf.data());
+    return buf;
+  }
   if (!core::DirectLoadScope::TryRead(r.Path(), r.FileOffset(name), bytes, buf.data())) {
     buf.CopyFromHost(reinterpret_cast<const T*>(r.Data(name)), static_cast<size_t>(n));
   }
@@ -321,8 +404,16 @@ core::DeviceBuffer<int32_t> UploadRawI32(const SafetensorsReader& r, const std::
 // once rather than every layer call.
 core::DeviceBuffer<float> UploadWidenedF32(const SafetensorsReader& r, const std::string& name) {
   const int64_t n = ElemCountBySize(r, name, 2);
-  const auto* src = reinterpret_cast<const uint16_t*>(r.Data(name));
   std::vector<float> host(static_cast<size_t>(n));
+  if (AsyncUploader* u = AsyncUploadScope::Current()) {
+    std::vector<uint16_t> raw(static_cast<size_t>(n));
+    r.ReadTensor(name, raw.data());
+    for (int64_t i = 0; i < n; ++i) host[static_cast<size_t>(i)] = core::Bf16ToFloat(raw[static_cast<size_t>(i)]);
+    core::DeviceBuffer<float> buf(static_cast<size_t>(n));
+    u->UploadFromHost(host.data(), static_cast<uint64_t>(n) * sizeof(float), buf.data());
+    return buf;
+  }
+  const auto* src = reinterpret_cast<const uint16_t*>(r.Data(name));
   for (int64_t i = 0; i < n; ++i) host[static_cast<size_t>(i)] = core::Bf16ToFloat(src[static_cast<size_t>(i)]);
   core::DeviceBuffer<float> buf(static_cast<size_t>(n));
   buf.CopyFromHost(host);
@@ -340,12 +431,21 @@ core::DeviceBuffer<float> UploadWidenedF16Bytes(const uint8_t* src, size_t bytes
     host[i] = core::F16ToFloat(h);
   }
   core::DeviceBuffer<float> buf(n);
-  buf.CopyFromHost(host);
+  if (AsyncUploader* u = AsyncUploadScope::Current()) {
+    u->UploadFromHost(host.data(), static_cast<uint64_t>(n) * sizeof(float), buf.data());
+  } else {
+    buf.CopyFromHost(host);
+  }
   return buf;
 }
 
 core::DeviceBuffer<float> UploadWidenedF16(const SafetensorsReader& r, const std::string& name) {
   const int64_t n = ElemCountBySize(r, name, 2);
+  if (AsyncUploadScope::Current() != nullptr) {
+    std::vector<uint8_t> raw(static_cast<size_t>(n) * 2);
+    r.ReadTensor(name, raw.data());
+    return UploadWidenedF16Bytes(raw.data(), raw.size());
+  }
   return UploadWidenedF16Bytes(r.Data(name), static_cast<size_t>(n) * 2);
 }
 

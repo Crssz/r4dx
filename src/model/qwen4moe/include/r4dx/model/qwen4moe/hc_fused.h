@@ -18,14 +18,18 @@ extern "C" {
 // 1 when q4x_hc_prep_gemm1_bf16 / q4x_hc_prep_up_mix_bf16 accept these dimensions.
 int q4x_hc_fused_supported(int hc, int hidden, int lowrank);
 
-// n: bf16 [hc * hidden] (the normed residual row). w_down: bf16 [lowrank, hc * hidden]; mid: bf16 [lowrank] =
-// silu(Rb(down(n) * silu_scale)). w_inject (may be null, then inj is not written): bf16 [hc, hc * hidden]; inj: bf16 [hc] =
+// n: bf16 [rows, hc * hidden] (the normed residual rows). w_down: bf16 [lowrank, hc * hidden]; mid: bf16 [rows, lowrank] =
+// silu(Rb(down(n) * silu_scale)). w_inject (may be null, then inj is not written): bf16 [hc, hc * hidden]; inj: bf16 [rows, hc] =
 // 2 * sigmoid(inject(n) / hc).
 int q4x_hc_prep_gemm1_bf16(const void* n, const void* w_down, const void* w_inject, void* mid, void* inj, int hc, int hidden,
                            int lowrank, float silu_scale, void* stream);
+int q4x_hc_prep_gemm1_rows_bf16(const void* n, const void* w_down, const void* w_inject, void* mid, void* inj, int hc,
+                                int hidden, int lowrank, int rows, float silu_scale, void* stream);
 
-// x: bf16 [hidden] = (1/hc) sum_g Rb(Rb(sigmoid(up(mid)[g, d])) * n[g, d]); w_up: bf16 [hc * hidden, lowrank].
+// x: bf16 [rows, hidden] = (1/hc) sum_g Rb(Rb(sigmoid(up(mid)[r, g, d])) * n[r, g, d]); w_up: bf16 [hc * hidden, lowrank].
 int q4x_hc_prep_up_mix_bf16(const void* mid, const void* w_up, const void* n, void* x, int hc, int hidden, int lowrank,
                             void* stream);
+int q4x_hc_prep_up_mix_rows_bf16(const void* mid, const void* w_up, const void* n, void* x, int hc, int hidden,
+                                 int lowrank, int rows, void* stream);
 
 }  // extern "C"

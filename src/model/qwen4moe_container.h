@@ -43,6 +43,8 @@
 
 namespace r4dx::model {
 
+class TpExpertBatchShare;
+
 // The per-card weight budget of plan Q14 (the model's own `--q4-weight-cap`-style override is a ChooseSplit arg).
 inline constexpr int64_t kQwen4MoeDefaultWeightCapBytes = 26LL << 30;
 
@@ -127,12 +129,17 @@ struct Qwen4MoeLoadOptions {
   int64_t layer_last = -1;
   bool load_embed = false;  // text.embed_tokens into pinned host memory
   bool load_head = false;   // text.hc_final + lm_head onto the device
+  bool load_hc_final = false;  // text.hc_final alone (a stage that taps the residual for the DFlash2 drafter but has no head)
   bool load_mtp = false;    // mtp.* onto the device when info_.has_mtp is true
   // Tensor parallelism (--tp 2, qwen4moe_container_tp.cpp): tp_world > 1 loads rank `tp_rank`'s shard of every tensor.
   int tp_world = 1;
   int tp_rank = 0;
   // Optional pre-loaded pinned copy of text.embed_tokens (owned by the facade so --tp 2 does not duplicate it across ranks).
   std::shared_ptr<const core::PinnedBuffer<uint16_t>> shared_embed_host;
+  // Optional pre-inspected container info (avoids re-parsing the header across stages/ranks).
+  const Qwen4MoeContainerInfo* pre_inspected = nullptr;
+  // Optional TP=2 shared expert batch reader (rank 0 reads once, rank 1 consumes from host ping-pong buffers).
+  std::shared_ptr<TpExpertBatchShare> tp_expert_share;
 };
 
 class Qwen4MoeContainer {
@@ -169,7 +176,7 @@ class Qwen4MoeContainer {
   std::shared_ptr<const core::PinnedBuffer<uint16_t>> EmbedTokensHostShared() const { return embed_host_; }
 
   bool HasHead() const { return has_head_; }
-  const qwen4moe::HcWeights& HcFinal() const;  // throws when load_head was false
+  const qwen4moe::HcWeights& HcFinal() const;  // throws when neither load_head nor load_hc_final was set
   const QuantLinear& LmHead() const;
 
   bool HasMtp() const { return mtp_.has_value(); }
@@ -199,6 +206,7 @@ class Qwen4MoeContainer {
   std::vector<qwen4moe::LayerWeights> layers_;
   std::shared_ptr<const core::PinnedBuffer<uint16_t>> embed_host_;
   bool has_head_ = false;
+  bool has_hc_final_ = false;  // hc_final_ is loaded (a head stage, or load_hc_final)
   qwen4moe::HcWeights hc_final_;
   QuantLinear lm_head_;
   std::optional<qwen4moe::MtpWeights> mtp_;

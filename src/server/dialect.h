@@ -154,7 +154,7 @@ DialectKind ResolveDialectKindForArch(std::optional<DialectKind> requested, cons
 std::string CheckDefaultTokenizerDir(const ModelDialect& d, const std::string& resolved_dir, bool user_given);
 
 // What r4dx-cli / r4dx-server were asked for that a qwen4_moe container cannot do (
-// the model owns its two-card split, so no --tp/--pp; no MTP head or DFlash drafter is wired up and there is no vision tower).
+// the model owns its two-card split, so no --tp/--pp; MTP and the DFlash2 drafter are exclusive of each other and there is no vision tower).
 struct Qwen4MoeFlags {
   int64_t tp = 1;           // --tp
   int64_t pp = -1;          // --pp (-1: not given, follows R4DX_PP, which the loader refuses on its own)

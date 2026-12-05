@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -97,6 +98,10 @@ class HostMailboxComm final : public TpEndpoint {
       a.channel = c;
     }
     SetAllReduceTimeoutMs(g_->ArTimeoutMs());
+    if (const char* e = std::getenv("R4DX_TP_AR_NB_SMALL"); e != nullptr && *e != '\0') {
+      const int v = std::atoi(e);
+      if (v >= 1 && v <= 4) nb_small_override_ = v;
+    }
     base_ = g_->SeqBase();
     InitDeviceState(base_);
     if (hb_ != nullptr) g_->Exchange().SetHeartbeat(rank_, hb_);
@@ -154,7 +159,9 @@ class HostMailboxComm final : public TpEndpoint {
       if (fault_kind_ == kFaultThrow) throw std::runtime_error("tp fault injection");
       std::this_thread::sleep_for(std::chrono::milliseconds(700));
     }
-    const CallChunks g = ChunkCall(static_cast<size_t>(bytes), L_.ch[ch].nb);
+    const int nb_use =
+        (ch == 0 && bytes <= 4096 && nb_small_override_ > 0) ? std::min(nb_small_override_, L_.ch[ch].nb) : L_.ch[ch].nb;
+    const CallChunks g = ChunkCall(static_cast<size_t>(bytes), nb_use);
     R4dxTpArArgs a = args_[ch];
     a.buf = reinterpret_cast<int64_t>(buf);
     a.n16 = g.n16;
@@ -209,7 +216,9 @@ class HostMailboxComm final : public TpEndpoint {
       throw std::invalid_argument("tp::HostMailboxComm::AllReduceSumBf16ToF32: invalid n=" + std::to_string(n));
     }
     const int ch = MailboxLayout::ChannelFor(static_cast<size_t>(bytes));
-    const CallChunks g = ChunkCall(static_cast<size_t>(bytes), L_.ch[ch].nb);
+    const int nb_use =
+        (ch == 0 && bytes <= 4096 && nb_small_override_ > 0) ? std::min(nb_small_override_, L_.ch[ch].nb) : L_.ch[ch].nb;
+    const CallChunks g = ChunkCall(static_cast<size_t>(bytes), nb_use);
     R4dxTpArArgs a = args_[ch];
     a.buf = reinterpret_cast<int64_t>(src_bf16);
     a.n16 = g.n16;
@@ -230,7 +239,9 @@ class HostMailboxComm final : public TpEndpoint {
       throw std::invalid_argument("tp::HostMailboxComm::AllReduceSumF32: invalid n=" + std::to_string(n));
     }
     const int ch = MailboxLayout::ChannelFor(static_cast<size_t>(bytes));
-    const CallChunks g = ChunkCall(static_cast<size_t>(bytes), L_.ch[ch].nb);
+    const int nb_use =
+        (ch == 0 && bytes <= 4096 && nb_small_override_ > 0) ? std::min(nb_small_override_, L_.ch[ch].nb) : L_.ch[ch].nb;
+    const CallChunks g = ChunkCall(static_cast<size_t>(bytes), nb_use);
     R4dxTpArArgs a = args_[ch];
     a.buf = reinterpret_cast<int64_t>(buf);
     a.n16 = g.n16;
@@ -515,6 +526,7 @@ class HostMailboxComm final : public TpEndpoint {
   MailboxLayout L_;
   double khz_ = 0;
   int timeout_ms_ = kArTimeoutDefaultMs;
+  int nb_small_override_ = 0;
   uint8_t* host_ = nullptr;
   char* dev_ = nullptr;
   volatile uint32_t* abort_host_[2] = {nullptr, nullptr};

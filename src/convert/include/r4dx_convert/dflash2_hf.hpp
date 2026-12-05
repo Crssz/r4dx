@@ -88,6 +88,7 @@ struct DflashHfConfig {
   // dynamic two-tap conv (`layers.i.{attention,mlp}_conv.{base_kernel,kernel_projection.weight}`) and the candidate selector
   // (`candidate_selector.*`), and its geometry comes from `dflash_config`. The tensors are copied, nothing is synthesized.
   bool native_v2 = false;
+  bool is_causal = false;  // native only: causal attention inside the draft block (container attention.block_causal)
   int64_t conv_kernel_size = 2, conv_group_size = 16, selector_rank = 256, selector_top_k = 16;
 };
 
@@ -159,8 +160,9 @@ inline DflashHfConfig ParseDflashHfConfig(const nlohmann::json& j) {
     c.conv_group_size = get_int(d, "conv_group_size");
     c.selector_rank = get_int(d, "selector_rank");
     c.selector_top_k = get_int(d, "selector_top_k");
-    if (j.contains("is_causal") && j.at("is_causal").get<bool>())
-      throw std::runtime_error("dflash2_hf: a native DFlash2 drafter with is_causal = true is not supported");
+    // is_causal = true (RadixArk/Qwen4-35B-A3B-Dflash2): sglang's AttentionType.DECODER, the 8-row draft block attends
+    // causally inside the block (row t sees block rows 0..t) on top of the injected context store.
+    c.is_causal = j.contains("is_causal") && !j.at("is_causal").is_null() && j.at("is_causal").get<bool>();
   }
   if (j.contains("final_logit_softcapping") && !j.at("final_logit_softcapping").is_null())
     c.softcap = j.at("final_logit_softcapping").get<double>();
@@ -193,7 +195,8 @@ inline Dflash2Metadata MakeDflash2MetadataFromHf(const DflashHfConfig& c, int64_
   m.head_count_kv = c.kv_heads;
   m.key_length = c.head_dim;
   m.value_length = c.head_dim;
-  m.causal = false;
+  m.causal = c.native_v2 && c.is_causal;
+  m.block_causal = m.causal;
   m.rms_eps = c.rms_eps;
   m.sliding_window = c.sliding_window;
   m.sliding_window_pattern = c.sliding;

@@ -64,7 +64,7 @@ __device__ __forceinline__ float RoundOut(float v) {
   return Bf16ToFloat(__builtin_bit_cast(unsigned short, b));
 }
 
-// grid = lowrank / 16 down tiles (4 waves = the 4 k splits each) + 1 inject block (4 waves x 4 splits of its 16 k splits).
+// grid = (lowrank / 16 down tiles [+ 1 inject block], rows).
 template <int kHidden, int kLowrank, int kKu>
 __global__ __launch_bounds__(128) void HcPrepGemm1Kernel(const unsigned short* __restrict__ n,
                                                          const unsigned short* __restrict__ w_down,
@@ -72,7 +72,11 @@ __global__ __launch_bounds__(128) void HcPrepGemm1Kernel(const unsigned short* _
                                                          unsigned short* mid, unsigned short* inj, float silu_scale) {
   __shared__ float part[kSkInject][16];
   const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int row = blockIdx.y;
   constexpr unsigned K = kHc * kHidden;
+  n += static_cast<int64_t>(row) * K;
+  mid += static_cast<int64_t>(row) * kLowrank;
+  if (inj != nullptr) inj += static_cast<int64_t>(row) * kHc;
   if (blockIdx.x < kLowrank / 16) {
     const int n0 = blockIdx.x * 16;
     const float p = SliceRow0<kKu>(n, w_down, K, n0, kLowrank - 1, wave * (K / kSkDown), (K / kSkDown) / 16, lane);
@@ -102,13 +106,17 @@ __global__ __launch_bounds__(128) void HcPrepGemm1Kernel(const unsigned short* _
   }
 }
 
-// grid = hidden / 16 blocks of 16 waves: wave = g * 4 + s is (stream g's column tile d0 .. d0 + 15, k split s).
+// grid = (hidden / 16, rows) blocks of 16 waves: wave = g * 4 + s is (stream g's column tile d0 .. d0 + 15, k split s).
 template <int kHidden, int kLowrank, int kUpKu>
 __global__ __launch_bounds__(512) void HcPrepUpMixKernel(const unsigned short* __restrict__ mid,
                                                          const unsigned short* __restrict__ w_up,
                                                          const unsigned short* __restrict__ n, unsigned short* x) {
   __shared__ float part[kHc][kSkUp][16];
   const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int row = blockIdx.y;
+  mid += static_cast<int64_t>(row) * kLowrank;
+  n += static_cast<int64_t>(row) * kHc * kHidden;
+  x += static_cast<int64_t>(row) * kHidden;
   const int g = wave / kSkUp, s = wave % kSkUp;
   const int d0 = blockIdx.x * 16;
   const float p = SliceRow0<kUpKu>(mid, w_up, kLowrank, g * kHidden + d0, kHc * kHidden - 1, s * (kLowrank / kSkUp),
@@ -137,17 +145,19 @@ extern "C" int q4x_hc_fused_supported(int hc, int hidden, int lowrank) {
   return ((hidden == 2560 && lowrank == 320) || (hidden == 2048 && lowrank == 256)) ? 1 : 0;
 }
 
-extern "C" int q4x_hc_prep_gemm1_bf16(const void* n, const void* w_down, const void* w_inject, void* mid, void* inj, int hc,
-                                       int hidden, int lowrank, float silu_scale, void* stream) {
+extern "C" int q4x_hc_prep_gemm1_rows_bf16(const void* n, const void* w_down, const void* w_inject, void* mid, void* inj,
+                                            int hc, int hidden, int lowrank, int rows, float silu_scale, void* stream) {
+  if (rows <= 0) return 0;
   if (!q4x_hc_fused_supported(hc, hidden, lowrank)) return hipErrorInvalidValue;
   const unsigned blocks = static_cast<unsigned>(lowrank / 16) + (w_inject != nullptr ? 1u : 0u);
+  const dim3 grid(blocks, static_cast<unsigned>(rows));
   if (hidden == 2560) {
-    hipLaunchKernelGGL((HcPrepGemm1Kernel<2560, 320, 20>), dim3(blocks), dim3(128), 0, static_cast<hipStream_t>(stream),
+    hipLaunchKernelGGL((HcPrepGemm1Kernel<2560, 320, 20>), grid, dim3(128), 0, static_cast<hipStream_t>(stream),
                        static_cast<const unsigned short*>(n), static_cast<const unsigned short*>(w_down),
                        static_cast<const unsigned short*>(w_inject), static_cast<unsigned short*>(mid),
                        static_cast<unsigned short*>(inj), silu_scale);
   } else {
-    hipLaunchKernelGGL((HcPrepGemm1Kernel<2048, 256, 16>), dim3(blocks), dim3(128), 0, static_cast<hipStream_t>(stream),
+    hipLaunchKernelGGL((HcPrepGemm1Kernel<2048, 256, 16>), grid, dim3(128), 0, static_cast<hipStream_t>(stream),
                        static_cast<const unsigned short*>(n), static_cast<const unsigned short*>(w_down),
                        static_cast<const unsigned short*>(w_inject), static_cast<unsigned short*>(mid),
                        static_cast<unsigned short*>(inj), silu_scale);
@@ -155,17 +165,29 @@ extern "C" int q4x_hc_prep_gemm1_bf16(const void* n, const void* w_down, const v
   return static_cast<int>(hipGetLastError());
 }
 
-extern "C" int q4x_hc_prep_up_mix_bf16(const void* mid, const void* w_up, const void* n, void* x, int hc, int hidden,
-                                        int lowrank, void* stream) {
+extern "C" int q4x_hc_prep_gemm1_bf16(const void* n, const void* w_down, const void* w_inject, void* mid, void* inj, int hc,
+                                       int hidden, int lowrank, float silu_scale, void* stream) {
+  return q4x_hc_prep_gemm1_rows_bf16(n, w_down, w_inject, mid, inj, hc, hidden, lowrank, 1, silu_scale, stream);
+}
+
+extern "C" int q4x_hc_prep_up_mix_rows_bf16(const void* mid, const void* w_up, const void* n, void* x, int hc, int hidden,
+                                             int lowrank, int rows, void* stream) {
+  if (rows <= 0) return 0;
   if (!q4x_hc_fused_supported(hc, hidden, lowrank)) return hipErrorInvalidValue;
+  const dim3 grid(static_cast<unsigned>(hidden / 16), static_cast<unsigned>(rows));
   if (hidden == 2560) {
-    hipLaunchKernelGGL((HcPrepUpMixKernel<2560, 320, 5>), dim3(2560 / 16), dim3(512), 0, static_cast<hipStream_t>(stream),
+    hipLaunchKernelGGL((HcPrepUpMixKernel<2560, 320, 5>), grid, dim3(512), 0, static_cast<hipStream_t>(stream),
                        static_cast<const unsigned short*>(mid), static_cast<const unsigned short*>(w_up),
                        static_cast<const unsigned short*>(n), static_cast<unsigned short*>(x));
   } else {
-    hipLaunchKernelGGL((HcPrepUpMixKernel<2048, 256, 4>), dim3(2048 / 16), dim3(512), 0, static_cast<hipStream_t>(stream),
+    hipLaunchKernelGGL((HcPrepUpMixKernel<2048, 256, 4>), grid, dim3(512), 0, static_cast<hipStream_t>(stream),
                        static_cast<const unsigned short*>(mid), static_cast<const unsigned short*>(w_up),
                        static_cast<const unsigned short*>(n), static_cast<unsigned short*>(x));
   }
   return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int q4x_hc_prep_up_mix_bf16(const void* mid, const void* w_up, const void* n, void* x, int hc, int hidden,
+                                        int lowrank, void* stream) {
+  return q4x_hc_prep_up_mix_rows_bf16(mid, w_up, n, x, hc, hidden, lowrank, 1, stream);
 }

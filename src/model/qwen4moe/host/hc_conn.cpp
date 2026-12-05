@@ -84,34 +84,47 @@ void HyperConn::Prep(hipStream_t stream, core::Arena& arena, const uint16_t* h, 
     return;
   }
   uint16_t* n = arena.Alloc<uint16_t>(static_cast<size_t>(rows * wide));
-  uint16_t* mid = arena.Alloc<uint16_t>(static_cast<size_t>(rows * cfg_.lowrank));
-  uint16_t* up = arena.Alloc<uint16_t>(static_cast<size_t>(rows * wide));
-
   Check(q4x_grouped_rmsnorm_bf16(h, w_.norm, n, rows, cfg_.hc, cfg_.hidden, cfg_.eps, stream), "hc norm");
   Mark("hc.norm");
-  // Decode (one row): the down GEMM + silu + inject GEMM + gate and the up GEMM + mix collapse into two launches
-  // (hc_fused.h; bit-identical, R4DX_Q4_FUSE_HC=0 switches it off).
-  if (rows == 1 && (FuseMask() & kFuseHc) != 0 && q4x_hc_fused_supported(cfg_.hc, cfg_.hidden, cfg_.lowrank) != 0 &&
-      w_.down->layout == Layout::kBf16 && w_.up->layout == Layout::kBf16 &&
-      (w_.inject == nullptr || w_.inject->layout == Layout::kBf16)) {
-    Check(q4x_hc_prep_gemm1_bf16(n, w_.down->bf16_w.data(), w_.inject != nullptr ? w_.inject->bf16_w.data() : nullptr, mid,
-                                 inj_out, cfg_.hc, cfg_.hidden, cfg_.lowrank, 1.0f / static_cast<float>(cfg_.hc), stream),
+  PrepFromNormed(stream, arena, n, rows, x_out, inj_out);
+}
+
+void HyperConn::PrepFromNormed(hipStream_t stream, core::Arena& arena, const uint16_t* n_in, int64_t rows,
+                               uint16_t* x_out, uint16_t* inj_out) const {
+  if (rows <= 0) return;
+  if ((w_.inject != nullptr) != (inj_out != nullptr)) {
+    Fail(w_.inject != nullptr ? "inj_out is required (this block has inject weights)"
+                              : "inj_out given but this block has no inject weights");
+  }
+  const int64_t wide = static_cast<int64_t>(cfg_.hc) * cfg_.hidden;
+  uint16_t* mid = arena.Alloc<uint16_t>(static_cast<size_t>(rows * cfg_.lowrank));
+  // Small chunks (decode + speculative verify, rows in [1, kPrefillMinRows)): down GEMM + silu + inject GEMM + gate
+  // and up GEMM + mix collapse into two launches (hc_fused.h; bit-identical, R4DX_Q4_FUSE_HC=0 switches it off).
+  if (rows >= 1 && rows < kPrefillMinRows && (FuseMask() & kFuseHc) != 0 &&
+      q4x_hc_fused_supported(cfg_.hc, cfg_.hidden, cfg_.lowrank) != 0 && w_.down->layout == Layout::kBf16 &&
+      w_.up->layout == Layout::kBf16 && (w_.inject == nullptr || w_.inject->layout == Layout::kBf16)) {
+    Check(q4x_hc_prep_gemm1_rows_bf16(n_in, w_.down->bf16_w.data(),
+                                      w_.inject != nullptr ? w_.inject->bf16_w.data() : nullptr, mid, inj_out, cfg_.hc,
+                                      cfg_.hidden, cfg_.lowrank, static_cast<int>(rows),
+                                      1.0f / static_cast<float>(cfg_.hc), stream),
           "hc fused down / inject");
-    Check(q4x_hc_prep_up_mix_bf16(mid, w_.up->bf16_w.data(), n, x_out, cfg_.hc, cfg_.hidden, cfg_.lowrank, stream),
+    Check(q4x_hc_prep_up_mix_rows_bf16(mid, w_.up->bf16_w.data(), n_in, x_out, cfg_.hc, cfg_.hidden, cfg_.lowrank,
+                                       static_cast<int>(rows), stream),
           "hc fused up / mix");
     return;
   }
-  ApplyBf16Linear(stream, arena, *w_.down, n, mid, rows);
+  uint16_t* up = arena.Alloc<uint16_t>(static_cast<size_t>(rows * wide));
+  ApplyBf16Linear(stream, arena, *w_.down, n_in, mid, rows);
   Mark("hc.down");
   Check(q4x_hc_silu_scaled_bf16(mid, mid, rows * cfg_.lowrank, 1.0f / static_cast<float>(cfg_.hc), stream),
         "hc silu");
   Mark("hc.silu");
   ApplyBf16Linear(stream, arena, *w_.up, mid, up, rows);
   Mark("hc.up");
-  Check(q4x_hc_mix_bf16(n, up, x_out, rows, cfg_.hc, cfg_.hidden, stream), "hc mix");
+  Check(q4x_hc_mix_bf16(n_in, up, x_out, rows, cfg_.hc, cfg_.hidden, stream), "hc mix");
   Mark("hc.mix");
   if (w_.inject != nullptr) {
-    ApplyBf16Linear(stream, arena, *w_.inject, n, inj_out, rows);
+    ApplyBf16Linear(stream, arena, *w_.inject, n_in, inj_out, rows);
     Mark("hc.injgemm");
     Check(q4x_hc_inject_gate_bf16(inj_out, inj_out, rows * cfg_.hc, cfg_.hc, stream), "hc inject gate");
     Mark("hc.injgate");

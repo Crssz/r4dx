@@ -17,8 +17,8 @@ namespace {
 }  // namespace
 
 void Qwen4MoeLocalTextModel::SetDflashInjectionEnabled(bool enabled) {
-  // The server only calls this when a drafter container is configured, which MakeQwen4MoeModelOptions refused.
-  if (enabled) Unsupported("DFlash", "no DFlash drafter exists for this model");
+  // The server calls this with `true` only when a drafter container is configured (DflashEnabled()).
+  m_->SetDflashInjectionEnabled(enabled);
 }
 
 void Qwen4MoeLocalTextModel::EncodeImages(const float*, int64_t, const std::vector<vision::GridThw>&, ImageRows*,
@@ -42,14 +42,15 @@ std::vector<int32_t> Qwen4MoeLocalTextModel::DecodeStepMtpSampled(int32_t token_
   return m_->DecodeStepMtpSampled(token_id, k, params, rng);
 }
 
-std::vector<int32_t> Qwen4MoeLocalTextModel::DecodeStepDflashGreedy(int32_t, int64_t, float, int64_t, int64_t*) {
-  Unsupported("DFlash", "no drafter exists for this model");
+std::vector<int32_t> Qwen4MoeLocalTextModel::DecodeStepDflashGreedy(int32_t token_id, int64_t k, float p_min, int64_t n_min,
+                                                                     int64_t* walk_len_out) {
+  return m_->DecodeStepDflashGreedy(token_id, k, p_min, n_min, walk_len_out);
 }
 
-std::vector<int32_t> Qwen4MoeLocalTextModel::DecodeStepDflashSampled(int32_t, int64_t, float, int64_t,
-                                                                     const kernels::SampleParams&, std::mt19937_64&,
-                                                                     int64_t*) {
-  Unsupported("DFlash", "no drafter exists for this model");
+std::vector<int32_t> Qwen4MoeLocalTextModel::DecodeStepDflashSampled(int32_t token_id, int64_t k, float p_min, int64_t n_min,
+                                                                     const kernels::SampleParams& params,
+                                                                     std::mt19937_64& rng, int64_t* walk_len_out) {
+  return m_->DecodeStepDflashSampled(token_id, k, p_min, n_min, params, rng, walk_len_out);
 }
 
 StepProfile Qwen4MoeLocalTextModel::DecodeStepProfiled(int32_t) {
@@ -65,8 +66,11 @@ Qwen4MoeModelOptions MakeQwen4MoeModelOptions(const ModelOptions& opts) {
     throw std::invalid_argument("LoadTextModel: --mtp must be in [0, 15] for qwen4_moe, got " +
                                 std::to_string(opts.mtp_draft_k));
   }
-  if (!opts.dflash_container.empty() || opts.dflash_draft_k > 0) {
-    throw std::invalid_argument("LoadTextModel: DFlash is not available for qwen4_moe (no drafter exists for this model)");
+  if (opts.dflash_container.empty() != (opts.dflash_draft_k <= 0)) {
+    throw std::invalid_argument("LoadTextModel: --dflash <container> and --dflash-k N go together for qwen4_moe");
+  }
+  if (!opts.dflash_container.empty() && opts.mtp_draft_k > 0) {
+    throw std::invalid_argument("LoadTextModel: --dflash and --mtp are exclusive for qwen4_moe");
   }
   if (opts.vision == ModelOptions::VisionMode::kOn) {
     throw std::invalid_argument("LoadTextModel: --vision on is not available for qwen4_moe (the Qwen3-VL tower is milestone 4); "
@@ -88,6 +92,8 @@ Qwen4MoeModelOptions MakeQwen4MoeModelOptions(const ModelOptions& opts) {
   o.prompt_checkpoint = opts.prompt_checkpoint;
   o.mtp_draft_k = opts.mtp_draft_k;
   o.spec_window = opts.mtp_draft_k > 0 ? opts.mtp_draft_k + 1 : 1;
+  o.dflash_container = opts.dflash_container;
+  o.dflash_draft_k = opts.dflash_draft_k;
   // devices / split: Qwen4MoeModel::Load reads R4DX_Q4_DEVICES / R4DX_Q4_SPLIT (ModelOptions has no field for them)
   return o;
 }

@@ -1,7 +1,7 @@
 // r4dx::model::Qwen4MoeLocalTextModel -- the TextModel of a qwen4_moe container (docs/qwen4moe-plan.md 4.1, 4.11 item 4,
 // task M1-16): one Qwen4MoeModel, which itself drives its one or two stages (devices) on the calling thread, every method a
-// forward to the Qwen4MoeModel method of the same name. MTP, DFlash, vision and audio are not supported for this model
-// (no MTP head or DFlash drafter is wired up; vision is a later milestone): the model options refuse them by name at
+// forward to the Qwen4MoeModel method of the same name. Vision and audio are not supported for this model
+// (vision is a later milestone; MTP and the DFlash2 drafter are wired up, exclusive of each other): the model options refuse them by name at
 // load, their methods throw std::runtime_error naming the feature, and MtpEnabled() / HasVision() / DflashEnabled()
 // are false. TpWorld() is 1: the two cards are a layer split inside the model, not tensor parallelism.
 // LoadQwen4MoeTextModel (declared in text_model.h) is the qwen4_moe branch of LoadTextModel.
@@ -34,7 +34,7 @@ class Qwen4MoeLocalTextModel final : public TextModel {
   bool HasVision() const override { return false; }
   bool MtpEnabled() const override { return m_->MtpEnabled(); }
   bool MtpUsingReducedVocabDraft() const override { return false; }
-  bool DflashEnabled() const override { return false; }
+  bool DflashEnabled() const override { return m_->DflashEnabled(); }
   int64_t SampledFallbackRows() const override { return m_->SampledFallbackRows(); }
   int64_t PositionCount() const override { return m_->PositionCount(); }
   int64_t NumLoadedLayers() const override { return m_->NumLoadedLayers(); }
@@ -72,7 +72,7 @@ class Qwen4MoeLocalTextModel final : public TextModel {
 };
 
 // ModelOptions + the R4DX_Q4_* environment (devices, split) -> the engine's options, with the requests this arch does not
-// serve (MTP, DFlash, vision on, a partial layer load, a tensor-parallel rank) refused by name. The layout is the
+// serve (vision on, a partial layer load, a tensor-parallel rank) refused by name. The layout is the
 // container's own rule (Qwen4MoeContainer::Load): trellis for a trellis container, bf16 / w4a16 otherwise.
 Qwen4MoeModelOptions MakeQwen4MoeModelOptions(const ModelOptions& opts);
 

@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "model.h"
+#include "mtp_adaptive.hpp"
 #include "nlohmann/json.hpp"
 #include "text_model.h"
 
@@ -45,6 +46,7 @@ struct Args {
   int64_t tokens = 131072;
   int64_t segment = 4096;
   int tp = 1;
+  int64_t mtp = 0;
   int64_t decode = 32;
   int64_t warmup = 1;
   int64_t warmup_tokens = 512;
@@ -68,7 +70,7 @@ struct Args {
                               "\nusage: tool_q4moe_prefill_bench [--container PATH] [--tokens N] [--segment N] [--tp 1|2] "
                               "[--decode N] [--warmup 0|1] [--warmup-tokens N] [--max-ctx N] [--seed N] [--id-lo N] "
                               "[--id-hi N] [--tokens-json PATH] [--json OUT] [--tp-ar-nb-large N] "
-                              "[--tp-submit-layers N] [--tp-max-inflight N] [--dump-logits OUT] [--compare-logits BASE]");
+                              "[--tp-submit-layers N] [--tp-max-inflight N] [--mtp N] [--dump-logits OUT] [--compare-logits BASE]");
 }
 
 Args ParseArgs(int argc, char** argv) {
@@ -83,6 +85,7 @@ Args ParseArgs(int argc, char** argv) {
     else if (k == "--tokens") a.tokens = std::stoll(next());
     else if (k == "--segment") a.segment = std::stoll(next());
     else if (k == "--tp") a.tp = std::stoi(next());
+    else if (k == "--mtp") a.mtp = std::stoll(next());
     else if (k == "--decode") a.decode = std::stoll(next());
     else if (k == "--warmup") a.warmup = std::stoll(next());
     else if (k == "--warmup-tokens") a.warmup_tokens = std::stoll(next());
@@ -105,6 +108,7 @@ Args ParseArgs(int argc, char** argv) {
   if (a.tokens < 1) Usage("--tokens must be >= 1");
   if (a.segment < 1) Usage("--segment must be >= 1");
   if (a.tp != 1 && a.tp != 2) Usage("--tp must be 1 or 2");
+  if (a.mtp < 0) Usage("--mtp must be >= 0");
   if (a.decode < 0) Usage("--decode must be >= 0");
   if (a.id_lo < 0 || a.id_hi <= a.id_lo) Usage("need 0 <= --id-lo < --id-hi");
   if (a.max_ctx == 0) a.max_ctx = ((a.tokens + a.decode + 256 + 1023) / 1024) * 1024;
@@ -154,6 +158,7 @@ int main(int argc, char** argv) {
     const auto detected = r4dx::model::DetectDefaultLayout(a.container);
     opts.layout = detected ? r4dx::model::LayoutFromName(*detected) : Layout::kBf16;
     opts.max_ctx = a.max_ctx;
+    opts.mtp_draft_k = a.mtp;
     TpOptions tp;
     tp.world = a.tp;
     if (a.tp_ar_nb_large >= 0) tp.ar_nb_large = a.tp_ar_nb_large;
@@ -175,7 +180,11 @@ int main(int argc, char** argv) {
       const auto tw = Clock::now();
       const int64_t wn = std::min(a.tokens, a.warmup_tokens);  // the prompt's tail: disjoint from the measured head, so the n-gram cache starts cold for it
       m->Prefill(std::vector<int32_t>(prompt.end() - wn, prompt.end()));
-      m->DecodeStepGreedy(prompt[0]);
+      if (a.mtp > 0) {
+        (void)m->DecodeStepMtpGreedy(prompt[0], a.mtp);
+      } else {
+        m->DecodeStepGreedy(prompt[0]);
+      }
       m->Reset();
       std::printf("[bench] warm-up %.2f s\n", Sec(tw));
     }
@@ -260,17 +269,45 @@ int main(int argc, char** argv) {
     }
 
     double decode_s = 0;
+    int64_t decode_generated = 0;
+    int64_t mtp_rounds = 0;
     if (a.decode > 0) {
       int32_t tok = first;
       std::string toks;
       const auto td = Clock::now();
-      for (int64_t i = 0; i < a.decode; ++i) {
-        tok = m->DecodeStepGreedy(tok);
-        toks += " " + std::to_string(tok);
+      if (a.mtp > 0) {
+        r4dx::model::MtpAdaptiveController adaptive(a.mtp);
+        int64_t drafted_sum = 0;
+        while (decode_generated < a.decode) {
+          const int64_t k_step = adaptive.NextK();
+          const std::vector<int32_t> round = m->DecodeStepMtpGreedy(tok, k_step);
+          adaptive.RecordRound(k_step, static_cast<int64_t>(round.size()) - 1);
+          drafted_sum += k_step;
+          ++mtp_rounds;
+          for (const int32_t t : round) {
+            toks += " " + std::to_string(t);
+            ++decode_generated;
+          }
+          tok = round.back();
+        }
+        decode_s = Sec(td);
+        std::printf("[bench] decode (mtp=%lld, adaptive=%s, mean_k=%.2f) at ctx %lld: %lld tok in %lld rounds (%.2f tok/round), %.2f s = %.2f tok/s\n",
+                    static_cast<long long>(a.mtp), adaptive.Enabled() ? "on" : "off",
+                    mtp_rounds > 0 ? static_cast<double>(drafted_sum) / static_cast<double>(mtp_rounds) : 0.0,
+                    static_cast<long long>(a.tokens),
+                    static_cast<long long>(decode_generated), static_cast<long long>(mtp_rounds),
+                    static_cast<double>(decode_generated) / static_cast<double>(mtp_rounds), decode_s,
+                    static_cast<double>(decode_generated) / decode_s);
+      } else {
+        for (int64_t i = 0; i < a.decode; ++i) {
+          tok = m->DecodeStepGreedy(tok);
+          toks += " " + std::to_string(tok);
+        }
+        decode_generated = a.decode;
+        decode_s = Sec(td);
+        std::printf("[bench] decode at ctx %lld: %lld tok in %.2f s = %.2f tok/s\n", static_cast<long long>(a.tokens),
+                    static_cast<long long>(a.decode), decode_s, static_cast<double>(a.decode) / decode_s);
       }
-      decode_s = Sec(td);
-      std::printf("[bench] decode at ctx %lld: %lld tok in %.2f s = %.2f tok/s\n", static_cast<long long>(a.tokens),
-                  static_cast<long long>(a.decode), decode_s, static_cast<double>(a.decode) / decode_s);
       std::printf("[bench] greedy tokens:%s\n", toks.c_str());
     }
     PrintVram(*m);
@@ -310,8 +347,11 @@ int main(int argc, char** argv) {
                           {"ttft_s", total_s},
                           {"prefill_tok_s", static_cast<double>(a.tokens) / total_s},
                           {"first_token", first},
-                          {"decode_tokens", a.decode},
-                          {"decode_tok_s", a.decode > 0 ? static_cast<double>(a.decode) / decode_s : 0.0},
+                          {"mtp", a.mtp},
+                          {"mtp_rounds", mtp_rounds},
+                          {"mtp_tok_per_round", mtp_rounds > 0 ? static_cast<double>(decode_generated) / mtp_rounds : 0.0},
+                          {"decode_tokens", decode_generated},
+                          {"decode_tok_s", decode_generated > 0 ? static_cast<double>(decode_generated) / decode_s : 0.0},
                           {"segments", segs}};
       std::ofstream(a.json_out) << j.dump(2) << "\n";
       std::printf("[bench] wrote %s\n", a.json_out.c_str());

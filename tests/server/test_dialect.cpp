@@ -265,7 +265,9 @@ void TestQwen4MoeFlags() {
   CHECK(CheckQwen4MoeFlags(f).find("--mtp 8") != std::string::npos);
   f = Qwen4MoeFlags{};
   f.dflash = true;
-  CHECK(CheckQwen4MoeFlags(f).find("--dflash") != std::string::npos);
+  CHECK(CheckQwen4MoeFlags(f).empty());  // the DFlash2 drafter is served
+  f.mtp = 2;
+  CHECK(CheckQwen4MoeFlags(f).find("--dflash together with --mtp") != std::string::npos);
   f = Qwen4MoeFlags{};
   f.images = true;
   CHECK(CheckQwen4MoeFlags(f).find("--image") != std::string::npos);

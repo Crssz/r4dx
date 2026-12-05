@@ -245,10 +245,13 @@ void Run(TextModel& m, const char* tag) {
 
   // 6. refusals
   {
+    // Under TP a refused step leaves the group kNeedsRecovery (docs/batch-decode.md 7.4): Reset() recovers it. Reset touches only the
+    // single-sequence state, so live slots survive.
     const auto throws = [&](const std::vector<BatchDecodeRow>& rows) {
       try {
         (void)m.DecodeBatch(rows);
       } catch (const std::exception&) {
+        m.Reset();
         return true;
       }
       return false;
@@ -275,6 +278,7 @@ void Run(TextModel& m, const char* tag) {
     } catch (const std::exception&) {
       no_rng = true;  // under TP the facade may wrap it
     }
+    if (no_rng) m.Reset();
     CHECK(no_rng, "[%s] a sampled row without its rng was accepted", tag);
     m.BatchRelease(0);
 
@@ -285,6 +289,7 @@ void Run(TextModel& m, const char* tag) {
       m.BatchImport(0);
     } catch (const std::exception&) {
       too_long = true;
+      m.Reset();
     }
     CHECK(too_long, "[%s] a prompt that fills the whole slot was imported", tag);
     SeqSpec near_full;

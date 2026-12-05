@@ -107,3 +107,11 @@ add_executable(test_q4moe_vision test_q4moe_vision.cpp)
 target_include_directories(test_q4moe_vision PRIVATE ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(test_q4moe_vision PRIVATE r4dx_model r4dx_core r4d_core)
 
+
+# Batched decode (docs/qwen4moe-batch.md): TextModel::BatchImport / DecodeBatch vs each sequence alone, real container, 3 slots.
+# `test_q4moe_batch_decode` = TP1 (device 1); the _tp2 variant runs Qwen4MoeTpModel on both cards. Written, NOT run by its author.
+q4moe_add_test(test_q4moe_batch_decode MODEL GPU SINGLE_DEVICE)
+add_test(NAME test_q4moe_batch_decode_tp2 COMMAND test_q4moe_batch_decode --tp 2)
+set_tests_properties(test_q4moe_batch_decode_tp2 PROPERTIES LABELS "q4moe;q4moe_gpu" SKIP_RETURN_CODE 77 TIMEOUT 3600
+                     ENVIRONMENT_MODIFICATION "HIP_VISIBLE_DEVICES=unset:")
+set_tests_properties(test_q4moe_batch_decode PROPERTIES TIMEOUT 3600)

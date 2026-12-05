@@ -9,8 +9,8 @@
 // <tokens.json> is r4dx-cli's --dump-token-ids file ({"segments":[{"token_ids":[...]}]}); without :<prompt_len> every id is the prompt.
 // --text tokenizes the string as plain text (no chat template, no special tokens).
 //
-// The hyper-connection tap the drafter reads is chosen by the environment variable R4DX_Q4_DFLASH_TAP = mix (default) | mean | sum | s0 |
-// attn (docs/qwen4moe-dflash.md); it is read by the model at load, so run the tool once per mode and compare the acceptance column.
+// The hyper-connection tap the drafter reads is chosen by the environment variable R4DX_Q4_DFLASH_TAP = attn (default) | mix | mean | sum | s0
+// (docs/qwen4moe-dflash.md); it is read by the model at load, so run the tool once per mode and compare the acceptance column.
 //
 // THE LOSSLESS CHECK. The plain run is the reference stream S. A DFlash2 verify window runs batched GEMMs (M = k + 1 rows) where plain
 // decode runs M = 1 kernels, so the two can round differently and a token whose top two logits are within that noise may come out the
@@ -190,7 +190,7 @@ int main(int argc, char** argv) try {
   TpOptions tp;
   tp.world = tp_world;
   const char* tap = std::getenv("R4DX_Q4_DFLASH_TAP");
-  std::printf("[tool] --tp %d, k sweep max %lld, tap mode %s\n", tp_world, static_cast<long long>(o.dflash_draft_k), tap && *tap ? tap : "mix (default)");
+  std::printf("[tool] --tp %d, k sweep max %lld, tap mode %s\n", tp_world, static_cast<long long>(o.dflash_draft_k), tap && *tap ? tap : "attn (default)");
   std::fflush(stdout);
   std::unique_ptr<TextModel> m = LoadTextModel(o, tp);
   if (!m->DflashEnabled()) throw std::runtime_error("the model loaded without a drafter");

@@ -85,6 +85,11 @@ add_executable(tool_q4moe_gemm_sweep tool_q4moe_gemm_sweep.cpp)
 target_include_directories(tool_q4moe_gemm_sweep PRIVATE ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(tool_q4moe_gemm_sweep PRIVATE r4dx_model r4dx_core r4d_core)
 
+# Decode-size HyperConn::Prep, bf16 vs MXFP8 down / up weights, over 80 distinct weight sets (not a ctest).
+add_executable(tool_q4moe_hc_decode_bench tool_q4moe_hc_decode_bench.cpp)
+target_include_directories(tool_q4moe_hc_decode_bench PRIVATE ${CMAKE_SOURCE_DIR}/src/convert/include)
+target_link_libraries(tool_q4moe_hc_decode_bench PRIVATE r4dx_model r4dx_model_qwen4moe_kernels r4dx_core r4d_core)
+
 q4moe_add_test(test_gpu_w4a16_wide MODEL GPU SINGLE_DEVICE)
 
 q4moe_add_test(test_gpu_qsa_wmma KERNELS GPU SINGLE_DEVICE)

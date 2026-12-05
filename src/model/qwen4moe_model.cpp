@@ -212,7 +212,7 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
   // ---- the DFlash2 drafter's contract with this container -----------------------------------------------------------
   std::optional<Dflash2Config> dc;
   std::vector<int64_t> taps;  // global layer indices (layer INPUTS) the drafter reads
-  Qwen4MoeTapMode tap_mode = Qwen4MoeTapMode::kMix;
+  Qwen4MoeTapMode tap_mode = Qwen4MoeTapMode::kAttn;
   if (!options.dflash_container.empty()) {
     if (options.dflash_draft_k < 1) {
       throw std::invalid_argument("Qwen4MoeModel::Load: dflash_container is set but dflash_draft_k < 1");
@@ -246,9 +246,10 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     eff_spec = std::max<int64_t>(eff_spec, options.dflash_draft_k + 1);
     // R4DX_Q4_DFLASH_TAP: how the 4 hyper-connection streams entering a tapped layer become the drafter's ONE 2048-wide vector per tap.
     // The drafter's training code (a private sglang fork) is not public, so this is chosen empirically by acceptance rate:
-    //   mix  (default) the model's final hyper-connection mixer (text.hc_final, as applied after the last layer) on the 4 streams
+    //   mix  the model's final hyper-connection mixer (text.hc_final, as applied after the last layer) on the 4 streams
     //   mean elementwise mean of the streams;  sum  elementwise sum;  s0  stream 0 only
-    //   attn the tapped layer's own attention-input mix (hc_attn Prep output, before the layer's norm-free block)
+    //   attn (default) the tapped layer's own attention-input mix (hc_attn Prep output, before the layer's norm-free block)
+    // Measured 2026-12-05, TP2, k=7, two prompts, tokens/round: attn 2.51/2.89, mix 2.30/2.62, mean = sum 1.97/2.48, s0 1.80/1.99.
     if (const char* e = std::getenv("R4DX_Q4_DFLASH_TAP"); e != nullptr && *e != '\0') {
       const std::string v = Lower(e);
       if (v == "mix") tap_mode = Qwen4MoeTapMode::kMix;

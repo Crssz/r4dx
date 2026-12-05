@@ -64,6 +64,13 @@ class Qwen4MoeLocalTextModel final : public TextModel {
   std::vector<int32_t> DecodeStepDflashSampled(int32_t, int64_t, float, int64_t, const kernels::SampleParams&,
                                                std::mt19937_64&, int64_t* = nullptr) override;
 
+  // ---- batched decode (docs/qwen4moe-batch.md): Qwen4MoeModel::BatchImport / DecodeBatch, plain decode only ----
+  int BatchSlots() const override { return m_->BatchSlots(); }
+  int64_t BatchSlotCtx() const override { return m_->BatchSlotCtx(); }
+  void BatchImport(int slot) override { m_->BatchImport(slot); }
+  void BatchRelease(int slot) override { m_->BatchRelease(slot); }
+  std::vector<int32_t> DecodeBatch(const std::vector<BatchDecodeRow>& rows) override { return m_->DecodeBatch(rows); }
+
   StepProfile DecodeStepProfiled(int32_t token_id) override;
   StepProfile PrefillProfiled(const std::vector<int32_t>& token_ids) override;
 

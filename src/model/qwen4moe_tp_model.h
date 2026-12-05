@@ -80,6 +80,13 @@ class Qwen4MoeTpModel final : public TextModel, public TpDiagnostics {
                                                const kernels::SampleParams& params, std::mt19937_64& rng,
                                                int64_t* walk_len_out = nullptr) override;
 
+  // ---- batched decode (docs/qwen4moe-batch.md): each a collective command; the rows' rngs are copied per rank and compared after ----
+  int BatchSlots() const override { return lopts_.batch_slots; }
+  int64_t BatchSlotCtx() const override { return lopts_.batch_slots > 0 ? lopts_.batch_ctx : 0; }
+  void BatchImport(int slot) override;
+  void BatchRelease(int slot) override;
+  std::vector<int32_t> DecodeBatch(const std::vector<BatchDecodeRow>& rows) override;
+
   // Profiling is not supported under tensor parallelism: core::TpUnsupportedError.
   StepProfile DecodeStepProfiled(int32_t token_id) override;
   StepProfile PrefillProfiled(const std::vector<int32_t>& token_ids) override;

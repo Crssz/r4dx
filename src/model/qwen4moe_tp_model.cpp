@@ -919,4 +919,41 @@ int32_t Qwen4MoeTpModel::DecodeStepSampled(int32_t token_id, const kernels::Samp
   return r[0];
 }
 
+void Qwen4MoeTpModel::BatchImport(int slot) {
+  RunCollective([slot](Qwen4MoeModel& m, int) { m.BatchImport(slot); });
+}
+
+void Qwen4MoeTpModel::BatchRelease(int slot) {
+  RunCollective([slot](Qwen4MoeModel& m, int) { m.BatchRelease(slot); });
+}
+
+std::vector<int32_t> Qwen4MoeTpModel::DecodeBatch(const std::vector<BatchDecodeRow>& rows) {
+  // every rank samples from its OWN copy of each sampled row's rng; the copies must end up identical (the same number of draws), and the
+  // caller's rngs take rank 0's
+  auto rngs = std::make_shared<std::vector<std::vector<std::mt19937_64>>>(ranks_.size(), std::vector<std::mt19937_64>(rows.size()));
+  for (auto& per_rank : *rngs) {
+    for (size_t i = 0; i < rows.size(); ++i) {
+      if (rows[i].rng != nullptr) per_rank[i] = *rows[i].rng;
+    }
+  }
+  const std::vector<std::vector<int32_t>> r = RunCollective([rows, rngs](Qwen4MoeModel& m, int slot) {
+    std::vector<BatchDecodeRow> local = rows;
+    for (size_t i = 0; i < local.size(); ++i) {
+      local[i].rng = rows[i].rng != nullptr ? &(*rngs)[static_cast<size_t>(slot)][i] : nullptr;
+    }
+    return m.DecodeBatch(local);
+  });
+  RequireAllEqual(r, "DecodeBatch tokens");
+  for (size_t i = 0; i < rows.size(); ++i) {
+    if (rows[i].rng == nullptr) continue;
+    for (size_t k = 1; k < rngs->size(); ++k) {
+      if (!((*rngs)[k][i] == (*rngs)[0][i])) {
+        Diverged("ranks consumed different draws in DecodeBatch (row " + std::to_string(i) + ")");
+      }
+    }
+    *rows[i].rng = (*rngs)[0][i];
+  }
+  return r[0];
+}
+
 }  // namespace r4dx::model

@@ -81,7 +81,10 @@ __global__ __launch_bounds__(dev::kBlock) void StatsKernel(const unsigned short*
 #define HC_G1_MT 4  // 16-row tiles per GEMM1 block
 #endif
 #ifndef HC_UM_RI
-#define HC_UM_RI 2  // 128-row iterations per up/mix block (the LDS-staged W tile is reused)
+#define HC_UM_RI 1  // block-row iterations per up/mix block (the LDS-staged W tile is reused)
+#endif
+#ifndef HC_UM_WAVES
+#define HC_UM_WAVES 8  // waves per up/mix block, 32 rows each, sharing one W tile: 225 -> 175 us at 1024 rows (same bits)
 #endif
 
 constexpr int kApitch = 72;  // 64 + 8 pad (u16)
@@ -298,12 +301,12 @@ __global__ void Gemm1Finish(const float* __restrict__ part_dn, const float* __re
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// up GEMM + mix. Block = 4 waves, each 32 rows (two 16-row tiles) x kRi iterations, x 16 channels d0 .. d0 + 15 of all four
+// up GEMM + mix. Block = kWaves waves, each 32 rows (two 16-row tiles) x kRi iterations, x 16 channels d0 .. d0 + 15 of all four
 // streams (a 64 x lowrank W tile staged once in LDS, reused by the iterations). Weights are the A operand, mid the B operand, so a
 // lane owns one row and 8 consecutive channels of the D tile: h / norm weight loads and the x store are 16-byte vectors, and the
 // four stream accumulators of a (row, d) become x without ever storing up.
-template <int kHidden, int kLowrank, int kRi>
-__global__ __launch_bounds__(128) void UpMixKernel(const unsigned short* __restrict__ mid,
+template <int kHidden, int kLowrank, int kRi, int kWaves>
+__global__ __launch_bounds__(kWaves * 32) void UpMixKernel(const unsigned short* __restrict__ mid,
                                                    const unsigned short* __restrict__ wup,
                                                    const unsigned short* __restrict__ h,
                                                    const float* __restrict__ inv,
@@ -314,12 +317,12 @@ __global__ __launch_bounds__(128) void UpMixKernel(const unsigned short* __restr
   constexpr int kSteps = kLowrank / 16;
   constexpr int kSplitSteps = kSteps / 4;  // SK 4
   __shared__ __attribute__((aligned(16))) unsigned short Ws[64 * kWpitch];
-  __shared__ uint4 Us[4][4][32];
+  __shared__ uint4 Us[kWaves][4][32];
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
   // x = channel tile (fastest): the neighbouring blocks read the same 128-byte lines of h
   const int d0 = blockIdx.x * 16;
 
-  for (int c = tid; c < 64 * (kLowrank / 8); c += 128) {
+  for (int c = tid; c < 64 * (kLowrank / 8); c += kWaves * 32) {
     const int r = c / (kLowrank / 8), kc = (c % (kLowrank / 8)) * 8;
     const int64_t srow = static_cast<int64_t>(r >> 4) * kHidden + d0 + (r & 15);
     *reinterpret_cast<uint4*>(&Ws[r * kWpitch + kc]) = *reinterpret_cast<const uint4*>(wup + srow * kLowrank + kc);
@@ -329,7 +332,7 @@ __global__ __launch_bounds__(128) void UpMixKernel(const unsigned short* __restr
   const int dl = d0 + 8 * (lane >> 4);  // this lane's first channel
 
   for (int it = 0; it < kRi; ++it) {
-    const int64_t rb = (static_cast<int64_t>(blockIdx.y) * kRi + it) * 128 + wave * 32;
+    const int64_t rb = (static_cast<int64_t>(blockIdx.y) * kRi + it) * (kWaves * 32) + wave * 32;
     if (rb >= rows) break;
 #pragma unroll 1
     for (int m = 0; m < 2; ++m) {
@@ -483,8 +486,10 @@ extern "C" int q4x_hc_pf_up_mix(const void* mid, const void* w_up, const void* h
                                 int64_t rows, int hidden, void* stream) {
   if (rows <= 0) return 0;
 #define PF_UM(H, L)                                                                                                       \
-  hipLaunchKernelGGL((UpMixKernel<H, L, HC_UM_RI>),                                                                       \
-                     dim3(H / 16, static_cast<unsigned>((rows + 128 * HC_UM_RI - 1) / (128 * HC_UM_RI))), dim3(128), 0,  \
+  hipLaunchKernelGGL((UpMixKernel<H, L, HC_UM_RI, HC_UM_WAVES>),                                                          \
+                     dim3(H / 16, static_cast<unsigned>((rows + HC_UM_WAVES * 32 * HC_UM_RI - 1) /                      \
+                                                        (HC_UM_WAVES * 32 * HC_UM_RI))),                                   \
+                     dim3(HC_UM_WAVES * 32), 0,                                                                           \
                      static_cast<hipStream_t>(stream), static_cast<const unsigned short*>(mid),                           \
                      static_cast<const unsigned short*>(w_up), static_cast<const unsigned short*>(h),                     \
                      static_cast<const float*>(inv), static_cast<const unsigned short*>(w_norm),                          \

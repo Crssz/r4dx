@@ -130,9 +130,13 @@ time is each block's cost in the real TP2 pipeline. The plain decode step was 7.
 
 ### Checked, nothing found
 
-- **HC prefill tiling** (Gemm1 MT, UpMix RI): no gain at any value.
+- **HC prefill up_mix: 8 waves per block.** 8 waves x 32 rows now share each LDS W tile (`HC_UM_WAVES`).
+  - up_mix: 225 -> 175 us per 1024-row call. `test_gpu_hc_prefill` reports 0 differing elements.
+  - In the model, hc.up at 8k fell from 211 to 172 ms, but TP2 prefill wall time did not move: the ranks are gated elsewhere.
+- **HC prefill tiling, other knobs:** none gained.
+  - Tried: Gemm1 MT, 1 tile per wave, UpMix RI, prefetching the epilogue loads (slower), and dropping the `Us` LDS spill.
   - `tool_q4moe_hc_prefill_bench` puts up_mix at 225 us and gemm1 at 101 us per 1024-row call, about 0.6 s of a 32k prefill.
-  - Closing that would take a kernel rewrite. It is the next prefill item.
+  - After the up_mix change, about 0.5 s is left. TP2 wall time is bound by the cross-rank all-reduce, so the next prefill item is overlapping the all-reduce with compute.
 - **NT 0 on the decode expert GEMVs:** it looked faster in the bench only because of L3 reuse. In the model it made no difference.
 - **64-token segments:** they re-read about 330 MB of expert weights per layer, which is a bandwidth floor. Only larger chunks
   help.

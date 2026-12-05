@@ -162,10 +162,12 @@ struct Qwen4MoeFlags {
   bool dflash = false;      // --dflash <container> given
   bool vision_on = false;   // --vision on
   bool images = false;      // --image given (CLI only)
+  int64_t batch = 0;        // --batch N (server only; docs/qwen4moe-batch.md): plain batched decode, no speculation
 };
 // The one place the CLI and the server's engine turn their parsed arguments into Qwen4MoeFlags (plain values, so
 // neither caller's arg struct leaks in here). `images` is only meaningful for the CLI (--image).
-Qwen4MoeFlags MakeQwen4MoeFlags(int64_t tp, int64_t pp, int64_t mtp, bool dflash_given, bool vision_on, bool images);
+Qwen4MoeFlags MakeQwen4MoeFlags(int64_t tp, int64_t pp, int64_t mtp, bool dflash_given, bool vision_on, bool images,
+                                int64_t batch = 0);
 // "" when every flag is acceptable, otherwise one fail-fast message naming every refused flag. Run before the model
 // load (the loader throws too, later and less precisely).
 std::string CheckQwen4MoeFlags(const Qwen4MoeFlags& f);

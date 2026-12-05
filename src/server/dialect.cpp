@@ -362,7 +362,8 @@ std::string CheckDefaultTokenizerDir(const ModelDialect& d, const std::string& r
   return "";
 }
 
-Qwen4MoeFlags MakeQwen4MoeFlags(int64_t tp, int64_t pp, int64_t mtp, bool dflash_given, bool vision_on, bool images) {
+Qwen4MoeFlags MakeQwen4MoeFlags(int64_t tp, int64_t pp, int64_t mtp, bool dflash_given, bool vision_on, bool images,
+                                int64_t batch) {
   Qwen4MoeFlags f;
   f.tp = tp;
   f.pp = pp;
@@ -370,6 +371,7 @@ Qwen4MoeFlags MakeQwen4MoeFlags(int64_t tp, int64_t pp, int64_t mtp, bool dflash
   f.dflash = dflash_given;
   f.vision_on = vision_on;
   f.images = images;
+  f.batch = batch;
   return f;
 }
 
@@ -385,6 +387,10 @@ std::string CheckQwen4MoeFlags(const Qwen4MoeFlags& f) {
     add("--mtp " + std::to_string(f.mtp) + " (qwen4_moe supports --mtp in [0, " + std::to_string(mtp_cap) + "])");
   }
   if (f.dflash && f.mtp > 0) add("--dflash together with --mtp (qwen4_moe runs one speculative method at a time)");
+  if (f.batch > 0 && (f.mtp > 0 || f.dflash)) {
+    add("--batch " + std::to_string(f.batch) + " together with " + (f.mtp > 0 ? "--mtp" : "--dflash") +
+        " (qwen4_moe batched decode is plain decode, one token per sequence per step: drop the speculation flag or run without --batch)");
+  }
   // --vision on / --image: supported (docs/qwen4moe-vision.md); the model refuses --vision on without a tower
   if (refused.empty()) return "";
   return "qwen4_moe does not support: " + refused;

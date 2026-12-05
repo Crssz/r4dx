@@ -2972,7 +2972,8 @@ int RunConvert(const AppArgs& args) {
     }
   }
 
-  if (do_mtp) {
+  // qwen4_moe's MTP block (hyper-connection norms, MoE FFN) is written by qwen4moe_layout.cpp's AddTextStack above.
+  if (do_mtp && !is_qwen4) {
     // Review finding (major): mtp.layers.0 is a COMPLETE full-attention decoder layer -- verified
     // against the real checkpoint's model.safetensors.index.json/shard header, not assumed --
     // self_attn.{q,k,v,o}_proj (q_proj [12288,5120], fused q+gate exactly like a text full-

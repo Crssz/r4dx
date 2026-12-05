@@ -324,6 +324,8 @@ std::optional<std::string> DetectDefaultLayout(const std::string& container_path
                              meta.at("quant").contains("trellis");
   if (quant_trellis || n_trellis > 0) return std::string("trellis");
   if (arch == Arch::kInkling2Loop && n_mxfp8 > 0) return std::string("mxfp8");
+  // qwen4_moe's mxfp8 body (docs/qwen4moe-fp8.md): mostly .mxfp8.wq linears, a w4a16 or bf16 head.
+  if (n_mxfp8 > n_bf16 && n_mxfp8 > n_w4a16 && n_mxfp8 > n_w8a16) return std::string("mxfp8");
   if (n_w8a16 > n_bf16 && n_w8a16 >= n_w4a16) return std::string("w8a16");
   if (n_w4a16 > n_bf16 && n_w4a16 > n_w8a16) return std::string("w4a16");
   return std::nullopt;

@@ -103,6 +103,11 @@ Bytes LinearBytes(const SafetensorsReader& r, const LinearLoadMeta& meta, const 
     b.device = static_cast<int64_t>(SpanOf(r, base + ".w4a16.wq") + SpanOf(r, wsz));
     return b;
   }
+  if (t.layout == Layout::kMxfp8) {
+    CheckMxfp8Shape(r, base, N, K);
+    b.device = static_cast<int64_t>(nk + nk / 32);
+    return b;
+  }
   const TrellisLinearSpec& ts = TrellisFor(meta, base);
   CheckTrellisShape(r, base, ts, N, K, meta.path);
   b.device = static_cast<int64_t>(SpanOf(r, base + ".trellis.w") + 2 * SpanOf(r, base + ".trellis.suh") +
@@ -118,6 +123,7 @@ LinearLoadMeta MakeMeta(const SafetensorsReader& reader, const nlohmann::json& m
   meta.trellis = ParseTrellisMetadata(metadata, path);
   CheckTrellisChoice(meta.trellis, /*rotated=*/false, body, path);
   meta.w4a16 = CheckQuantGroups(metadata, path, body, head, Layout::kBf16);
+  meta.mxfp8 = CheckMxfp8Choice(metadata, path, body, head);
   CheckW4a16GroupTensors(reader, meta.w4a16.groups, path);
   CheckTrellisTensors(reader, meta.trellis, path);
   return meta;
@@ -327,7 +333,9 @@ Qwen4MoeContainerInfo Qwen4MoeContainer::Inspect(const std::string& path, std::o
   info.has_trellis = info.trellis.has_value();
   info.body_layout = body ? *body : (info.has_trellis ? Layout::kTrellis : Layout::kBf16);
   info.head_layout = head ? (*head == Layout::kTrellis ? Layout::kW4a16 : *head)
-                          : (reader.Has("lm_head.w4a16.wq") ? Layout::kW4a16 : Layout::kBf16);
+                          : (reader.Has("lm_head.w4a16.wq")   ? Layout::kW4a16
+                             : reader.Has("lm_head.mxfp8.wq") ? Layout::kMxfp8  // docs/qwen4moe-fp8.md
+                                                              : Layout::kBf16);
   const LinearLoadMeta meta = MakeMeta(reader, metadata, path, info.body_layout, info.head_layout);
 
   const int64_t H = c.hidden_size, S = c.hc_count * H, lr = c.hc_lowrank;
@@ -738,10 +746,37 @@ void LoadExpertClass(const SafetensorsReader& r, const LinearLoadMeta& meta, Lay
       // W8A16 (docs/w8a16.md) is wired for LFM2 only; qwen4_moe's grouped expert storage has no int8 form.
       throw std::runtime_error(kWho + prefix + "class " + cls +
                                ": --layout w8a16 is not supported for qwen4_moe experts (use w4a16, bf16 or trellis)");
-    case Layout::kMxfp8:
-      // MXFP8 (docs/inkling2-plan.md 4.1) is wired for inkling2_loop only.
-      throw std::runtime_error(kWho + prefix + "class " + cls +
-                               ": --layout mxfp8 is not supported for qwen4_moe experts (use w4a16, bf16 or trellis)");
+    case Layout::kMxfp8: {
+      // docs/qwen4moe-fp8.md: all E experts back to back, plus the [E] pointer tables the grouped MXFP8 MoE kernels
+      // (mxfp8_gemm.h r4dx_gemm_mxfp8_moe_decode / _prefill_mb) index by expert id.
+      const size_t wq_per = nk, ws_per = nk / 32;
+      st.mx_wq = core::DeviceBuffer<uint8_t>(static_cast<size_t>(E) * wq_per);
+      st.mx_ws = core::DeviceBuffer<uint8_t>(static_cast<size_t>(E) * ws_per);
+      std::vector<uint64_t> hq(static_cast<size_t>(E)), hs(static_cast<size_t>(E));
+      for (int64_t e = 0; e < E; ++e) {
+        tier_of(e);
+        const std::string base = base_of(e);
+        CheckMxfp8Shape(r, base, N, K);
+        uint8_t* dq = st.mx_wq.data() + static_cast<size_t>(e) * wq_per;
+        uint8_t* ds = st.mx_ws.data() + static_cast<size_t>(e) * ws_per;
+        CopyToDevice(dq, r.Data(base + r4dx_convert::mxfp8::kWqSuffix), wq_per);
+        CopyToDevice(ds, r.Data(base + r4dx_convert::mxfp8::kWsSuffix), ws_per);
+        hq[static_cast<size_t>(e)] = reinterpret_cast<uint64_t>(dq);
+        hs[static_cast<size_t>(e)] = reinterpret_cast<uint64_t>(ds);
+        QuantLinear q;
+        q.layout = Layout::kMxfp8;
+        q.N = N;
+        q.K = K;
+        q.mx_wq = core::DeviceBuffer<uint8_t>::View(dq, wq_per);
+        q.mx_ws = core::DeviceBuffer<uint8_t>::View(ds, ws_per);
+        experts[static_cast<size_t>(e)].*member = std::move(q);
+      }
+      st.mx_wq_ptrs = core::DeviceBuffer<uint64_t>(static_cast<size_t>(E));
+      st.mx_ws_ptrs = core::DeviceBuffer<uint64_t>(static_cast<size_t>(E));
+      R4DX_HIP_CHECK(hipMemcpy(st.mx_wq_ptrs.data(), hq.data(), hq.size() * 8, hipMemcpyHostToDevice));
+      R4DX_HIP_CHECK(hipMemcpy(st.mx_ws_ptrs.data(), hs.data(), hs.size() * 8, hipMemcpyHostToDevice));
+      break;
+    }
     case Layout::kTrellis: {
       const TrellisLinearSpec& ts0 = TrellisFor(meta, base_of(0));
       const size_t parts = static_cast<size_t>(ts0.Parts());

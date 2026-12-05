@@ -88,6 +88,14 @@ struct Qwen4MoeMoeW4a16Pointers {
   int down_group = 0;
 };
 
+// docs/qwen4moe-fp8.md: the [E] device pointer tables of an MXFP8 expert class (mxfp8_gemm.h's grouped MoE kernels).
+struct Qwen4MoeMoeMxfp8Pointers {
+  const uint64_t* gate_up_wq = nullptr;
+  const uint64_t* gate_up_ws = nullptr;
+  const uint64_t* down_wq = nullptr;
+  const uint64_t* down_ws = nullptr;
+};
+
 struct Qwen4MoeMoeRefs {
   const uint16_t* router = nullptr;                   // bf16 [experts, hidden]
   const QuantLinear* shared_gate_proj = nullptr;      // [shared_inter, hidden]
@@ -98,6 +106,7 @@ struct Qwen4MoeMoeRefs {
   std::vector<const QuantLinear*> expert_down;        // [experts]: [hidden, inter]
   Qwen4MoeMoeTrellisPointers trellis_ptrs;
   Qwen4MoeMoeW4a16Pointers w4a16_ptrs;
+  Qwen4MoeMoeMxfp8Pointers mxfp8_ptrs;
 };
 
 struct Qwen4MoePleRefs {

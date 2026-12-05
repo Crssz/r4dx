@@ -23,7 +23,9 @@
 #include "r4dx/core/error.hpp"
 #include "r4dx/core/pinned_buffer.hpp"
 #include "r4dx/core/stream.hpp"
+#include "r4dx/kernels/inkling2_kernels.h"
 #include "r4dx/kernels/kernels.h"
+#include "r4dx/kernels/mxfp8_gemm.h"
 #include "r4dx/model/attention/paged_kv_cache.hpp"
 #include "r4dx/model/qwen4moe/common.h"
 #include "r4dx/model/qwen4moe/fuse_flags.h"
@@ -74,6 +76,14 @@ bool GroupedW4a16Supported(const Qwen4MoeConfig& cfg, const Qwen4MoeMoeW4a16Poin
          group_ok(p.gate_up_group) && group_ok(p.down_group) && (cfg.hidden_size % 64) == 0 &&
          (cfg.moe_intermediate_size % 64) == 0 && cfg.num_experts_per_tok >= 1 && cfg.num_experts_per_tok <= 16 &&
          cfg.num_experts >= 1 && cfg.num_experts <= 1024;
+}
+
+// MXFP8 experts (docs/qwen4moe-fp8.md): the grouped MXFP8 MoE kernels (mxfp8_gemm.h) need K % 32, N % 16 and <= 256
+// experts; the expert sort (r4dx_inkling2_moe_sort) caps a chunk at 65536 pairs, above kMoePlanMaxPairs.
+bool GroupedMxfp8Supported(const Qwen4MoeConfig& cfg, const Qwen4MoeMoeMxfp8Pointers& p) {
+  return p.gate_up_wq != nullptr && p.gate_up_ws != nullptr && p.down_wq != nullptr && p.down_ws != nullptr &&
+         (cfg.hidden_size % 32) == 0 && (cfg.moe_intermediate_size % 32) == 0 && cfg.num_experts_per_tok >= 1 &&
+         cfg.num_experts_per_tok <= 16 && cfg.num_experts >= 1 && cfg.num_experts <= 256;
 }
 
 // Records `record()` into a HIP graph on `s` and instantiates it into *exec. False (nothing recorded, stream usable)
@@ -146,6 +156,7 @@ struct LayerRt {
   const Qwen4MoeMoeRefs* moe_refs = nullptr;  // points into Impl::layer_refs
   bool grouped = false;                       // decode MoE takes the grouped trellis path (GroupedDecodeSupported)
   bool grouped_w4a16 = false;                 // decode & verify MoE takes the grouped w4a16 path (GroupedW4a16Supported)
+  bool grouped_mx = false;  // with grouped_w4a16: the experts are MXFP8 (GroupedMxfp8Supported, docs/qwen4moe-fp8.md)
   // The router, shared gate_proj, shared up_proj and shared_gate weights stacked along N ([E | si | si | 16] rows, the last
   // block zero-padded): one GEMM over the same x for multi-row chunks (OPT-IN, R4DX_Q4_MOE_CAT=1: the wider GEMM picks other split-K / tiles, so it is NOT bit-exact; 32k KL 9e-3 vs the baseline, gate 1e-3). Empty (N == 0) = off.
   QuantLinear moe_cat;
@@ -305,6 +316,10 @@ struct Qwen4MoeStage::Impl {
   core::DeviceBuffer<uint16_t> w4moe_shared_gate_logit;
   int64_t cat_n = 0;                            // widest LayerRt::moe_cat (0 = none built)
   core::DeviceBuffer<uint16_t> w4moe_cat_out;   // [rows, cat_n]: the concatenated GEMM's output
+  // MXFP8 experts (docs/qwen4moe-fp8.md): the expert sort + gathered rows of the grouped prefill GEMM.
+  core::DeviceBuffer<int32_t> mx_counts, mx_offsets, mx_sorted, mx_pos;
+  core::DeviceBuffer<uint16_t> mx_xs;
+  void RunMoeExpertsMxfp8(LayerRt& L, const uint16_t* xr, int r, const uint16_t* sgl, int64_t gate_ld, uint16_t* blkr);
 
   void RunMoeGroupedDecode(LayerRt& L);
   void RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t row0 = 0);
@@ -758,6 +773,10 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     L->moe_refs = &e;
     L->grouped = GroupedDecodeSupported(cfg, e.trellis_ptrs);
     L->grouped_w4a16 = !L->grouped && GroupedW4a16Supported(cfg, e.w4a16_ptrs);
+    if (!L->grouped && !L->grouped_w4a16 && GroupedMxfp8Supported(cfg, e.mxfp8_ptrs)) {
+      L->grouped_w4a16 = true;  // the same router / shared expert / chunking path, MXFP8 expert GEMMs
+      L->grouped_mx = true;
+    }
     if (L->grouped_w4a16 && cat_env != nullptr && std::string(cat_env) == "1") {
       const QuantLinear *gp = e.shared_gate_proj, *up = e.shared_up_proj;
       const QuantLinear &rt = *L->moe_w.router, &sg = *L->moe_w.shared_gate;
@@ -1017,6 +1036,15 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     m.w4moe_shared_y = core::DeviceBuffer<uint16_t>(kRows * static_cast<size_t>(m.hidden));
     m.w4moe_shared_gate_logit = core::DeviceBuffer<uint16_t>(kRows);
     if (m.cat_n > 0) m.w4moe_cat_out = core::DeviceBuffer<uint16_t>(kRows * static_cast<size_t>(m.cat_n));
+    const bool any_mx = std::any_of(m.layers.begin(), m.layers.end(), [](const auto& lp) { return lp->grouped_mx; }) ||
+                        (m.mtp_layer && m.mtp_layer->grouped_mx);
+    if (any_mx) {
+      m.mx_counts = core::DeviceBuffer<int32_t>(static_cast<size_t>(cfg.num_experts));
+      m.mx_offsets = core::DeviceBuffer<int32_t>(static_cast<size_t>(cfg.num_experts) + 1);
+      m.mx_sorted = core::DeviceBuffer<int32_t>(kPairs);
+      m.mx_pos = core::DeviceBuffer<int32_t>(kPairs);
+      m.mx_xs = core::DeviceBuffer<uint16_t>(kPairs * static_cast<size_t>(m.hidden));
+    }
   }
   if (const char* e = std::getenv("R4DX_Q4_PREFILL_PROFILE"); e != nullptr && *e != '\0' && std::string(e) != "0") {
     m.pf_on = true;
@@ -1414,6 +1442,10 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t r
   if (!cat) qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_gate, xr, w4moe_shared_gate_logit.data(), rows);
   PfMark("moe.shared");
 
+  if (L.grouped_mx) {
+    RunMoeExpertsMxfp8(L, xr, r, sgl, gate_ld, blkr);
+    return;
+  }
   qwen4moe::Check(kCtx,
                   qwen4moe::GroupedW4a16CastBf16ToF16(xr, w4moe_x_f16.data(), rows * hidden_dim, s),
                   "grouped w4a16 cast input");
@@ -1477,6 +1509,63 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t r
                     "grouped w4a16 combine rows");
     PfMark("moe.combine");
   }
+}
+
+// docs/qwen4moe-fp8.md: the routed experts of an MXFP8 layer, after RunMoeGroupedW4a16's router / shared expert. Up to
+// kMxDecodePairs pairs (decode, verify windows) run the device-indexed GEMV per pair (no sort, graph-capturable); a
+// prefill chunk sorts the pairs by expert and runs the grouped prefill GEMM, which reads each expert's weights once per
+// row tile. Both write the expert outputs in bf16, combined by the w4a16 path's GroupedW4a16CombineRows.
+void Qwen4MoeStage::Impl::RunMoeExpertsMxfp8(LayerRt& L, const uint16_t* xr, int r, const uint16_t* sgl,
+                                             int64_t gate_ld, uint16_t* blkr) {
+  const hipStream_t s = stream.get();
+  const auto P = [](const void* p) { return reinterpret_cast<int64_t>(p); };
+  const int64_t st = reinterpret_cast<int64_t>(s);
+  const Qwen4MoeMoeMxfp8Pointers& mx = L.moe_refs->mxfp8_ptrs;
+  const int top_k = static_cast<int>(cfg.num_experts_per_tok);
+  const int H = static_cast<int>(cfg.hidden_size);
+  const int I = static_cast<int>(cfg.moe_intermediate_size);
+  const int E = static_cast<int>(cfg.num_experts);
+  const int pairs = r * top_k;
+  constexpr int kMxDecodePairs = 128;
+  uint16_t* const gu = w4moe_gu.data();
+  uint16_t* const act = w4moe_h_f16.data();  // bf16 here (the w4a16 path keeps f16 in it)
+  uint16_t* const yp = w4moe_yp.data();
+  const int32_t* pos = nullptr;
+  if (pairs <= kMxDecodePairs) {
+    const LinearTuning tg = PickTuning(Layout::kMxfp8, 2 * I, H, 1), td = PickTuning(Layout::kMxfp8, H, I, 1);
+    r4dx_gemm_mxfp8_moe_decode(P(xr), P(mx.gate_up_wq), P(mx.gate_up_ws), P(w4moe_ids.data()), P(gu), pairs, top_k,
+                               E, H, 2 * I, tg.WV, tg.SK, tg.NPW, tg.NT, st);
+    PfMark("moe.gate_up");
+    qwen4moe::Check(kCtx, q4x_moe_silu_mul_bf16(gu, gu + I, act, pairs, I, 2 * I, 2 * I, s), "mxfp8 moe silu_mul");
+    PfMark("moe.silu");
+    r4dx_gemm_mxfp8_moe_decode(P(act), P(mx.down_wq), P(mx.down_ws), P(w4moe_ids.data()), P(yp), pairs, 1, E, I, H,
+                               td.WV, td.SK, td.NPW, td.NT, st);
+    PfMark("moe.down");
+  } else {
+    r4dx_inkling2_moe_sort(P(w4moe_ids.data()), r, top_k, E, P(mx_counts.data()), P(mx_offsets.data()),
+                           P(mx_sorted.data()), P(mx_pos.data()), st);
+    r4dx_inkling2_moe_gather_bf16(P(xr), P(mx_sorted.data()), P(mx_xs.data()), pairs, top_k, H, H,
+                                  P(mx_offsets.data() + E), st);
+    PfMark("moe.plan");
+    const int64_t m_tune = std::min<int64_t>(r, 64);
+    const LinearTuning tg = PickTuning(Layout::kMxfp8, 2 * I, H, m_tune), td = PickTuning(Layout::kMxfp8, H, I, m_tune);
+    const int avg = pairs / std::max(1, E);
+    const int mb = avg >= 48 ? 4 : (avg >= 24 ? 2 : 1);  // inkling2_model.cpp PickMoePrefillMb
+    r4dx_gemm_mxfp8_moe_prefill_mb(P(mx_xs.data()), P(mx.gate_up_wq), P(mx.gate_up_ws), P(mx_offsets.data()), P(gu),
+                                   pairs, E, H, 2 * I, tg.WV, tg.SK, mb, tg.NPW, tg.NT, st);
+    PfMark("moe.gate_up");
+    qwen4moe::Check(kCtx, q4x_moe_silu_mul_bf16(gu, gu + I, act, pairs, I, 2 * I, 2 * I, s), "mxfp8 moe silu_mul");
+    PfMark("moe.silu");
+    r4dx_gemm_mxfp8_moe_prefill_mb(P(act), P(mx.down_wq), P(mx.down_ws), P(mx_offsets.data()), P(yp), pairs, E, I, H,
+                                   td.WV, td.SK, mb, td.NPW, td.NT, st);
+    PfMark("moe.down");
+    pos = mx_pos.data();
+  }
+  qwen4moe::Check(kCtx,
+                  qwen4moe::GroupedW4a16CombineRows(yp, pos, w4moe_weights.data(), w4moe_shared_y.data(), sgl, blkr, r,
+                                                   top_k, H, s, gate_ld),
+                  "mxfp8 moe combine");
+  PfMark("moe.combine");
 }
 
 void Qwen4MoeStage::Impl::RunMlpSmall(LayerRt& L, int64_t T, bool pre_normed, const uint16_t* next_norm_w,

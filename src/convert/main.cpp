@@ -2022,8 +2022,10 @@ int RunConvert(const AppArgs& args) {
                                                                      : (args.mtp >= 0 ? (args.mtp == 1) : full_run);
 
   LayoutSet layouts = ParseLayoutList(args.layouts_spec, /*bf16_default_on=*/true);
-  if (layouts.mxfp8 && !is_inkling2)
-    throw std::runtime_error("--layouts mxfp8 applies to inkling2_loop checkpoints only (this one is not)");
+  // qwen4_moe: an mxfp8 body (experts + attention / GDN projections) from a bf16 checkpoint; the grouped MXFP8 MoE
+  // kernels are the Inkling2 ones (docs/qwen4moe-fp8.md).
+  if (layouts.mxfp8 && !is_inkling2 && !is_qwen4)
+    throw std::runtime_error("--layouts mxfp8 applies to inkling2_loop and qwen4_moe checkpoints only (this one is neither)");
   // The head follows the body's quantized layout by default (docs/w8a16.md 5.2: "the head is w8a16 by
   // default"): the default --lm-head spec is "4bit+bf16", which for a w8a16-only run would quietly
   // give a 4-bit head, so it becomes "w8a16+bf16" (the bf16 half is dropped by --no-bf16 exactly as

@@ -319,6 +319,8 @@ class Qwen4MoeModel {
     double head_ms = 0;        // final mixer + lm_head + readback (host wall, includes the wait for the last stage's GPU)
     double gpu_ms[2] = {0, 0}; // R4DX_Q4_PROFILE=1 only: stream time of each stage's RunLayers (kernels + launch gaps)
     double head_gpu_ms = 0;    // R4DX_Q4_PROFILE=1 only: stream time of the argmax head (greedy decode steps)
+    double idle_gpu_ms = 0, pre_gpu_ms = 0;  // R4DX_Q4_PROFILE=1, one stage: Qwen4MoeStage::LastStepGapsMs
+    int64_t gap_steps = 0;
     int64_t rows = 0;          // rows of the LAST chunk
     int64_t chunks = 0;
   };

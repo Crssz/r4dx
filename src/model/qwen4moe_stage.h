@@ -346,6 +346,9 @@ class Qwen4MoeStage {
   void SetProfile(bool on);
   double LastGpuMs();
   double LastHeadGpuMs();  // the same for the argmax head (greedy decode steps only), 0 otherwise
+  // R4DX_Q4_PROFILE, a stage that both loads the embedding and runs the head: the GPU time from the previous step's head end
+  // to this step's LoadEmbedding (idle) and from LoadEmbedding to RunLayers' first event (pre). False until two steps ran.
+  bool LastStepGapsMs(double* idle_ms, double* pre_ms);
   tp::SubmitBounder::Stats SubmitStats() const;
 
   struct Impl;

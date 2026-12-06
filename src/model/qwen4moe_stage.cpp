@@ -421,6 +421,16 @@ struct Qwen4MoeStage::Impl {
   // R4DX_Q4_PROFILE (SetProfile): a hipEvent pair around RunLayers and one around the argmax head on the stage's stream
   hipEvent_t ev_begin = nullptr, ev_end = nullptr, hev_begin = nullptr, hev_end = nullptr;
   bool profile_recorded = false, head_profile_recorded = false;
+  // R4DX_Q4_PROFILE: GPU idle between steps. ev_pre at LoadEmbedding; tail[] = the last two head ends (a ring).
+  hipEvent_t ev_pre = nullptr, tail[2] = {nullptr, nullptr};
+  int tail_next = 0, tails_recorded = 0;
+  bool pre_recorded = false;
+  void RecordTail() {
+    if (tail[0] == nullptr) return;
+    R4DX_HIP_CHECK(hipEventRecord(tail[tail_next], stream.get()));
+    tail_next ^= 1;
+    ++tails_recorded;
+  }
 
   // R4DX_Q4_PREFILL_PROFILE=1: a hipEvent at every phase boundary of a prefill chunk; after the chunk's closing
   // synchronize the gap before each mark is added to that mark's phase. Summed over the chunks and printed to stderr (one
@@ -533,7 +543,7 @@ struct Qwen4MoeStage::Impl {
 
   ~Impl() {
     if (mtp_tail_graph_exec) static_cast<void>(hipGraphExecDestroy(mtp_tail_graph_exec));
-    for (hipEvent_t e : {ev_begin, ev_end, hev_begin, hev_end, ov_done[0], ov_done[1], ov_ar[0], ov_ar[1]}) {
+    for (hipEvent_t e : {ev_begin, ev_end, hev_begin, hev_end, ov_done[0], ov_done[1], ov_ar[0], ov_ar[1], ev_pre, tail[0], tail[1]}) {
       if (e != nullptr) static_cast<void>(hipEventDestroy(e));
     }
     for (hipEvent_t e : pf_pool) static_cast<void>(hipEventDestroy(e));
@@ -1284,8 +1294,9 @@ double Qwen4MoeStage::LastPleWaitMs() const { return impl_->last_ple_wait_ms; }
 void Qwen4MoeStage::SetProfile(bool on) {
   Impl& m = *impl_;
   Qwen4MoeDeviceScope dev(m.device);
-  m.profile_recorded = m.head_profile_recorded = false;
-  for (hipEvent_t* e : {&m.ev_begin, &m.ev_end, &m.hev_begin, &m.hev_end}) {
+  m.profile_recorded = m.head_profile_recorded = m.pre_recorded = false;
+  m.tails_recorded = 0;
+  for (hipEvent_t* e : {&m.ev_begin, &m.ev_end, &m.hev_begin, &m.hev_end, &m.ev_pre, &m.tail[0], &m.tail[1]}) {
     if (on && *e == nullptr) R4DX_HIP_CHECK(hipEventCreate(e));
     if (!on && *e != nullptr) {
       static_cast<void>(hipEventDestroy(*e));
@@ -1314,6 +1325,16 @@ double Qwen4MoeStage::LastHeadGpuMs() {
   return m.head_profile_recorded ? EventMs(m.hev_begin, m.hev_end) : 0.0;
 }
 
+bool Qwen4MoeStage::LastStepGapsMs(double* idle_ms, double* pre_ms) {
+  Impl& m = *impl_;
+  Qwen4MoeDeviceScope dev(m.device);
+  if (!m.pre_recorded || !m.profile_recorded || m.tails_recorded < 2) return false;
+  // tail[tail_next] is the previous step's head end (the current one is tail[tail_next ^ 1])
+  *idle_ms = EventMs(m.tail[m.tail_next], m.ev_pre);
+  *pre_ms = EventMs(m.ev_pre, m.ev_begin);
+  return true;
+}
+
 void Qwen4MoeStage::SetCapture(Qwen4MoeCaptureFn fn) {
   Impl& m = *impl_;
   Qwen4MoeDeviceScope dev(m.device);
@@ -1329,6 +1350,10 @@ void Qwen4MoeStage::LoadEmbedding(const uint16_t* host_rows, int64_t rows) {
   Impl& m = *impl_;
   Qwen4MoeDeviceScope dev(m.device);
   if (rows < 1 || rows > m.opt.max_rows) Fail("LoadEmbedding: rows out of range");
+  if (m.ev_pre != nullptr) {
+    R4DX_HIP_CHECK(hipEventRecord(m.ev_pre, m.stream.get()));
+    m.pre_recorded = true;
+  }
   R4DX_HIP_CHECK(hipMemcpyAsync(m.emb_in.data(), host_rows, static_cast<size_t>(rows * m.hidden) * 2,
                                 hipMemcpyHostToDevice, m.stream.get()));
   // table = the staged rows themselves, ids = 0 .. rows - 1: the gather degenerates to the repeat
@@ -1539,6 +1564,7 @@ int32_t Qwen4MoeStage::Impl::ArgmaxFromLogitsBf16(const uint16_t* logits_bf16, b
       R4DX_HIP_CHECK(hipMemcpyAsync(greedy_host.data(), argmax_dev.data(), sizeof(int32_t), hipMemcpyDeviceToHost, s));
       if (record_head_event && hev_end != nullptr) {
         R4DX_HIP_CHECK(hipEventRecord(hev_end, s));
+        RecordTail();
         head_profile_recorded = true;
       }
       stream.Synchronize();
@@ -1546,6 +1572,7 @@ int32_t Qwen4MoeStage::Impl::ArgmaxFromLogitsBf16(const uint16_t* logits_bf16, b
     }
     if (record_head_event && hev_end != nullptr) {
       R4DX_HIP_CHECK(hipEventRecord(hev_end, s));
+        RecordTail();
       head_profile_recorded = true;
     }
     stream.Synchronize();
@@ -1562,6 +1589,7 @@ int32_t Qwen4MoeStage::Impl::ArgmaxFromLogitsBf16(const uint16_t* logits_bf16, b
   R4DX_HIP_CHECK(hipMemcpyAsync(greedy_host.data(), argmax_dev.data(), sizeof(int32_t), hipMemcpyDeviceToHost, s));
   if (record_head_event && hev_end != nullptr) {
     R4DX_HIP_CHECK(hipEventRecord(hev_end, s));
+        RecordTail();
     head_profile_recorded = true;
   }
   stream.Synchronize();

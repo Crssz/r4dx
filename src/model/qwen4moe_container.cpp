@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <optional>
@@ -163,6 +164,8 @@ std::optional<Qwen4MoeNgramRef> ParseNgramRef(const nlohmann::json& metadata, co
   const size_t slash = path.find_last_of("/\\");
   const bool absolute = ref.path.size() > 1 && (ref.path[1] == ':' || ref.path[0] == '/' || ref.path[0] == '\\');
   ref.resolved_path = absolute || slash == std::string::npos ? ref.path : path.substr(0, slash + 1) + ref.path;
+  // R4DX_Q4_NGRAM_PATH: read the sidecar from another place (e.g. a faster drive); the sha256 / rows checks still apply
+  if (const char* e = std::getenv("R4DX_Q4_NGRAM_PATH"); e != nullptr && *e != '\0') ref.resolved_path = e;
   return ref;
 }
 

@@ -1434,7 +1434,8 @@ std::vector<int32_t> Qwen4MoeModel::DecodeStepMtpImpl(int32_t token_id, int64_t 
                     /*staging_offset=*/0, r_acc.empty() ? nullptr : r_acc.data());
   }
   last.SaveMtpSeed(num_accepted);
-  last.SyncStream();
+  // No stream sync: the commit's GPU work is stream-ordered before the next round, and MtpPrimeKv's staging is guarded
+  // by its own event (Qwen4MoeStage::MtpPrimeKv); the next draft step's argmax synchronizes anyway.
   const double commit_ms = MsSince(t_commit0);
   pos_ += num_committed;
   at_prefill_end_ = false;

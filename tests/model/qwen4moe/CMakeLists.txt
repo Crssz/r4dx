@@ -95,6 +95,7 @@ target_link_libraries(tool_q4moe_hc_prefill_bench PRIVATE r4dx_model_qwen4moe_ke
 q4moe_add_test(test_gpu_w4a16_wide MODEL GPU SINGLE_DEVICE)
 
 q4moe_add_test(test_gpu_qsa_wmma KERNELS GPU SINGLE_DEVICE)
+q4moe_add_test(test_gpu_qsa_select KERNELS GPU SINGLE_DEVICE)
 
 # DFlash2 on the real Qwen4-35B-A3B container (docs/qwen4moe-dflash.md): plain vs DFlash2 greedy, lossless check, acceptance sweep over
 # k / p_min (not a ctest: needs the real containers and the GPU(s); the tap mode comes from R4DX_Q4_DFLASH_TAP).

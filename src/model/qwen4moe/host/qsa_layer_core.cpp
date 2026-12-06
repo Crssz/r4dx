@@ -108,6 +108,11 @@ QsaLayerCore::QsaLayerCore(const QsaDims& dims) : dims_(dims) {
   block_keys_.Zero();
   rope_table_.Resize(static_cast<size_t>(dims_.max_ctx) * 3);
   rope_table_.Zero();
+  // The many-CU select's scratch (qsa_kernels.h): zeroed once, every launch leaves it zeroed. hipMemset is not ordered
+  // with the non-blocking streams the layer runs on, so wait for it here.
+  sel_coop_.Resize(static_cast<size_t>(kSelCoopRows) * Q4_QSA_COOP_WORDS);
+  sel_coop_.Zero();
+  R4DX_HIP_CHECK(hipDeviceSynchronize());
 }
 
 void QsaLayerCore::TruncateTo(int pos) {
@@ -263,6 +268,7 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
     sel.ratio = ratio;
     sel.topk = topk_;
     sel.blocks_max = sc.blocks_max;
+    if (rows <= kSelCoopRows) sel.coop = sel_coop_.data();  // decode / verify: the select over many CUs
     R4DX_HIP_CHECK(r4dx_q4_qsa_select(&sel, stream));
     if (mark_fn) mark_fn("qsa.select");
   }

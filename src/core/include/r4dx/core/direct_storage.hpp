@@ -67,4 +67,16 @@ class DirectLoadScope {
   bool owner_ = false;
 };
 
+// Per-adapter WDDM local VRAM budget for a HIP device (IDXGIAdapter3::QueryVideoMemoryInfo).
+// Unlike hipMemGetInfo on Windows WDDM, `budget_bytes` excludes VRAM held by other processes
+// (desktop compositor, AMD Software, browsers), so `FreeBytes()` reflects the real headroom before
+// WDDM starts evicting buffers to system memory.
+struct LocalVramBudget {
+  uint64_t budget_bytes = 0;
+  uint64_t usage_bytes = 0;
+  bool ok = false;
+  uint64_t FreeBytes() const { return budget_bytes > usage_bytes ? budget_bytes - usage_bytes : 0; }
+};
+LocalVramBudget QueryLocalVramBudget(int hip_device);
+
 }  // namespace r4dx::core

@@ -20,5 +20,5 @@ target_include_directories(r4dx_direct_storage
   PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
   PRIVATE "${R4DX_DSTORAGE_VENDOR}/include")
 target_compile_definitions(r4dx_direct_storage PRIVATE R4DX_DSTORAGE_DIR="${R4DX_DSTORAGE_DLL_DIR_ESCAPED}")
-target_link_libraries(r4dx_direct_storage PUBLIC r4dx_hip_runtime d3d12 dxgi)
+target_link_libraries(r4dx_direct_storage PUBLIC r4dx_hip_runtime d3d12 dxgi pdh)
 target_link_libraries(r4dx_core INTERFACE r4dx_direct_storage)

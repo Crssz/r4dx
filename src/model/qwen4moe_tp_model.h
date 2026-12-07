@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "model_config.h"
+#include "qwen4moe_hybrid_budget.h"
 #include "qwen4moe_model.h"
 #include "r4dx/core/stream.hpp"
 #include "r4dx/core/tp_alloc_guard.hpp"
@@ -222,7 +223,7 @@ class Qwen4MoeTpModel final : public TextModel, public TpDiagnostics {
   std::unique_ptr<tp::TpGroup> group_;
   std::vector<std::unique_ptr<RankSlot>> ranks_;
   std::shared_ptr<Qwen4MoeHybridShared> hybrid_;  // docs/qwen4moe-hybrid.md (null = off)
-  int64_t hybrid_min_rows_ = 1024;
+  int64_t hybrid_min_rows_ = qwen4moe::kHybridDefaultMinRows;
 
   std::string model_id_;
   int64_t num_loaded_layers_ = 0;

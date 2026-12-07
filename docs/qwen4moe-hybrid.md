@@ -135,3 +135,42 @@ The text is still identical to --tp 2. `R4DX_Q4_HYBRID_REUSE=0` recomputes both.
 Device 0 headroom moves with the desktop apps. At the time of this run, AMD Software held 6.6 GiB of VRAM and Edge 1.6 GiB.
 iq8r at split 22 (26.1 GiB of ours on device 0) was fine in one run and 1.6x slower in the next; split 23 (25.7 GiB) held.
 A split chosen from measured free VRAM at load would be more robust than a fixed one.
+
+### 7.2 Full sweep, 4k–512k (2026-12-07)
+
+`R4DX_Q4_PREFILL_CHUNK=1024`, split 20 (`iq4r`) / 23 (`iq8r`), `--tp 2`, `--max-tokens 256`, greedy. Raw rows in
+`E:\models\r4dx\q4moe\iqr\pfdec\results.csv`. Prefill tok/s (TTFT s) against TP2:
+
+| prompt | iq4r hybrid | iq4r TP2 | delta | iq8r hybrid | iq8r TP2 | delta | decode (iq4r / iq8r) |
+|---|---|---|---|---|---|---|---|
+| 4,102 | 5662 (0.72) | 6059 (0.68) | -7% | 6160 (0.67)\* | 6751 (0.61) | -9% | 117 / 126 |
+| 16,398 | 6978 (2.35) | 6168 (2.66) | +13% | 7288 (2.25) | 6714 (2.44) | +9% | 124 / 122 |
+| 32,781 | 7141 (4.59) | 6049 (5.42) | +18% | 7440 (4.41) | 6698 (4.89) | +11% | 123 / 116 |
+| 65,619 | 7118 (9.22) | 5967 (11.0) | +19% | 7405 (8.86) | 6493 (10.1) | +14% | 122 / 123 |
+| 131,225 | 6650 (19.7) | 5494 (23.9) | +21% | 4963 (26.4) **[VRAM]** | 5892 (22.3) | -16% | 116 / 117 |
+| 265,012 | 5909 (44.9) | 4475 (59.2) | +32% | 3270 (81.0) **[VRAM]** | 4735 (56.0) | -31% | 104 / 106 |
+| 535,012 | 4321 (124) | 2791 (192) | +55% | — **[VRAM]** | 2889 (185) | — | 73 / — |
+
+- `iq4r` wins from 16k up by +13–55% (124 s vs 192 s TTFT at 512k). At 4k the pipeline fill/drain cost makes hybrid 7–9% slower
+  than TP2, so the auto threshold should stay above 4k (e.g. 8192 rows).
+- **[VRAM]** `iq8r` wins from 16k to 64k (+9–14%), then regresses at 128k (-16%) and 256k (-31%) as KV + complement weights
+  overflow device 0's free VRAM into WDDM system memory (512k skipped).
+- \*: `iq8r` 4k produced bit-identical text to TP2 and printed all `[stats]` lines, then faulted with `0xC0000005` inside
+  `amdhip64_7.dll` (`__hipUnregisterFatBinary` from `ucrtbase.dll` `exit()`, same class as `docs/tp.md` N63). Inspection of
+  `~Qwen4MoeTpModel` also found `hybrid_` (`PinnedBuffer` host allocations) being freed on the facade thread after
+  `ranks_.clear()` instead of on `ranks_[0]->worker`; moved onto `ranks_[0]->worker` alongside `group_`.
+
+### 7.3 Auto-split from free VRAM and TP2 fallback (2026-12-07)
+
+- `R4DX_Q4_HYBRID=auto` (or `on`) selects the split boundary `k` automatically at load (`src/model/qwen4moe_hybrid_budget.h`,
+  `ChooseHybridSplit`) from measured per-card free VRAM and falls back cleanly to plain TP2 whenever no `k` within the balance
+  band (`max(k, L - k) <= ceil(0.65 * L)`) fits with a 1.5 GiB reserve per card (or when MTP, DFlash2, `spec_window > 1`, or
+  `batch_slots > 0` are active).
+- On Windows WDDM, `hipMemGetInfo` and DXGI `Budget` alone miss VRAM already held by desktop apps on device 0;
+  `r4dx::core::QueryLocalVramBudget` (`src/core/direct_storage.cpp`) combines `IDXGIAdapter3::QueryVideoMemoryInfo` with
+  PDH's per-LUID `\GPU Adapter Memory(...)\Dedicated Usage` counter so device 0's true free VRAM is seen at load.
+- Default `R4DX_Q4_HYBRID_MIN` raised from `1024` to `8192` rows so short prompts (including 4k) stay on TP2 (`chunk_rows_ = 2048`),
+  while prompts >= 8192 rows use `PrefillHybrid` with `hybrid_chunk_rows_ = 1024` automatically (no `R4DX_Q4_PREFILL_CHUNK` needed).
+- Verified live: `iq4r` 4k falls back to TP2 (6214 tok/s); `iq4r` 16k picks `k = 20` and runs hybrid (7123 tok/s, est. 15.30/15.39 GiB
+  vs actual 15.30/15.36 GiB); `iq8r` 256k detects insufficient VRAM (est. 31.16/28.74 GiB vs 30.82/28.24 GiB avail) and falls back
+  to TP2 (`EXIT=0`). CPU unit test: `test_qwen4moe_hybrid_budget_cpu`.

@@ -401,12 +401,14 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     const char* ov = std::getenv("R4DX_Q4_AR_OVERLAP");
     if (!(ov != nullptr && ov[0] == '0')) m.chunk_rows_ = std::min<int64_t>(2 * kPrefillChunkRows, kStageMaxRows);
   }
+  m.hybrid_chunk_rows_ = std::min<int64_t>(m.chunk_rows_, kPrefillChunkRows);
   if (const char* e = std::getenv("R4DX_Q4_PREFILL_CHUNK"); e != nullptr && *e != '\0') {
     const int64_t v = std::stoll(e);
     if (v < 1 || v > kStageMaxRows) {
       throw std::invalid_argument(std::string("R4DX_Q4_PREFILL_CHUNK='") + e + "' (want 1.." + std::to_string(kStageMaxRows) + ")");
     }
     m.chunk_rows_ = v;
+    m.hybrid_chunk_rows_ = v;
   }
   if (options.batch_slots > 0) m.chunk_rows_ = std::max<int64_t>(m.chunk_rows_, options.batch_slots);  // a batch step is one chunk of its rows
 
@@ -1359,7 +1361,7 @@ std::vector<float> Qwen4MoeModel::PrefillHybrid(const std::vector<int32_t>& toke
   const int64_t total = static_cast<int64_t>(token_ids.size());
   const int64_t p0 = pos_;
   if (p0 + total > opt_.max_ctx) Fail("position " + std::to_string(p0 + total) + " exceeds max_ctx " + std::to_string(opt_.max_ctx));
-  const int64_t R = chunk_rows_;
+  const int64_t R = hybrid_chunk_rows_;
   const int64_t wide = cfg_.hc_count * cfg_.hidden_size;
 
   // the blob of layers [lo, hi) at `pos`: `complement` selects the shard (see Qwen4MoeStage::ExportLayerState)

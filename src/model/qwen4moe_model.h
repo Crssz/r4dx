@@ -444,6 +444,7 @@ class Qwen4MoeModel {
   bool pf_trace_ = false;  // R4DX_Q4_PREFILL_TRACE=1: per-chunk pipelined prefill timing trace
   // Prefill chunk rows: R4DX_Q4_PREFILL_CHUNK (1..kStageMaxRows), default kPrefillChunkRows. Decode / verify are unaffected.
   int64_t chunk_rows_ = kPrefillChunkRows;
+  int64_t hybrid_chunk_rows_ = kPrefillChunkRows;
   Timings pf_sum_;
   int64_t pf_rows_ = 0;
 

@@ -379,6 +379,9 @@ add_test(NAME test_hybrid_sync_cpu COMMAND test_hybrid_sync_cpu)
 add_executable(test_hybrid_budget_cpu test_hybrid_budget_cpu.cpp)
 target_include_directories(test_hybrid_budget_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src/model)
 add_test(NAME test_hybrid_budget_cpu COMMAND test_hybrid_budget_cpu)
+add_executable(test_qwen4moe_hybrid_budget_cpu test_qwen4moe_hybrid_budget_cpu.cpp)
+target_include_directories(test_qwen4moe_hybrid_budget_cpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src/model)
+add_test(NAME test_qwen4moe_hybrid_budget_cpu COMMAND test_qwen4moe_hybrid_budget_cpu)
 # test_batch_plan_cpu: src/model/batch_plan.h (docs/batch-decode.md): the batch slot table, one DecodeBatch step's metadata layout
 # (KV slot mapping, GDN cu / cache_idx / sidx, mrope columns), the step validation and the memory figures. No HIP call; always runs.
 add_executable(test_batch_plan_cpu test_batch_plan_cpu.cpp)

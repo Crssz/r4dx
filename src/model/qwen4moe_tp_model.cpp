@@ -18,8 +18,10 @@
 
 #include "async_uploader.h"
 #include "model.h"                    // ModelOptions
+#include "qwen4moe_hybrid_budget.h"
 #include "qwen4moe_local_text_model.h"  // MakeQwen4MoeModelOptions
 #include "r4dx/core/device_buffer.hpp"
+#include "r4dx/core/direct_storage.hpp"
 #include "r4dx/core/error.hpp"
 #include "tp/tp_comm_noop.h"
 #include "tp/tp_submit.h"
@@ -114,7 +116,15 @@ struct DeviceProbe {
   int pci_domain = -1, pci_bus = -1, pci_device = -1;
   int can_map_host = 0;
   size_t total = 0, free_bytes = 0;
+  uint64_t dxgi_budget = 0, dxgi_usage = 0;
+  bool dxgi_ok = false;
   int wall_clock_khz = 0;
+
+  uint64_t EffectiveFreeBytes() const {
+    if (!dxgi_ok) return static_cast<uint64_t>(free_bytes);
+    const uint64_t dxgi_free = dxgi_budget > dxgi_usage ? dxgi_budget - dxgi_usage : 0;
+    return std::min<uint64_t>(static_cast<uint64_t>(free_bytes), dxgi_free);
+  }
 };
 
 }  // namespace
@@ -288,13 +298,26 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
            d.can_map_host = p.canMapHostMemory;
            R4DX_HIP_CHECK(hipDeviceGetAttribute(&d.wall_clock_khz, hipDeviceAttributeWallClockRate, s.device));
            R4DX_HIP_CHECK(hipMemGetInfo(&d.free_bytes, &d.total));
+           const core::LocalVramBudget b = core::QueryLocalVramBudget(s.device);
+           d.dxgi_ok = b.ok;
+           d.dxgi_budget = b.budget_bytes;
+           d.dxgi_usage = b.usage_bytes;
          },
          CmdKind::kPlain, kNoStall);
   for (const auto& s : m->ranks_) {
     const DeviceProbe& d = probe[static_cast<size_t>(s->index)];
-    std::fprintf(stderr, "[r4dx-tp] rank %d -> HIP device %d (%s, %s, pci %02x:%02x, %.2f/%.2f GiB free) [mode %s, qwen4_moe]\n",
-                 s->rank, s->device, d.name.c_str(), d.arch.c_str(), d.pci_bus, d.pci_device,
-                 static_cast<double>(d.free_bytes) / kGiB, static_cast<double>(d.total) / kGiB, ModeName(tp.mode));
+    if (d.dxgi_ok) {
+      std::fprintf(stderr,
+                   "[r4dx-tp] rank %d -> HIP device %d (%s, %s, pci %02x:%02x, %.2f/%.2f GiB free, dxgi %.2f GiB avail) "
+                   "[mode %s, qwen4_moe]\n",
+                   s->rank, s->device, d.name.c_str(), d.arch.c_str(), d.pci_bus, d.pci_device,
+                   static_cast<double>(d.free_bytes) / kGiB, static_cast<double>(d.total) / kGiB,
+                   static_cast<double>(d.EffectiveFreeBytes()) / kGiB, ModeName(tp.mode));
+    } else {
+      std::fprintf(stderr, "[r4dx-tp] rank %d -> HIP device %d (%s, %s, pci %02x:%02x, %.2f/%.2f GiB free) [mode %s, qwen4_moe]\n",
+                   s->rank, s->device, d.name.c_str(), d.arch.c_str(), d.pci_bus, d.pci_device,
+                   static_cast<double>(d.free_bytes) / kGiB, static_cast<double>(d.total) / kGiB, ModeName(tp.mode));
+    }
   }
   if (real) {
     const DeviceProbe &a = probe[0], &b = probe[1];
@@ -358,11 +381,68 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
   if (const std::string e = GetEnvVar("R4DX_Q4_NGRAM_SHARE"); e != "0") ngram_share = std::make_shared<Qwen4MoeNgramShare>();
   std::shared_ptr<TpExpertBatchShare> expert_share;
   if (!noop && TpSharedReadEnabled()) expert_share = std::make_shared<TpExpertBatchShare>();
-  // docs/qwen4moe-hybrid.md: R4DX_Q4_HYBRID=<k> (or "on" = L / 2 - 1) prefills prompts of >= R4DX_Q4_HYBRID_MIN rows (default
-  // 1024) as a two-GPU layer pipeline over both ranks' shards, then decodes as --tp 2.
+  // docs/qwen4moe-hybrid.md: R4DX_Q4_HYBRID=auto|on|<k> prefills prompts of >= R4DX_Q4_HYBRID_MIN rows (default 8192)
+  // as a two-GPU layer pipeline over both ranks' shards, then decodes as --tp 2. "auto" / "on" picks the split from
+  // measured free VRAM (DXGI local budget + hipMemGetInfo) and falls back cleanly to TP2 if it does not fit.
   int64_t hybrid_split = g.hybrid_split;
-  if (const std::string e = GetEnvVar("R4DX_Q4_HYBRID"); !e.empty() && e != "0") {
-    hybrid_split = e == "on" ? tp_info.layers_present / 2 - 1 : std::stoll(e);
+  bool hybrid_auto = false;
+  if (const std::string e = GetEnvVar("R4DX_Q4_HYBRID"); !e.empty()) {
+    if (e == "0" || e == "off") {
+      hybrid_split = 0;
+    } else if (e == "on" || e == "auto") {
+      hybrid_auto = true;
+    } else {
+      hybrid_split = std::stoll(e);
+    }
+  }
+  if (hybrid_auto) {
+    if (noop) {
+      std::fprintf(stderr, "[r4dx-tp] hybrid prefill disabled (noop transport); using TP2\n");
+    } else if (g.mtp_draft_k > 0 || !g.dflash_container.empty() || g.spec_window > 1 || g.batch_slots > 0) {
+      std::fprintf(stderr,
+                   "[r4dx-tp] hybrid prefill disabled (unsupported with MTP, DFlash2, spec_window > 1 or batch_slots); "
+                   "using TP2\n");
+    } else {
+      const Qwen4MoeConfig& qcfg = tp_info.config;
+      const int64_t L = tp_info.layers_present;
+      qwen4moe::HybridSplitInput hi;
+      hi.num_layers = L;
+      for (int64_t p : qcfg.ple_layer_indices) {
+        if (p < L) hi.max_ple_layer = std::max(hi.max_ple_layer, p);
+      }
+      hi.rank_layer_bytes.resize(static_cast<size_t>(L));
+      hi.comp_layer_bytes.resize(static_cast<size_t>(L));
+      hi.is_qsa.resize(static_cast<size_t>(L));
+      for (int64_t l = 0; l < L; ++l) {
+        const Qwen4MoeLayerBytes& lb = tp_info.layer_bytes[static_cast<size_t>(l)];
+        const int64_t sharded_half = (lb.mixer + lb.dense + lb.experts + lb.tickets + 1) / 2;
+        hi.rank_layer_bytes[static_cast<size_t>(l)] = lb.hc + lb.ple + sharded_half;
+        hi.comp_layer_bytes[static_cast<size_t>(l)] = lb.hc + sharded_half;  // complement skips PLE
+        hi.is_qsa[static_cast<size_t>(l)] = qcfg.IsQsaLayer(l);
+      }
+      hi.tail_bytes = tp_info.hc_final_bytes + (tp_info.lm_head_bytes + 1) / 2;
+      const int64_t eff_ctx = g.max_ctx > 0 ? g.max_ctx : qcfg.max_position_embeddings;
+      hi.qsa_bytes_per_layer = qwen4moe::EstimateQsaBytesPerLayer(
+          eff_ctx, std::max<int64_t>(1, qcfg.num_key_value_heads / 2), qcfg.head_dim, qcfg.indexer_head_dim,
+          qcfg.indexer_compress_ratio);
+      for (const auto& s : m->ranks_) {
+        hi.free_bytes[s->rank] = static_cast<int64_t>(probe[static_cast<size_t>(s->index)].EffectiveFreeBytes());
+      }
+      const qwen4moe::HybridSplitPlan plan = qwen4moe::ChooseHybridSplit(hi);
+      if (plan.split > 0) {
+        hybrid_split = plan.split;
+        std::fprintf(stderr,
+                     "[r4dx-tp] hybrid auto-split: k=%lld (est. rank 0 %.2f/%.2f GiB, rank 1 %.2f/%.2f GiB; "
+                     "planned free %.2f / %.2f GiB)\n",
+                     static_cast<long long>(plan.split),
+                     static_cast<double>(plan.needed_bytes[0]) / kGiB, static_cast<double>(hi.free_bytes[0]) / kGiB,
+                     static_cast<double>(plan.needed_bytes[1]) / kGiB, static_cast<double>(hi.free_bytes[1]) / kGiB,
+                     static_cast<double>(plan.free_after_bytes[0]) / kGiB,
+                     static_cast<double>(plan.free_after_bytes[1]) / kGiB);
+      } else {
+        std::fprintf(stderr, "[r4dx-tp] hybrid prefill disabled (%s); using TP2\n", plan.reason.c_str());
+      }
+    }
   }
   if (hybrid_split > 0) {
     if (noop) throw std::invalid_argument("Qwen4MoeTpModel::Load: hybrid prefill needs a real or emulated transport");
@@ -532,6 +612,12 @@ Qwen4MoeTpModel::~Qwen4MoeTpModel() {
   }
   wait_idle("teardown");
   for (const auto& s : ranks_) (void)s->worker->TakeError();
+  if (hybrid_ != nullptr) {
+    std::shared_ptr<Qwen4MoeHybridShared>* hy = &hybrid_;
+    ranks_[0]->worker->Post([hy] { hy->reset(); });
+    wait_idle("hybrid free");
+    (void)ranks_[0]->worker->TakeError();
+  }
   if (group_ != nullptr) {
     std::unique_ptr<tp::TpGroup>* g = &group_;
     ranks_[0]->worker->Post([g] { g->reset(); });

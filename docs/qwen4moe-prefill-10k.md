@@ -6,12 +6,12 @@ container too. Long context (>= 128k) is a separate, smaller target (section 5).
 
 ## 1. Where we are (TP2, `r4dx-cli --stats`, greedy, 256 decode tokens; full sweep in section 6)
 
-| prompt | FP8 | iq4r | iq8r |
-|---|---|---|---|
-| 4k | 6003 | 6059 | 6751 |
-| 32k | 5913 | 6049 | 6698 |
-| 128k | 5305 | 5494 | 5892 |
-| 512k | 2687 | 2791 | 2889 |
+| prompt | FP8 | iq4r | iq8r | iq4r hybrid | iq8r hybrid |
+|---|---|---|---|---|---|
+| 4k | 6003 | 6059 | 6751 | 5662 | 6160 |
+| 32k | 5913 | 6049 | 6698 | 7141 | 7440 |
+| 128k | 5305 | 5494 | 5892 | 6650 | 4963 (VRAM) |
+| 512k | 2687 | 2791 | 2889 | 4321 | — (VRAM) |
 
 10k at 8k means cutting the iq8r prefill from 1.21 s to 0.82 s (-32%), iq4r -38%.
 
@@ -65,29 +65,32 @@ planned separately after P0-P3.
 
 ## 6. Full sweep (2026-12-07, TP2, `--max-tokens 256`, DFlash2 = RadixArk w4a16 drafter k=5 p_min=0.3, MTP 2 = FP8 container's own head)
 
-Prefill tok/s (TTFT s):
+Prefill tok/s (TTFT s). Hybrid runs use `R4DX_Q4_PREFILL_CHUNK=1024`, split 20 (`iq4r`) / 23 (`iq8r`):
 
-| prompt tokens | FP8 | iq4r | iq8r |
-|---|---|---|---|
-| 4,102 | 6003 (0.68) | 6059 (0.68) | 6751 (0.61) |
-| 16,398 | 6032 (2.72) | 6168 (2.66) | 6714 (2.44) |
-| 32,781 | 5913 (5.54) | 6049 (5.42) | 6698 (4.89) |
-| 65,619 | 5645 (11.6) | 5967 (11.0) | 6493 (10.1) |
-| 131,225 | 5305 (24.7) | 5494 (23.9) | 5892 (22.3) |
-| 265,012 | 4367 (60.7) | 4475 (59.2) | 4735 (56.0) |
-| 535,012 | 2687 (199) | 2791 (192) | 2889 (185) |
+| prompt tokens | FP8 | iq4r | iq8r | iq4r hybrid | iq8r hybrid |
+|---|---|---|---|---|---|
+| 4,102 | 6003 (0.68) | 6059 (0.68) | 6751 (0.61) | 5662 (0.72) | 6160 (0.67)\* |
+| 16,398 | 6032 (2.72) | 6168 (2.66) | 6714 (2.44) | 6978 (2.35) | 7288 (2.25) |
+| 32,781 | 5913 (5.54) | 6049 (5.42) | 6698 (4.89) | 7141 (4.59) | 7440 (4.41) |
+| 65,619 | 5645 (11.6) | 5967 (11.0) | 6493 (10.1) | 7118 (9.22) | 7405 (8.86) |
+| 131,225 | 5305 (24.7) | 5494 (23.9) | 5892 (22.3) | 6650 (19.7) | 4963 (26.4) **[VRAM]** |
+| 265,012 | 4367 (60.7) | 4475 (59.2) | 4735 (56.0) | 5909 (44.9) | 3270 (81.0) **[VRAM]** |
+| 535,012 | 2687 (199) | 2791 (192) | 2889 (185) | 4321 (124) | — **[VRAM]** |
+
+- **[VRAM]**: `iq8r hybrid` at 128k+ exceeds device 0's free VRAM (desktop apps resident); WDDM evicts buffers to system memory (512k skipped).
+- \*: `iq8r hybrid` 4k printed identical text and full `[stats]`, then exited `-1073741819` (`0xC0000005` in `amdhip64_7.dll` `__hipUnregisterFatBinary` at process teardown; see `docs/qwen4moe-hybrid.md` 7.2).
 
 Decode tok/s after the prompt:
 
-| prompt tokens | FP8 plain | FP8 MTP 2 | FP8 DFlash2 | iq4r plain | iq4r DFlash2 | iq8r plain | iq8r DFlash2 |
-|---|---|---|---|---|---|---|---|
-| 4,102 | 133 | 203 | 252 | 127 | 250 | 127 | 240 |
-| 16,398 | 132 | 214 | 247 | 125 | 234 | 125 | 230 |
-| 32,781 | 131 | 200 | 185 | 125 | 245 | 127 | 174 |
-| 65,619 | 132 | 204 | 224 | 126 | 244 | 127 | 215 |
-| 131,225 | 129 | 201 | 179 | 124 | 199 | 125 | 204 |
-| 265,012 | 112 | 145 | 151 | 107 | 149 | 108 | 163 |
-| 535,012 | 76 | 106 | 152 | 73 | 161 | 74 | 154 |
+| prompt tokens | FP8 plain | FP8 MTP 2 | FP8 DFlash2 | iq4r plain | iq4r hybrid | iq4r DFlash2 | iq8r plain | iq8r hybrid | iq8r DFlash2 |
+|---|---|---|---|---|---|---|---|---|---|
+| 4,102 | 133 | 203 | 252 | 127 | 117 | 250 | 127 | 126\* | 240 |
+| 16,398 | 132 | 214 | 247 | 125 | 124 | 234 | 125 | 122 | 230 |
+| 32,781 | 131 | 200 | 185 | 125 | 123 | 245 | 127 | 116 | 174 |
+| 65,619 | 132 | 204 | 224 | 126 | 122 | 244 | 127 | 123 | 215 |
+| 131,225 | 129 | 201 | 179 | 124 | 116 | 199 | 125 | 117 | 204 |
+| 265,012 | 112 | 145 | 151 | 107 | 104 | 149 | 108 | 106 | 163 |
+| 535,012 | 76 | 106 | 152 | 73 | 73 | 161 | 74 | — | 154 |
 
 Speculative decode depends on content: the prompt ends with a code-writing request; the outputs differ by model, so
 acceptance does too. Raw rows: `E:\models\r4dx\q4moe\iqr\pfdec\results.csv`.

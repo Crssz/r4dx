@@ -104,9 +104,14 @@ struct Q4QsaSelectArgs {
   int32_t* sel_count;          // [T] token count of the row, -1 = dense row (attends to [0, p])
   int row0, rows, score_stride, sel_stride, ratio, topk;
   int blocks_max;              // upper bound of the complete blocks of any row (0 = unknown: generic kernel)
+  // Optional: Q4_QSA_COOP_WORDS * 4 zeroed uints, used by one launch at a time and left zeroed. Given, rows <= 4 select over
+  // 16 workgroups a row (many CUs) instead of one; the output is the same.
+  uint32_t* coop;
 };
-// One workgroup per row: exact top-`topk` blocks by (score descending, block index descending) -- see
-// qsa_select.hip for the radix-select algorithm -- written as ascending token lists plus the incomplete tail.
+#define Q4_QSA_COOP_WORDS 1088
+// Exact top-`topk` blocks by (score descending, block index descending) -- see qsa_select.hip for the radix-select
+// algorithm -- written as ascending token lists plus the incomplete tail. One workgroup per row, or 16 per row with `coop`
+// (rows <= 4); every form gives the same output. R4DX_Q4_QSA_SEL_OLD=1 forces the original strided kernel (A/B).
 hipError_t r4dx_q4_qsa_select(const Q4QsaSelectArgs* a, hipStream_t stream);
 
 // ---- 4. sparse attention + output gate -------------------------------------------------------------------------

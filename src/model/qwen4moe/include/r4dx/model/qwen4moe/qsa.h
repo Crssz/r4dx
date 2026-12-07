@@ -173,6 +173,8 @@ class QsaLayerCore {
   core::DeviceBuffer<float> scores_;
   core::DeviceBuffer<int32_t> sel_tokens_;
   core::DeviceBuffer<int32_t> sel_count_;
+  static constexpr int kSelCoopRows = 4;  // rows a select call runs over many CUs (r4dx_q4_qsa_select's coop limit)
+  core::DeviceBuffer<uint32_t> sel_coop_;
 };
 
 }  // namespace r4dx::model::qwen4moe

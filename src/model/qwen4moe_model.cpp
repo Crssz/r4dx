@@ -696,6 +696,11 @@ void Qwen4MoeModel::ProfileDecodeStep() {
   last_.head_gpu_ms += stages_.back()->LastHeadGpuMs();
   ++profile_steps_;
   Timings& s = profile_sum_;
+  if (double idle = 0, pre = 0; stages_.size() == 1 && stages_.front()->LastStepGapsMs(&idle, &pre)) {
+    s.idle_gpu_ms += idle;
+    s.pre_gpu_ms += pre;
+    ++s.gap_steps;
+  }
   s.total_ms += last_.total_ms;
   s.embed_ms += last_.embed_ms;
   s.ple_wait_ms += last_.ple_wait_ms;
@@ -721,6 +726,13 @@ void Qwen4MoeModel::ReportDecodeProfile() noexcept {
                  static_cast<long long>(profile_steps_), s.total_ms / n, s.embed_ms / n, s.stage_ms[0] / n, s.gpu_ms[0] / n,
                  s.ple_wait_ms / n, s.handoff_ms / n, s.stage_ms[1] / n, s.gpu_ms[1] / n, s.head_ms / n, s.head_gpu_ms / n,
                  (s.total_ms - spans) / n);
+    if (s.gap_steps > 0) {
+      const double g = static_cast<double>(s.gap_steps);
+      std::fprintf(stderr,
+                   "[r4dx::model::Qwen4MoeModel] decode GPU gaps, mean of %lld steps (ms): idle between steps %.3f | "
+                   "embedding upload to the layers %.3f\n",
+                   static_cast<long long>(s.gap_steps), s.idle_gpu_ms / g, s.pre_gpu_ms / g);
+    }
     profile_steps_ = 0;
     profile_sum_ = Timings{};
   }
@@ -1422,7 +1434,8 @@ std::vector<int32_t> Qwen4MoeModel::DecodeStepMtpImpl(int32_t token_id, int64_t 
                     /*staging_offset=*/0, r_acc.empty() ? nullptr : r_acc.data());
   }
   last.SaveMtpSeed(num_accepted);
-  last.SyncStream();
+  // No stream sync: the commit's GPU work is stream-ordered before the next round, and MtpPrimeKv's staging is guarded
+  // by its own event (Qwen4MoeStage::MtpPrimeKv); the next draft step's argmax synchronizes anyway.
   const double commit_ms = MsSince(t_commit0);
   pos_ += num_committed;
   at_prefill_end_ = false;

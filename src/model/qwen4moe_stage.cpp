@@ -1084,8 +1084,8 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
   for (const Qwen4MoeLayerRefs& r : m.layer_refs) m.layers.push_back(build_layer(r, /*is_mtp=*/false));
   if (!options.complement.empty()) {
     // hybrid prefill (docs/qwen4moe-hybrid.md): the other rank's shards of a contiguous sub-range of this stage
-    if (cfg.tp_world != 2 || m.spec_window != 1 || m.batch_slots != 0) {
-      Fail("a complement (hybrid prefill) needs tp_world 2, spec_window 1 and no batch slots");
+    if (cfg.tp_world != 2 || m.batch_slots != 0) {
+      Fail("a complement (hybrid prefill) needs tp_world 2 and no batch slots");
     }
     m.comp_refs = options.complement;
     m.comp_first = m.comp_refs.front().index;

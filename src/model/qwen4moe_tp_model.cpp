@@ -398,15 +398,15 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
   if (hybrid_auto) {
     if (noop) {
       std::fprintf(stderr, "[r4dx-tp] hybrid prefill disabled (noop transport); using TP2\n");
-    } else if (g.mtp_draft_k > 0 || !g.dflash_container.empty() || g.spec_window > 1 || g.batch_slots > 0) {
+    } else if (g.mtp_draft_k > 0 || g.batch_slots > 0) {
       std::fprintf(stderr,
-                   "[r4dx-tp] hybrid prefill disabled (unsupported with MTP, DFlash2, spec_window > 1 or batch_slots); "
-                   "using TP2\n");
+                   "[r4dx-tp] hybrid prefill disabled (unsupported with MTP or batch_slots); using TP2\n");
     } else {
       const Qwen4MoeConfig& qcfg = tp_info.config;
       const int64_t L = tp_info.layers_present;
       qwen4moe::HybridSplitInput hi;
       hi.num_layers = L;
+      if (!g.dflash_container.empty()) hi.fixed_overhead_bytes += static_cast<int64_t>(0.5 * kGiB);
       for (int64_t p : qcfg.ple_layer_indices) {
         if (p < L) hi.max_ple_layer = std::max(hi.max_ple_layer, p);
       }

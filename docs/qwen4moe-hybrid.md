@@ -174,3 +174,13 @@ A split chosen from measured free VRAM at load would be more robust than a fixed
 - Verified live: `iq4r` 4k falls back to TP2 (6214 tok/s); `iq4r` 16k picks `k = 20` and runs hybrid (7123 tok/s, est. 15.30/15.39 GiB
   vs actual 15.30/15.36 GiB); `iq8r` 256k detects insufficient VRAM (est. 31.16/28.74 GiB vs 30.82/28.24 GiB avail) and falls back
   to TP2 (`EXIT=0`). CPU unit test: `test_qwen4moe_hybrid_budget_cpu`.
+
+### 7.4 DFlash2 under hybrid (H5, 2026-12-07)
+
+- `PrefillHybrid` now supports `--dflash`: each rank taps its own layers in `[my_lo, my_hi)` for the last `min(total, tap_ring_)`
+  rows, exchanges the peer's tapped layers inside the existing `kStatePosted` -> `kStateDone` barrier (`sh.tap_host`), and calls
+  `InjectCaptured` identically on both ranks. Complement GDN state managers use the same `m.spec_window` so `ConvSeqStride()`
+  matches the own rank's state layout byte for byte.
+- Verified live on `iq4r` 16k (`R4DX_Q4_HYBRID=auto`, `--dflash qwen4-35b-a3b-dflash2-w4a16.r4dx --dflash-k 5 --dflash-p-min 0.3`,
+  greedy 256 tokens): **7307 tok/s** prefill (2.24 s), **234 tok/s** decode (66.7% acceptance, 4.13 tok/round), `EXIT=0`,
+  **bit-identical** output to TP2 plain.

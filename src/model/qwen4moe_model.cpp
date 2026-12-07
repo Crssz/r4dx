@@ -480,7 +480,9 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     for (int64_t p : cfg.ple_layer_indices) {
       if (p >= k) Fail("hybrid_split " + std::to_string(k) + " puts PLE layer " + std::to_string(p) + " on rank 1's side");
     }
-    if (eff_spec != 1 || options.batch_slots != 0) Fail("hybrid prefill cannot be combined with MTP, DFlash2, a speculative window or batch slots");
+    if (options.mtp_draft_k > 0 || options.batch_slots != 0) {
+      Fail("hybrid prefill cannot be combined with MTP or batch slots");
+    }
     comp_lo = options.tp_rank == 0 ? 0 : k;
     comp_hi = options.tp_rank == 0 ? k : L;
     Qwen4MoeLoadOptions lo = make_load_opts(ranges[0]);
@@ -614,6 +616,7 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
   if (dc) {
     const int64_t hidden = cfg.hidden_size;
     m.n_taps_ = static_cast<int64_t>(taps.size());
+    m.tap_layers_ = taps;
     m.feat_cols_ = m.n_taps_ * hidden;
     m.tap_ring_ = dc->attention.sliding_window;
     m.tap_host_ = core::PinnedBuffer<uint16_t>(static_cast<size_t>(m.n_taps_ * m.tap_ring_ * hidden));
@@ -1345,8 +1348,8 @@ std::vector<float> Qwen4MoeModel::PrefillPipelined(const std::vector<int32_t>& t
 std::vector<float> Qwen4MoeModel::PrefillHybrid(const std::vector<int32_t>& token_ids) {
   if (hybrid_ == nullptr) Fail("PrefillHybrid: the model was loaded without hybrid_split");
   if (token_ids.empty()) Fail("PrefillHybrid: token_ids is empty");
-  if (capture_active_ || mrope_active_ || !mrope_block_images_.empty() || dflash_ || MtpEnabled() || stages_.size() != 1) {
-    Fail("PrefillHybrid: text-only prefill without capture, MTP or DFlash2");
+  if (capture_active_ || mrope_active_ || !mrope_block_images_.empty() || MtpEnabled() || stages_.size() != 1) {
+    Fail("PrefillHybrid: text-only prefill without capture or MTP");
   }
   const auto t0 = Clock::now();
   last_ = Timings{};
@@ -1361,6 +1364,12 @@ std::vector<float> Qwen4MoeModel::PrefillHybrid(const std::vector<int32_t>& toke
   const int64_t total = static_cast<int64_t>(token_ids.size());
   const int64_t p0 = pos_;
   if (p0 + total > opt_.max_ctx) Fail("position " + std::to_string(p0 + total) + " exceeds max_ctx " + std::to_string(opt_.max_ctx));
+  const bool tapping = dflash_ && dflash_injection_;
+  if (tapping) tap_min_pos_ = std::max<int64_t>(p0, p0 + total - tap_ring_);
+  struct TapGuard {
+    int64_t* v;
+    ~TapGuard() { *v = 0; }
+  } tap_guard{&tap_min_pos_};
   const int64_t R = hybrid_chunk_rows_;
   const int64_t wide = cfg_.hc_count * cfg_.hidden_size;
 
@@ -1417,6 +1426,7 @@ std::vector<float> Qwen4MoeModel::PrefillHybrid(const std::vector<int32_t>& toke
       ch.first_pos = pos_;
       ch.is_prefill = true;
       ch.gdn_prefill_recurrent = gdn_recurrent_;
+      ch.tap_row_lo = tapping ? std::clamp<int64_t>(tap_min_pos_ - pos_, 0, n) : n;
       ch.dual = true;
       if (rank == 0) {
         if (!last_chunk && ple_enabled_ && ngram_prefetch_on_) {
@@ -1475,16 +1485,34 @@ std::vector<float> Qwen4MoeModel::PrefillHybrid(const std::vector<int32_t>& toke
     // ---- hand-off: the other rank's half of our range goes to the other rank's own layers ----
     const auto tx = Clock::now();
     export_range(my_lo, my_hi, /*complement=*/true, pos_);
+    if (tapping) sh.tap_host[rank] = tap_host_.data();
     if (rank == 0) sh.leader_ngram_serial = ngram_serial_;
     sh.Add(Qwen4MoeHybridShared::kStatePosted);
     sh.WaitAtLeast(Qwen4MoeHybridShared::kStatePosted, 2, rank, comm);
     import_range(peer_lo, peer_hi, /*complement=*/false, pos_);
+    if (tapping && sh.tap_host[1 - rank] != nullptr) {
+      // copy the peer's tapped layers (only the last min(total, tap_ring_) rows) into our tap ring
+      const int64_t hidden = cfg_.hidden_size;
+      const int64_t start = std::max<int64_t>(p0, tap_min_pos_);
+      const int64_t count = pos_ - start;
+      const uint16_t* peer_tap = sh.tap_host[1 - rank];
+      for (int64_t ti = 0; ti < n_taps_; ++ti) {
+        const int64_t tl = tap_layers_[static_cast<size_t>(ti)];
+        if (tl < peer_lo || tl >= peer_hi) continue;
+        for (int64_t t = 0; t < count; ++t) {
+          const int64_t slot = (start + t) % tap_ring_;
+          const size_t off_e = static_cast<size_t>((ti * tap_ring_ + slot) * hidden);
+          std::copy_n(peer_tap + off_e, static_cast<size_t>(hidden), tap_host_.data() + off_e);
+        }
+      }
+    }
     if (ngram_follower_ && ngram_share_) {
       ngram_serial_ = sh.leader_ngram_serial;  // rank 0 took the n-gram path once per chunk; we did not
       ngram_share_->Consumed(ngram_serial_);   // its buffers carry those serials
     }
     sh.Add(Qwen4MoeHybridShared::kStateDone);
     sh.WaitAtLeast(Qwen4MoeHybridShared::kStateDone, 2, rank, comm);
+    if (tapping) InjectCaptured(total, p0, tap_min_pos_);
     handoff_ms += MsSince(tx);
   } catch (...) {
     ngram_solo_ = false;

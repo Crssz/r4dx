@@ -132,6 +132,7 @@ class Qwen4MoeHybridShared {
   enum Counter { kFilled = 0, kConsumed, kLastRow, kWarmPosted, kWarmDone, kStatePosted, kStateDone, kCounters };
   std::atomic<uint64_t>* heartbeat[2] = {nullptr, nullptr};  // the facade's rank workers' (set at load)
   uint64_t leader_ngram_serial = 0;  // rank 0's n-gram serial after the chunks (written before kStatePosted, read after it)
+  const uint16_t* tap_host[2] = {nullptr, nullptr};  // DFlash2 tap rings (written before kStatePosted, copied before kStateDone)
 
   void Reset() {
     std::lock_guard<std::mutex> lk(mu_);
@@ -551,6 +552,7 @@ class Qwen4MoeModel {
   std::vector<qwen4moe::NgramIds::State> batch_ngram_;
 
   int64_t pos_ = 0;
+  std::vector<int64_t> tap_layers_;  // global layer index of each DFlash2 tap slot (for hybrid tap exchange)
   int64_t mtp_draft_k_ = 0;
   int64_t spec_window_ = 1;
   bool at_prefill_end_ = false;

@@ -272,6 +272,7 @@ struct Qwen4MoeStage::Impl {
   core::DeviceBuffer<uint16_t> blk;      // block output [max_rows, hidden]
   core::DeviceBuffer<uint16_t> inj;      // injection weights [max_rows, hc]
   core::DeviceBuffer<uint16_t> hc_norm_buf;  // fused InjectAndNorm output [<=64, hc * hidden]
+  core::DeviceBuffer<float> hc_pf_inv;       // fused prefill InjectAndStats inv [max_rows, hc]
   core::DeviceBuffer<uint16_t> emb_in;   // embedding rows [max_rows, hidden]
   core::DeviceBuffer<int32_t> iota;      // 0 .. max_rows - 1
   core::DeviceBuffer<uint16_t> ple_emb;  // n-gram rows [max_rows, ple_embed_dim]
@@ -400,9 +401,11 @@ struct Qwen4MoeStage::Impl {
   // MXFP8 experts (docs/qwen4moe-fp8.md): the expert sort + gathered rows of the grouped prefill GEMM.
   core::DeviceBuffer<int32_t> mx_counts, mx_offsets, mx_sorted, mx_pos;
   core::DeviceBuffer<uint16_t> mx_xs;
-  core::DeviceBuffer<uint16_t> iqr_rot;    // IQR: rotated bf16 rows, kPairs * max(hidden, moe_inter)
-  core::DeviceBuffer<float> iqr_rot_f32;   // IQR decode: rotated f32 rows, 128 * max(hidden, moe_inter)
-  core::DeviceBuffer<uint16_t> iqr_xrot;   // IQR prefill: the block's rotated rows (kRows * hidden), gathered after
+  core::DeviceBuffer<uint16_t> iqr_rot;      // IQR: rotated bf16 rows, kPairs * max(hidden, moe_inter)
+  core::DeviceBuffer<uint16_t> iqr_act_rot;  // IQR prefill: rotated silu(gate)*up rows, kPairs * moe_inter (keeps iqr_rot intact for dual complement)
+  core::DeviceBuffer<float> iqr_rot_f32;     // IQR decode: rotated f32 rows, 128 * max(hidden, moe_inter)
+  core::DeviceBuffer<uint16_t> iqr_xrot;     // IQR prefill: the block's rotated rows (kRows * hidden), gathered after
+  bool iqr_xrot_valid = false;               // true while iqr_xrot holds rot128(x[0..T)) for the current block
   void RunMoeExpertsMxfp8(LayerRt& L, const uint16_t* xr, int r, const uint16_t* sgl, int64_t gate_ld, uint16_t* blkr);
   void RunMoeExpertsIqr(LayerRt& L, const uint16_t* xr, int r, const uint16_t* sgl, int64_t gate_ld, uint16_t* blkr);
 
@@ -1212,6 +1215,7 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
   m.blk = core::DeviceBuffer<uint16_t>(static_cast<size_t>(R * m.hidden));
   m.inj = core::DeviceBuffer<uint16_t>(static_cast<size_t>(R * m.hc));
   m.hc_norm_buf = core::DeviceBuffer<uint16_t>(static_cast<size_t>(std::min<int64_t>(R, 64) * m.wide));
+  m.hc_pf_inv = core::DeviceBuffer<float>(static_cast<size_t>(R * m.hc));
   m.emb_in = core::DeviceBuffer<uint16_t>(static_cast<size_t>(R * m.hidden));
   m.iota = core::DeviceBuffer<int32_t>(static_cast<size_t>(R));
   {
@@ -1312,6 +1316,7 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     if (any_iqr) {
       const size_t wmax = static_cast<size_t>(std::max<int64_t>(m.hidden, cfg.moe_intermediate_size));
       m.iqr_rot = core::DeviceBuffer<uint16_t>(kPairs * wmax);
+      m.iqr_act_rot = core::DeviceBuffer<uint16_t>(kPairs * static_cast<size_t>(cfg.moe_intermediate_size));
       m.iqr_rot_f32 = core::DeviceBuffer<float>(128 * wmax);
       m.iqr_xrot = core::DeviceBuffer<uint16_t>(kRows * static_cast<size_t>(m.hidden));
     }
@@ -2053,18 +2058,21 @@ void Qwen4MoeStage::Impl::RunMoeExpertsIqr(LayerRt& L, const uint16_t* xr, int r
     }
     PfMark("moe.down");
   } else {
-    if (!moe_reuse_route) {  // a dual complement pass: the own pass's sort of the same ids is still there
+    if (!moe_reuse_route) {  // a dual complement pass: sort + rotated/unrotated gathers from own pass are still intact
       r4dx_inkling2_moe_sort(P(w4moe_ids.data()), r, top_k, E, P(mx_counts.data()), P(mx_offsets.data()),
                              P(mx_sorted.data()), P(mx_pos.data()), st);
-    }
-    // rotate the r rows once, then gather them (8x fewer rotations than the top_k-gathered pairs); the bf16 outlier
-    // experts read the UNROTATED gather
-    r4dx_iqr_rot128_bf16(P(xr), P(iqr_xrot.data()), r, H, st);
-    r4dx_inkling2_moe_gather_bf16(P(iqr_xrot.data()), P(mx_sorted.data()), P(iqr_rot.data()), pairs, top_k, H, H,
-                                  P(mx_offsets.data() + E), st);
-    if (q.gate_up_has_bf16) {
-      r4dx_inkling2_moe_gather_bf16(P(xr), P(mx_sorted.data()), P(mx_xs.data()), pairs, top_k, H, H,
+      // rotate the r rows once, then gather them (8x fewer rotations than the top_k-gathered pairs); the bf16 outlier
+      // experts read the UNROTATED gather. If `xr` is `x.data()` and already rotated into `iqr_xrot` by the caller's
+      // PreRotatedActivationScope, skip the redundant rot128.
+      if (!iqr_xrot_valid || xr != x.data()) {
+        r4dx_iqr_rot128_bf16(P(xr), P(iqr_xrot.data()), r, H, st);
+      }
+      r4dx_inkling2_moe_gather_bf16(P(iqr_xrot.data()), P(mx_sorted.data()), P(iqr_rot.data()), pairs, top_k, H, H,
                                     P(mx_offsets.data() + E), st);
+      if (q.gate_up_has_bf16) {
+        r4dx_inkling2_moe_gather_bf16(P(xr), P(mx_sorted.data()), P(mx_xs.data()), pairs, top_k, H, H,
+                                      P(mx_offsets.data() + E), st);
+      }
     }
     PfMark("moe.plan");
     const int64_t off = P(mx_offsets.data());
@@ -2079,14 +2087,17 @@ void Qwen4MoeStage::Impl::RunMoeExpertsIqr(LayerRt& L, const uint16_t* xr, int r
       r4dx_iqr_bf16_moe_prefill(P(mx_xs.data()), P(q.gate_up_bf16), off, P(gu), pairs, E, H, 2 * I, st);
     }
     PfMark("moe.gate_up");
-    qwen4moe::Check(kCtx, q4x_moe_silu_mul_bf16(gu, gu + I, act, pairs, I, 2 * I, 2 * I, s), "iqr moe silu_mul");
+    if (!ProfSkip("iqr_rot")) {
+      r4dx_iqr_silu_mul_rot128_bf16(P(gu), q.down_has_bf16 ? P(act) : 0, P(iqr_act_rot.data()), pairs, I, st);
+    } else {
+      qwen4moe::Check(kCtx, q4x_moe_silu_mul_bf16(gu, gu + I, act, pairs, I, 2 * I, 2 * I, s), "iqr moe silu_mul");
+    }
     PfMark("moe.silu");
-    if (!ProfSkip("iqr_rot")) r4dx_iqr_rot128_bf16(P(act), P(iqr_rot.data()), pairs, I, st);
     if (ProfSkip("iqr_main")) {
     } else if (mad) {
-      r4dx_iqrmad_moe_prefill(P(iqr_rot.data()), P(q.down_a), P(q.down_b), P(q.down_c), off, P(yp), pairs, E, I, H, st);
+      r4dx_iqrmad_moe_prefill(P(iqr_act_rot.data()), P(q.down_a), P(q.down_b), P(q.down_c), off, P(yp), pairs, E, I, H, st);
     } else {
-      r4dx_iqr_w8_moe_prefill(P(iqr_rot.data()), P(q.down_a), P(q.down_b), off, P(yp), pairs, E, I, H, st);
+      r4dx_iqr_w8_moe_prefill(P(iqr_act_rot.data()), P(q.down_a), P(q.down_b), off, P(yp), pairs, E, I, H, st);
     }
     if (q.down_has_bf16 && !ProfSkip("iqr_bf16")) {
       r4dx_iqr_bf16_moe_prefill(P(act), P(q.down_bf16), off, P(yp), pairs, E, I, H, st);
@@ -2559,9 +2570,14 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
     }
 
     // ---- mixer block ----
+    const bool pf_stats_fused = !norm_fused && c.is_prefill && L.hc_attn->CanPrefillStatsFused(T) &&
+                                L.hc_mlp->CanPrefillStatsFused(T);
+    const bool have_pf_inv = pf_stats_fused && li > li_lo && !L.ple;
     m.arena.Reset();
     if (norm_fused && li > li_lo && !L.ple) {
       L.hc_attn->PrepFromNormed(s, m.arena, m.hc_norm_buf.data(), T, m.x.data(), m.inj.data());
+    } else if (have_pf_inv) {
+      L.hc_attn->PrepWithInv(s, m.arena, m.h.data(), m.hc_pf_inv.data(), T, m.x.data(), m.inj.data());
     } else {
       L.hc_attn->Prep(s, m.arena, m.h.data(), T, m.x.data(), m.inj.data());
     }
@@ -2569,15 +2585,23 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
     m.PfMark("hc");
     m.CapBf16(L.index, "attn_mix", m.x.data(), T, m.hidden, c.first_pos);
     m.CapBf16(L.index, "attn_inject", m.inj.data(), T, m.hc, c.first_pos);
-    if (L.qsa) {
-      m.RunQsa(L, c);
-      m.PfMark("qsa");
-    } else {
-      m.RunGdn(L, c);
-      m.PfMark("gdn");
+    {
+      std::optional<PreRotatedActivationScope> rot_scope;
+      if (c.is_prefill && !m.iqr_xrot.empty() && static_cast<size_t>(T * m.hidden) <= m.iqr_xrot.size()) {
+        r4dx_iqr_rot128_bf16(reinterpret_cast<int64_t>(m.x.data()), reinterpret_cast<int64_t>(m.iqr_xrot.data()), T,
+                             m.hidden, reinterpret_cast<int64_t>(s));
+        rot_scope.emplace(m.x.data(), m.iqr_xrot.data(), T, m.hidden);
+      }
+      if (L.qsa) {
+        m.RunQsa(L, c);
+        m.PfMark("qsa");
+      } else {
+        m.RunGdn(L, c);
+        m.PfMark("gdn");
+      }
+      m.ReduceSplit(L, c, T, /*mixer=*/true);
+      m.PfMark("allreduce");
     }
-    m.ReduceSplit(L, c, T, /*mixer=*/true);
-    m.PfMark("allreduce");
     m.arena.Reset();
     m.CapBf16(L.index, "attn_out", m.blk.data(), T, m.hidden, c.first_pos);
     if (norm_fused) {
@@ -2587,6 +2611,10 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
                                                   static_cast<int>(m.hidden), L.hc_mlp->Eps(), s),
                       "hc inject and norm (attn)");
       m.PfMark("hc.norm");
+    } else if (pf_stats_fused) {
+      L.hc_attn->InjectAndStats(s, m.h.data(), m.blk.data(), m.inj.data(), T, L.hc_mlp->Eps(), m.h.data(),
+                                m.hc_pf_inv.data());
+      m.PfMark("hc");
     } else {
       L.hc_attn->Inject(s, m.h.data(), m.blk.data(), m.inj.data(), T, m.h.data());
       m.PfMark("hc");
@@ -2598,6 +2626,8 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
         (norm_fused && li + 1 < m.layers.size() && !m.layers[li + 1]->ple) ? m.layers[li + 1]->hc_attn->NormWeight()
                                                                            : nullptr;
     const float next_norm_eps = next_norm_w != nullptr ? m.layers[li + 1]->hc_attn->Eps() : 0.0f;
+    const bool next_pf_stats =
+        pf_stats_fused && li + 1 < li_hi && !m.layers[li + 1]->ple && m.layers[li + 1]->hc_attn->CanPrefillStatsFused(T);
     if (graph_mode) {
       LayerRt::VerifyGraphSlot* mvslot = try_verify_graph ? &L.verify_moe_exec[T][gdn_parity] : nullptr;
       hipGraphExec_t& mexec = try_verify_graph ? mvslot->exec : L.moe_graph_exec;
@@ -2624,6 +2654,8 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
     } else {
       if (norm_fused) {
         L.hc_mlp->PrepFromNormed(s, m.arena, m.hc_norm_buf.data(), T, m.x.data(), m.inj.data());
+      } else if (pf_stats_fused) {
+        L.hc_mlp->PrepWithInv(s, m.arena, m.h.data(), m.hc_pf_inv.data(), T, m.x.data(), m.inj.data());
       } else {
         L.hc_mlp->Prep(s, m.arena, m.h.data(), T, m.x.data(), m.inj.data());
       }
@@ -2631,9 +2663,19 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
       m.PfMark("hc");
       m.CapBf16(L.index, "mlp_mix", m.x.data(), T, m.hidden, c.first_pos);
       m.CapBf16(L.index, "mlp_inject", m.inj.data(), T, m.hc, c.first_pos);
-      m.RunMoe(L, c);
-      m.ReduceSplit(L, c, T, /*mixer=*/false);
-      m.PfMark("allreduce");
+      {
+        std::optional<PreRotatedActivationScope> rot_scope;
+        if (c.is_prefill && !m.iqr_xrot.empty() && static_cast<size_t>(T * m.hidden) <= m.iqr_xrot.size()) {
+          r4dx_iqr_rot128_bf16(reinterpret_cast<int64_t>(m.x.data()), reinterpret_cast<int64_t>(m.iqr_xrot.data()), T,
+                               m.hidden, reinterpret_cast<int64_t>(s));
+          rot_scope.emplace(m.x.data(), m.iqr_xrot.data(), T, m.hidden);
+          m.iqr_xrot_valid = true;
+        }
+        m.RunMoe(L, c);
+        m.ReduceSplit(L, c, T, /*mixer=*/false);
+        m.iqr_xrot_valid = false;
+        m.PfMark("allreduce");
+      }
       m.arena.Reset();
       m.CapBf16(L.index, "moe_out", m.blk.data(), T, m.hidden, c.first_pos);
       if (next_norm_w != nullptr) {
@@ -2643,6 +2685,10 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
                                                     static_cast<int>(m.hidden), next_norm_eps, s),
                         "hc inject and norm (mlp)");
         m.PfMark("hc.norm");
+      } else if (next_pf_stats) {
+        L.hc_mlp->InjectAndStats(s, m.h.data(), m.blk.data(), m.inj.data(), T, m.layers[li + 1]->hc_attn->Eps(),
+                                 m.h.data(), m.hc_pf_inv.data());
+        m.PfMark("hc");
       } else {
         L.hc_mlp->Inject(s, m.h.data(), m.blk.data(), m.inj.data(), T, m.h.data());
         m.PfMark("hc");

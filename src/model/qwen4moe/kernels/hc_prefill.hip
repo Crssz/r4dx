@@ -427,6 +427,35 @@ __global__ void InjectKernel(const unsigned short* h, const unsigned short* __re
   *reinterpret_cast<uint4*>(h_out + r * kWide + c) = make_uint4(o[0], o[1], o[2], o[3]);
 }
 
+template <int kHidden>
+__global__ __launch_bounds__(dev::kBlock) void InjectStatsKernel(const unsigned short* h,
+                                                                 const unsigned short* __restrict__ bo,
+                                                                 const unsigned short* __restrict__ inj,
+                                                                 unsigned short* h_out, float* __restrict__ inv_out,
+                                                                 float eps) {
+  __shared__ float scratch[dev::kBlockWaves];
+  const int64_t row = blockIdx.x;
+  const int g = blockIdx.y;
+  const int64_t h_base = (row * kHc + g) * kHidden;
+  const int64_t b_base = row * kHidden;
+  const float iv = Bf16ToFloat(inj[row * kHc + g]);
+  float ss = 0.0f;
+#pragma unroll
+  for (int j = 0; j < kMaxPerThread; ++j) {
+    const int d = threadIdx.x + j * dev::kBlock;
+    if (d < kHidden) {
+      const float hv = Bf16ToFloat(h[h_base + d]);
+      const float bv = Bf16ToFloat(bo[b_base + d]);
+      const unsigned short out_bits = FloatToBf16(hv + Rb(bv * iv));
+      h_out[h_base + d] = out_bits;
+      const float v = Bf16ToFloat(out_bits);
+      ss += v * v;
+    }
+  }
+  const float total = dev::BlockSum(ss, scratch);
+  if (threadIdx.x == 0) inv_out[row * kHc + g] = 1.0f / sqrtf(total / static_cast<float>(kHidden) + eps);
+}
+
 }  // namespace
 
 extern "C" int q4x_hc_pf_supported(int hc, int hidden, int lowrank) {
@@ -518,6 +547,26 @@ extern "C" int q4x_hc_pf_inject(const void* h, const void* block_out, const void
     hipLaunchKernelGGL(InjectKernel<2048>, grid, dim3(256), 0, static_cast<hipStream_t>(stream),
                        static_cast<const unsigned short*>(h), static_cast<const unsigned short*>(block_out),
                        static_cast<const unsigned short*>(inj), static_cast<unsigned short*>(h_out), chunks);
+  }
+  return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int q4x_hc_pf_inject_stats(const void* h, const void* block_out, const void* inj, void* h_out, void* inv_out,
+                                      int64_t rows, float eps, int hidden, void* stream) {
+  if (rows <= 0) return 0;
+  const dim3 grid(static_cast<unsigned>(rows), kHc);
+  if (hidden == 2560) {
+    hipLaunchKernelGGL(InjectStatsKernel<2560>, grid, dim3(dev::kBlock), 0, static_cast<hipStream_t>(stream),
+                       static_cast<const unsigned short*>(h), static_cast<const unsigned short*>(block_out),
+                       static_cast<const unsigned short*>(inj), static_cast<unsigned short*>(h_out),
+                       static_cast<float*>(inv_out), eps);
+  } else if (hidden == 2048) {
+    hipLaunchKernelGGL(InjectStatsKernel<2048>, grid, dim3(dev::kBlock), 0, static_cast<hipStream_t>(stream),
+                       static_cast<const unsigned short*>(h), static_cast<const unsigned short*>(block_out),
+                       static_cast<const unsigned short*>(inj), static_cast<unsigned short*>(h_out),
+                       static_cast<float*>(inv_out), eps);
+  } else {
+    return hipErrorInvalidValue;
   }
   return static_cast<int>(hipGetLastError());
 }

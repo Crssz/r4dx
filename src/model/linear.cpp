@@ -991,6 +991,28 @@ static void ApplyLinearUnrotated(hipStream_t stream, core::Arena& arena, const Q
                                  uint16_t* y, int64_t M, const PreQuantizedActivation* pre,
                                  bool temporal_weight_loads);
 
+namespace {
+struct PreRotatedEntry {
+  const uint16_t* src = nullptr;
+  const uint16_t* rot = nullptr;
+  int64_t M = 0;
+  int64_t K = 0;
+};
+thread_local const PreRotatedEntry* g_pre_rotated = nullptr;
+}  // namespace
+
+PreRotatedActivationScope::PreRotatedActivationScope(const uint16_t* src, const uint16_t* rot, int64_t M, int64_t K) {
+  auto* e = new PreRotatedEntry{src, rot, M, K};
+  prev_ = g_pre_rotated;
+  g_pre_rotated = e;
+}
+
+PreRotatedActivationScope::~PreRotatedActivationScope() {
+  const PreRotatedEntry* cur = g_pre_rotated;
+  g_pre_rotated = static_cast<const PreRotatedEntry*>(prev_);
+  delete cur;
+}
+
 void ApplyLinear(hipStream_t stream, core::Arena& arena, const QuantLinear& w, const uint16_t* x,
                   uint16_t* y, int64_t M, const PreQuantizedActivation* pre,
                   bool temporal_weight_loads) {
@@ -1004,6 +1026,20 @@ void ApplyLinear(hipStream_t stream, core::Arena& arena, const QuantLinear& w, c
     throw std::runtime_error("r4dx::model::ApplyLinear: a rot128 linear cannot take a PreQuantizedActivation");
   }
   if (w.K % 128 != 0) throw std::runtime_error("r4dx::model::ApplyLinear: rot128 linear with K % 128 != 0");
+  // Fast path (P3): reuse caller's pre-rotated activation if `x` is a row slice of it.
+  if (const PreRotatedEntry* e = g_pre_rotated; e != nullptr && e->src != nullptr && e->rot != nullptr && e->K == w.K &&
+                                                x >= e->src && x + M * w.K <= e->src + e->M * e->K &&
+                                                (x - e->src) % w.K == 0) {
+    const uint16_t* xr = e->rot + (x - e->src);
+    if (w.layout == Layout::kW8a16 && w.w8a16_group == 128 && M > 64 && w.N % 16 == 0) {
+      r4dx_iqr_w8_gemm(reinterpret_cast<int64_t>(xr), reinterpret_cast<int64_t>(w.w8_wq.data()),
+                       reinterpret_cast<int64_t>(w.w8_ws.data()), reinterpret_cast<int64_t>(y), static_cast<int>(M),
+                       static_cast<int>(w.K), static_cast<int>(w.N), reinterpret_cast<int64_t>(stream));
+    } else {
+      ApplyLinearUnrotated(stream, arena, w, xr, y, M, nullptr, temporal_weight_loads);
+    }
+    return;
+  }
   constexpr int64_t kRotChunk = 2048;
   for (int64_t m0 = 0; m0 < M; m0 += kRotChunk) {
     const int64_t m = std::min(kRotChunk, M - m0);

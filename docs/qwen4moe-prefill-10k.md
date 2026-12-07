@@ -118,3 +118,33 @@ Findings:
   But its decode is 87-88 tok/s against TP2's 124-126: one GPU works per token, the other waits.
 - Pipeline stages are slightly unbalanced (profile: 1535 vs 1377 ms for layers 0-19 / 20-39), and QSA attention is 16-19% of
   each stage (no head split in this mode).
+
+## 8. P1–P3 lossless kernel results (2026-12-07, hybrid mode `R4DX_Q4_HYBRID=auto`)
+
+Every change below is bit-exact (`test_iqr_gemm` ALL OK; 256-token greedy outputs byte-identical to TP2):
+
+- **P1 (HC prefill)**: `q4x_hc_pf_inject_stats` (`src/model/qwen4moe/kernels/hc_prefill.hip`) fuses `Inject` with the next block's
+  `Stats` (`HyperConn::InjectAndStats` -> `PrepWithInv`), skipping the 16 KB/row residual re-read and launch for `hc.norm` between
+  sub-blocks.
+- **P2 (MoE glue)**:
+  - `r4dx_iqr_silu_mul_rot128_bf16` (`src/kernels/src/iqr_gemm.hip`) fuses `silu(gate) * up` with the `down` input `rot128` and
+    skips writing unrotated `act` on the 32 layers without bf16 outlier experts.
+  - Separate `iqr_act_rot` buffer keeps `iqr_rot`, `iqr_xrot`, and `mx_xs` intact across the hybrid dual-shard complement pass,
+    skipping the complement pass's `moe_sort`, `rot128`, and gathers.
+  - Vectorized `CombineRowsVec8Kernel` (`src/model/qwen4moe/kernels/moe_w4a16_grouped.hip`, 8 bf16/thread, 1 block/row at H=2048).
+- **P3 (trunk + QSA projections)**:
+  - 128-row M tiles (`kTM = 128`, `kSub = 8`) in `r4dx_iqr_w8_gemm` for `M >= 128` (2x int8 weight + unpack reuse).
+  - `PreRotatedActivationScope` (`src/model/linear.h`, `linear.cpp`, `qwen4moe_stage.cpp`) rotates `m.x` once per mixer block
+    (shared across GDN `qkv`/`z` and QSA `qg`/`k`/`v`, own + complement) and once per MoE block (shared across `shared_gate_up`
+    and routed `gate_up`).
+
+Measured (`--tp 2`, `R4DX_Q4_HYBRID=auto`, `--max-tokens 256`, greedy, bit-identical to TP2):
+
+| run | TP2 baseline | hybrid sweep (before P1–P3) | hybrid after P1–P3 | delta vs sweep / TP2 | decode |
+|---|---|---|---|---|---|
+| `iq4r` 16k (split 20) | 6168 (2.66 s) | 6978 (2.35 s) | **7374** (2.22 s) | +5.7% / +19.6% | 120 |
+| `iq4r` 32k (split 20) | 6049 (5.42 s) | 7141 (4.59 s) | **7630** (4.30 s) | +6.8% / +26.1% | 126 |
+| `iq8r` 32k (auto split 22) | 6698 (4.89 s) | 7440 (4.41 s) | **8131** (4.03 s) | +9.3% / +21.4% | 126 |
+
+Next in the plan: **P5** (lossless `iq4r` trellis decoded-unit reuse across tiles) and/or **P4** (lossy opt-in int8 activations with
+RDNA4 `iu8` WMMA, pending approval + KL gate).

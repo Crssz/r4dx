@@ -33,6 +33,12 @@ extern "C" {
 void r4dx_iqr_rot128_bf16(int64_t x_bf16, int64_t y_bf16, int64_t M, int64_t K, int64_t stream);
 void r4dx_iqr_rot128_f32(int64_t x_bf16, int64_t y_f32, int64_t M, int64_t K, int64_t stream);
 
+// Fused silu(gate) * up + rot128 on gu[M, 2 * I] bf16 -> rot_out[M, I] bf16 (and optional unrotated act_out[M, I] bf16
+// when act_out != 0, e.g. for bf16 outlier experts). Bit-identical to q4x_moe_silu_mul_bf16 + r4dx_iqr_rot128_bf16.
+// Requires I % 128 == 0.
+void r4dx_iqr_silu_mul_rot128_bf16(int64_t gu_bf16, int64_t act_out_bf16, int64_t rot_out_bf16, int64_t M, int64_t I,
+                                   int64_t stream);
+
 // One dense iqrmad GEMV row block (tests, and an M = 1 dense call): C[1, N] bf16 = a_f32[1, K] @ W^T.
 void r4dx_iqrmad_gemv(int64_t a_f32, int64_t codes, int64_t rs, int64_t cf, int64_t c_bf16, int K, int N,
                       int64_t stream);

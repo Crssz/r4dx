@@ -94,6 +94,61 @@ void LaunchRot(int64_t x, int64_t y, int64_t M, int64_t K, int64_t stream, const
   CheckLaunch(who);
 }
 
+__global__ __launch_bounds__(256) void silu_mul_rot128_kernel(const unsigned short* __restrict__ gu,
+                                                              unsigned short* __restrict__ act_out,
+                                                              unsigned short* __restrict__ rot_out, int64_t items,
+                                                              int64_t I) {
+  const int lane = threadIdx.x % kWave;
+  const int64_t item = (int64_t)blockIdx.x * (blockDim.x / kWave) + threadIdx.x / kWave;
+  if (item >= items) return;
+  const int64_t nb = I / 128;
+  const int64_t m = item / nb, b = item % nb;
+  const int64_t gu_base = m * (2 * I) + b * 128 + 4 * lane;
+  const int64_t out_base = m * I + b * 128 + 4 * lane;
+  const uint2 g_raw = *reinterpret_cast<const uint2*>(gu + gu_base);
+  const uint2 u_raw = *reinterpret_cast<const uint2*>(gu + gu_base + I);
+  const float g[4] = {__uint_as_float(g_raw.x << 16), __uint_as_float(g_raw.x & 0xffff0000u),
+                      __uint_as_float(g_raw.y << 16), __uint_as_float(g_raw.y & 0xffff0000u)};
+  const float u[4] = {__uint_as_float(u_raw.x << 16), __uint_as_float(u_raw.x & 0xffff0000u),
+                      __uint_as_float(u_raw.y << 16), __uint_as_float(u_raw.y & 0xffff0000u)};
+  unsigned short a_bits[4];
+  float v[4];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const float s = g[q] / (1.0f + expf(-g[q]));
+    const float s_bf = __uint_as_float(static_cast<unsigned>(f2bf_rne(s)) << 16);
+    a_bits[q] = f2bf_rne(s_bf * u[q]);
+    v[q] = __uint_as_float(static_cast<unsigned>(a_bits[q]) << 16);
+  }
+  if (act_out != nullptr) {
+    uint2 a_out;
+    a_out.x = static_cast<unsigned>(a_bits[0]) | (static_cast<unsigned>(a_bits[1]) << 16);
+    a_out.y = static_cast<unsigned>(a_bits[2]) | (static_cast<unsigned>(a_bits[3]) << 16);
+    *reinterpret_cast<uint2*>(act_out + out_base) = a_out;
+  }
+  {  // h = 1
+    const float a0 = v[0], b0 = v[1], a1 = v[2], b1 = v[3];
+    v[0] = a0 + b0; v[1] = a0 - b0; v[2] = a1 + b1; v[3] = a1 - b1;
+  }
+  {  // h = 2
+    const float a0 = v[0], a1 = v[1], b0 = v[2], b1 = v[3];
+    v[0] = a0 + b0; v[1] = a1 + b1; v[2] = a0 - b0; v[3] = a1 - b1;
+  }
+#pragma unroll
+  for (int s = 1; s <= 16; s <<= 1) {
+    const bool upper = (lane & s) != 0;
+#pragma unroll
+    for (int q = 0; q < 4; q++) {
+      const float o = __shfl_xor(v[q], s, kWave);
+      v[q] = upper ? (o - v[q]) : (v[q] + o);
+    }
+  }
+  uint2 r_out;
+  r_out.x = static_cast<unsigned>(f2bf_rne(v[0])) | (static_cast<unsigned>(f2bf_rne(v[1])) << 16);
+  r_out.y = static_cast<unsigned>(f2bf_rne(v[2])) | (static_cast<unsigned>(f2bf_rne(v[3])) << 16);
+  *reinterpret_cast<uint2*>(rot_out + out_base) = r_out;
+}
+
 // ---- iqrmad value ---------------------------------------------------------------------------------------------------
 __device__ __forceinline__ unsigned mad_bytesum(unsigned st) {
   const unsigned h = (st * kMadA + kMadB) & 0x3F3F3F3Fu;  // st < 2^16: the low 32 bits of the 24x24 product
@@ -377,20 +432,20 @@ __global__ __launch_bounds__(256) void iqr_moe_prefill_kernel(const unsigned sho
 // of A), and the (row, 128-K group) f16 scale x 2^-12 folds each group's sum per lane (lane = row in D).
 // kDense: one weight (wq_ptrs / ws_ptrs ARE the wq / ws pointers), rows 64 blockIdx.y .. of A[n_pairs = M, K], any
 // N % 16 (a wave past N returns). Otherwise the grouped form over expert-sorted rows.
-template <bool kDense>
+template <bool kDense, int kTM = kPfTM>
 __global__ __launch_bounds__(256) void iqrw8_moe_prefill_kernel(const unsigned short* __restrict__ A,
                                                                 const uint64_t* __restrict__ wq_ptrs,
                                                                 const uint64_t* __restrict__ ws_ptrs,
                                                                 const int32_t* __restrict__ offsets,
                                                                 unsigned short* __restrict__ C, int n_pairs,
                                                                 int n_experts, int K, int N) {
-  constexpr int kSub = kPfTM / 16;
+  constexpr int kSub = kTM / 16;
   int e = 0, row_start = 0, m_rows = 0;
   const unsigned char* wq;
   const _Float16* ws;
   if constexpr (kDense) {
-    row_start = (int)blockIdx.y * kPfTM;
-    m_rows = n_pairs - row_start < kPfTM ? n_pairs - row_start : kPfTM;
+    row_start = (int)blockIdx.y * kTM;
+    m_rows = n_pairs - row_start < kTM ? n_pairs - row_start : kTM;
     wq = reinterpret_cast<const unsigned char*>(wq_ptrs);
     ws = reinterpret_cast<const _Float16*>(ws_ptrs);
   } else {
@@ -542,10 +597,30 @@ void r4dx_iqr_w8_gemm(int64_t a_bf16, int64_t wq, int64_t ws, int64_t c_bf16, in
   const char* who = "r4dx_iqr_w8_gemm";
   if (M < 1 || K < 128 || K % 128 != 0 || N < 16 || N % 16 != 0) Fail(who, "need M >= 1, K % 128 == 0, N % 16 == 0");
   if (!a_bf16 || !wq || !ws || !c_bf16) Fail(who, "null pointer");
-  dim3 grid((N + 127) / 128, (M + kPfTM - 1) / kPfTM), block(256);
-  hipLaunchKernelGGL(iqrw8_moe_prefill_kernel<true>, grid, block, 0, (hipStream_t)stream, (const unsigned short*)a_bf16,
-                     (const uint64_t*)wq, (const uint64_t*)ws, (const int32_t*)nullptr, (unsigned short*)c_bf16, M, 1,
-                     K, N);
+  if (M >= 128) {
+    dim3 grid((N + 127) / 128, (M + 127) / 128), block(256);
+    hipLaunchKernelGGL((iqrw8_moe_prefill_kernel<true, 128>), grid, block, 0, (hipStream_t)stream,
+                       (const unsigned short*)a_bf16, (const uint64_t*)wq, (const uint64_t*)ws,
+                       (const int32_t*)nullptr, (unsigned short*)c_bf16, M, 1, K, N);
+  } else {
+    dim3 grid((N + 127) / 128, (M + kPfTM - 1) / kPfTM), block(256);
+    hipLaunchKernelGGL((iqrw8_moe_prefill_kernel<true, kPfTM>), grid, block, 0, (hipStream_t)stream,
+                       (const unsigned short*)a_bf16, (const uint64_t*)wq, (const uint64_t*)ws,
+                       (const int32_t*)nullptr, (unsigned short*)c_bf16, M, 1, K, N);
+  }
+  CheckLaunch(who);
+}
+
+void r4dx_iqr_silu_mul_rot128_bf16(int64_t gu, int64_t act_out, int64_t rot_out, int64_t M, int64_t I, int64_t stream) {
+  constexpr const char* who = "r4dx_iqr_silu_mul_rot128_bf16";
+  if (M < 0 || I <= 0 || I % 128 != 0) Fail(who, "need I % 128 == 0 and M >= 0");
+  if (M == 0) return;
+  if (!gu || !rot_out) Fail(who, "null pointer");
+  const int64_t items = M * (I / 128);
+  const int per_block = 8;
+  dim3 grid((unsigned)((items + per_block - 1) / per_block)), block(per_block * kWave);
+  hipLaunchKernelGGL(silu_mul_rot128_kernel, grid, block, 0, (hipStream_t)stream, (const unsigned short*)gu,
+                     (unsigned short*)act_out, (unsigned short*)rot_out, items, I);
   CheckLaunch(who);
 }
 

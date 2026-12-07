@@ -294,6 +294,47 @@ __global__ __launch_bounds__(dev::kBlock) void CombineRowsKernel(
   out_bf16[static_cast<size_t>(r) * static_cast<size_t>(hidden) + d] = FloatToBf16(acc);
 }
 
+// 16-byte vectorized combine (8 bf16/thread): for hidden = 2048 this is one 256-thread block per row,
+// reading pos_of_src / weights / shared_gate_logit once uniformly per row. Bit-identical to CombineRowsKernel.
+__global__ __launch_bounds__(dev::kBlock) void CombineRowsVec8Kernel(
+    const uint16_t* __restrict__ yp_bf16, const int32_t* __restrict__ pos_of_src, const float* __restrict__ weights,
+    const uint16_t* __restrict__ shared_y, const uint16_t* __restrict__ shared_gate_logit,
+    uint16_t* __restrict__ out_bf16, int top_k, int hidden, int64_t gate_ld) {
+  const int r = blockIdx.x;
+  const int d8 = (blockIdx.y * blockDim.x + threadIdx.x) * 8;
+  if (d8 >= hidden) return;
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  for (int j = 0; j < top_k; ++j) {
+    const int src = r * top_k + j;
+    const int p = (pos_of_src != nullptr) ? pos_of_src[src] : src;
+    const float w = weights[src];
+    const uint4 v = *reinterpret_cast<const uint4*>(yp_bf16 + static_cast<size_t>(p) * static_cast<size_t>(hidden) + d8);
+    const unsigned uw[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      acc[2 * q] += __uint_as_float(uw[q] << 16) * w;
+      acc[2 * q + 1] += __uint_as_float(uw[q] & 0xffff0000u) * w;
+    }
+  }
+  if (shared_y != nullptr) {
+    const float gate = Rb(dev::Sigmoid(Bf16ToFloat(shared_gate_logit[r * gate_ld])));
+    const uint4 sv = *reinterpret_cast<const uint4*>(shared_y + static_cast<size_t>(r) * static_cast<size_t>(hidden) + d8);
+    const unsigned sw[4] = {sv.x, sv.y, sv.z, sv.w};
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      acc[2 * q] += Rb(gate * __uint_as_float(sw[q] << 16));
+      acc[2 * q + 1] += Rb(gate * __uint_as_float(sw[q] & 0xffff0000u));
+    }
+  }
+  unsigned o[4];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    o[q] = static_cast<unsigned>(FloatToBf16(acc[2 * q])) | (static_cast<unsigned>(FloatToBf16(acc[2 * q + 1])) << 16);
+  }
+  *reinterpret_cast<uint4*>(out_bf16 + static_cast<size_t>(r) * static_cast<size_t>(hidden) + d8) =
+      make_uint4(o[0], o[1], o[2], o[3]);
+}
+
 int PickSplitK(int group, int K) {
   const int kdiv = (group > kW4Kpb) ? group : kW4Kpb;
   int sk = (K % (4 * kdiv) == 0) ? 4 : (K % (2 * kdiv) == 0) ? 2 : 1;
@@ -394,10 +435,17 @@ hipError_t GroupedW4a16CombineRows(const uint16_t* yp_bf16, const int32_t* pos_o
                                    int64_t gate_ld) {
   if (rows <= 0) return hipSuccess;
   if ((shared_y == nullptr) != (shared_gate_logit == nullptr)) return hipErrorInvalidValue;
-  const unsigned chunks = static_cast<unsigned>((hidden + dev::kBlock - 1) / dev::kBlock);
-  hipLaunchKernelGGL(CombineRowsKernel, dim3(static_cast<unsigned>(rows), chunks), dim3(dev::kBlock), 0,
-                     static_cast<hipStream_t>(stream), yp_bf16, pos_of_src, weights, shared_y, shared_gate_logit,
-                     out_bf16, top_k, hidden, gate_ld);
+  if (hidden % 8 == 0) {
+    const unsigned chunks = static_cast<unsigned>((hidden / 8 + dev::kBlock - 1) / dev::kBlock);
+    hipLaunchKernelGGL(CombineRowsVec8Kernel, dim3(static_cast<unsigned>(rows), chunks), dim3(dev::kBlock), 0,
+                       static_cast<hipStream_t>(stream), yp_bf16, pos_of_src, weights, shared_y, shared_gate_logit,
+                       out_bf16, top_k, hidden, gate_ld);
+  } else {
+    const unsigned chunks = static_cast<unsigned>((hidden + dev::kBlock - 1) / dev::kBlock);
+    hipLaunchKernelGGL(CombineRowsKernel, dim3(static_cast<unsigned>(rows), chunks), dim3(dev::kBlock), 0,
+                       static_cast<hipStream_t>(stream), yp_bf16, pos_of_src, weights, shared_y, shared_gate_logit,
+                       out_bf16, top_k, hidden, gate_ld);
+  }
   return hipGetLastError();
 }
 

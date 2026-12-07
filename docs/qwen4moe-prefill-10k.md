@@ -148,3 +148,21 @@ Measured (`--tp 2`, `R4DX_Q4_HYBRID=auto`, `--max-tokens 256`, greedy, bit-ident
 
 Next in the plan: **P5** (lossless `iq4r` trellis decoded-unit reuse across tiles) and/or **P4** (lossy opt-in int8 activations with
 RDNA4 `iu8` WMMA, pending approval + KL gate).
+
+## 9. P5 and P4 results (2026-12-07)
+
+- **P5 (`iq4r` trellis decode)**:
+  - **128-row / single-block-per-expert** (`grid(N/128, n_experts)`, `kTM = 128`): **regressed** (`iq4r` 32k dropped from 7630 to
+    6919 tok/s, -9%) due to higher VGPR pressure (8 accumulator tiles) and hot-expert serialization across CUs; at chunk=1024 the
+    average expert only has ~32 rows (< 64), so most experts already run in a single tile. Reverted.
+  - **Coalesced register-carried `prev` decode** (kept in `src/kernels/src/iqr_gemm.hip`, keeping `kPfTM = 64` + `ResolveTile`):
+    cuts trellis unit global loads from 16 to 9 per thread; bit-identical (`test_iqr_gemm` ALL OK), `iq4r` 32k hybrid **7651 tok/s**
+    (4.28 s vs 4.30 s).
+- **P4 (lossy per-(row, 128-K) int8 activations with RDNA4 `v_wmma_i32_16x16x16_iu8`, tested and reverted)**:
+  - Implemented fused `rot128_i8` / `silu_mul_rot128_i8` + `iqrw8_i8_prefill_kernel` using `w ^ 0x80808080u` directly on the
+    existing w8a16 packed weights (`rel_rms = 0.70%` vs bf16 in `TestDenseW8I8`, coherent greedy code output).
+  - Measured at 32k hybrid: `iq8r` **8098 tok/s** vs lossless bf16 **8131 tok/s** (-0.4%); `iq4r` **7448 tok/s** vs **7651 tok/s**.
+  - **Why**: at chunk=1024, routed experts average ~32 rows/expert (64 FLOP/byte) and dense 128-row tiles are ~256 FLOP/byte — both
+    sit below RDNA4's bf16 ridge point (~312 FLOP/byte), so `iq8r` GEMMs are VRAM-bandwidth bound on weight reads rather than
+    WMMA-compute bound, and the per-128 activation scale loads offset the faster `iu8` WMMA issue rate. Reverted to keep the
+    runtime 100% lossless.

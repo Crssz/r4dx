@@ -365,17 +365,19 @@ __global__ __launch_bounds__(256) void iqr_moe_prefill_kernel(const unsigned sho
       }
     } else {
       const unsigned* unit = reinterpret_cast<const unsigned*>(codes_ptrs[e]) + ((size_t)run * nkb + kb) * 2048;
+      const int col = tid & 127;
+      const int ch0 = (tid >> 7) * 8;
+      unsigned prev = unit[(((ch0 + 15) & 15) << 7) | col];
 #pragma unroll
-      for (int r = 0; r < 8; r++) {
-        const int wi = tid + 256 * r;  // word index in the unit: (chunk, lane, col) = (wi / 128, (wi / 4) % 32, wi % 4)
-        const int ch = wi >> 7, col = wi & 127;
-        const unsigned cur = unit[wi];
-        const unsigned prev = unit[(((ch + 15) & 15) << 7) | col];
+      for (int c = 0; c < 8; c++) {
+        const int ch = ch0 + c;
+        const unsigned cur = unit[(ch << 7) | col];
 #pragma unroll
         for (int i = 0; i < 8; i++) {
           const _Float16 v = (_Float16)((int)mad_bytesum(mad_state(prev, cur, i)) - 126);
           wt[(ch * 8 + i) * kPfLd + col] = __builtin_bit_cast(unsigned short, v);
         }
+        prev = cur;
       }
     }
     __syncthreads();

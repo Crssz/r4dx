@@ -25,8 +25,12 @@
 #include "r4dx/core/pinned_buffer.hpp"
 #include "r4dx/core/stream.hpp"
 #include "r4dx/kernels/inkling2_kernels.h"
+#include "r4dx/kernels/iqr_gemm.h"
+#include "r4dx/kernels/lfm2_kernels.h"
+#include "r4dx/kernels/w8a16_gemm.h"
 #include "r4dx/kernels/kernels.h"
 #include "r4dx/kernels/mxfp8_gemm.h"
+#include "r4dx/kernels/tp_kernels.h"
 #include "r4dx/model/attention/paged_kv_cache.hpp"
 #include "r4dx/model/qwen4moe/common.h"
 #include "r4dx/model/qwen4moe/fuse_flags.h"
@@ -88,7 +92,7 @@ bool GroupedMxfp8Supported(const Qwen4MoeConfig& cfg, const Qwen4MoeMoeMxfp8Poin
          cfg.num_experts_per_tok <= 16 && cfg.num_experts >= 1 && cfg.num_experts <= 256;
 }
 
-// R4DX_Q4_PROF_SKIP=<comma list of hc,gdn,qsa,moe,experts,ar,head>: PROFILING ONLY (the output is garbage). The named blocks
+// R4DX_Q4_PROF_SKIP=<comma list of hc,gdn,qsa,moe,experts,ar,head; IQR prefill: iqr_rot,iqr_main,iqr_bf16>: PROFILING ONLY (the output is garbage). The named blocks
 // are not run, so the decode step's drop in wall time is their cost on the real (TP2) pipeline. Off when unset.
 bool ProfSkip(const char* key) {
   static const std::string list = [] {
@@ -203,6 +207,7 @@ struct LayerRt {
   bool grouped = false;                       // decode MoE takes the grouped trellis path (GroupedDecodeSupported)
   bool grouped_w4a16 = false;                 // decode & verify MoE takes the grouped w4a16 path (GroupedW4a16Supported)
   bool grouped_mx = false;  // with grouped_w4a16: the experts are MXFP8 (GroupedMxfp8Supported, docs/qwen4moe-fp8.md)
+  bool grouped_iqr = false;  // with grouped_w4a16: IQR experts (iqrmad / rotated w8a16 + bf16 outliers), docs/qwen4moe-iqr.md
   // The router, shared gate_proj, shared up_proj and shared_gate weights stacked along N ([E | si | si | 16] rows, the last
   // block zero-padded): one GEMM over the same x for multi-row chunks (OPT-IN, R4DX_Q4_MOE_CAT=1: the wider GEMM picks other split-K / tiles, so it is NOT bit-exact; 32k KL 9e-3 vs the baseline, gate 1e-3). Empty (N == 0) = off.
   QuantLinear moe_cat;
@@ -395,7 +400,11 @@ struct Qwen4MoeStage::Impl {
   // MXFP8 experts (docs/qwen4moe-fp8.md): the expert sort + gathered rows of the grouped prefill GEMM.
   core::DeviceBuffer<int32_t> mx_counts, mx_offsets, mx_sorted, mx_pos;
   core::DeviceBuffer<uint16_t> mx_xs;
+  core::DeviceBuffer<uint16_t> iqr_rot;    // IQR: rotated bf16 rows, kPairs * max(hidden, moe_inter)
+  core::DeviceBuffer<float> iqr_rot_f32;   // IQR decode: rotated f32 rows, 128 * max(hidden, moe_inter)
+  core::DeviceBuffer<uint16_t> iqr_xrot;   // IQR prefill: the block's rotated rows (kRows * hidden), gathered after
   void RunMoeExpertsMxfp8(LayerRt& L, const uint16_t* xr, int r, const uint16_t* sgl, int64_t gate_ld, uint16_t* blkr);
+  void RunMoeExpertsIqr(LayerRt& L, const uint16_t* xr, int r, const uint16_t* sgl, int64_t gate_ld, uint16_t* blkr);
 
   void RunMoeGroupedDecode(LayerRt& L);
   void RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t row0 = 0);
@@ -660,7 +669,7 @@ struct Qwen4MoeStage::Impl {
   void RunGdn(LayerRt& L, const Qwen4MoeChunk& c);
   // `row0`: the rows [row0, row0 + T) of x / blk (RunQsa's pieces of a long chunk); 0 for the MTP layer.
   void RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, const int32_t* pos_dev, const int32_t* rope_dev, bool run_o_proj,
-                int64_t row0 = 0);
+                int64_t row0 = 0, uint16_t* out_base = nullptr, const qwen4moe::QsaLayerCore* sel_from = nullptr);
   // The chunk's rope rows on the device, int32 [rows][3] right after its positions (RunLayers uploads both in one copy).
   const int32_t* rope_dev = nullptr;
   // Fills host [n] positions + [n][3] rope rows at dst (rope3: host axis-major [3][n] or null = base + t on every axis).
@@ -687,6 +696,33 @@ struct Qwen4MoeStage::Impl {
   // --tp 2: sums blk [rows, hidden] over the ranks in place (bf16 RNE of the two fp32-added partials).
   void AllReduceBlock(int64_t rows) {
     if (comm != nullptr && !ProfSkip("ar")) comm->AllReduceSumBf16Rows(blk.data(), rows, hidden, stream.get());
+  }
+
+  // ---- hybrid prefill (docs/qwen4moe-hybrid.md) ----
+  std::vector<Qwen4MoeLayerRefs> comp_refs;           // their weights (LayerRt::moe_refs points in here)
+  std::vector<std::unique_ptr<LayerRt>> comp_layers;  // the other rank's shards of layers [comp_first, comp_end)
+  int64_t comp_first = 0, comp_end = 0;
+  core::DeviceBuffer<uint16_t> blk_peer;  // [max_rows, hidden]: this rank's partial while the complement's runs
+  bool dual_active = false;               // inside a dual chunk
+  // The complement pass reuses what the own pass computed from replicated weights and identical inputs (bit-identical):
+  // the QSA selection (RunQsa runs the shards piece by piece) and the MoE routing (top-k ids / weights, shared-gate logit,
+  // the IQR expert sort). R4DX_Q4_HYBRID_REUSE=0 recomputes both (A/B).
+  const bool reuse_off = [] { const char* e = std::getenv("R4DX_Q4_HYBRID_REUSE"); return e != nullptr && e[0] == '0'; }();
+  const bool qsa_dual_off = reuse_off;
+  bool qsa_dual_done = false;  // RunQsa already ran the complement's shard into blk_peer
+  bool moe_reuse_route = false;  // RunMoeGroupedW4a16: the routing of the own pass is still in the w4moe_* / mx_* buffers
+  LayerRt& Comp(int64_t layer) {
+    if (layer < comp_first || layer >= comp_end) Fail("layer " + std::to_string(layer) + " has no complement shard");
+    return *comp_layers[static_cast<size_t>(layer - comp_first)];
+  }
+  // A split section's partial is in blk: in a dual chunk, run the complement's shard of the same section and add the two
+  // partials (r4dx_tp_add_bf16: the all-reduce's own add, bf16(f32(a) + f32(b)), so the sum matches --tp 2 bit for bit);
+  // otherwise the all-reduce.
+  void ReduceSplit(LayerRt& L, const Qwen4MoeChunk& c, int64_t rows, bool mixer);
+  LayerRt& StateLayer(int64_t layer, bool complement) {
+    if (complement) return Comp(layer);
+    if (layer < first || layer >= end) Fail("layer " + std::to_string(layer) + " is outside this stage");
+    return *layers[static_cast<size_t>(layer - first)];
   }
   // --tp 2: gathers the full fp32 logits row from the ranks' vocab slices (collective).
   std::vector<float> GatherVocabRow() {
@@ -862,7 +898,7 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
   const int64_t kv_width = cfg.num_key_value_heads * cfg.head_dim;
   const int64_t idx_width = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
 
-  auto build_layer = [&](const Qwen4MoeLayerRefs& r, bool is_mtp) -> std::unique_ptr<LayerRt> {
+  auto build_layer = [&](const Qwen4MoeLayerRefs& r, bool is_mtp, bool is_comp = false) -> std::unique_ptr<LayerRt> {
     auto L = std::make_unique<LayerRt>();
     L->index = r.index;
     L->qsa = r.qsa;
@@ -961,6 +997,10 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
       L->grouped_w4a16 = true;  // the same router / shared expert / chunking path, MXFP8 expert GEMMs
       L->grouped_mx = true;
     }
+    if (!L->grouped && !L->grouped_w4a16 && e.iqr_ptrs.kind != 0) {
+      L->grouped_w4a16 = true;  // the same router / shared expert / chunking path, IQR expert GEMMs
+      L->grouped_iqr = true;
+    }
     // built by default for the decode step (DecodeCat), and used for multi-row chunks only under R4DX_Q4_MOE_CAT=1
     if (L->grouped_w4a16 && !(dec_cat_env != nullptr && std::string(dec_cat_env) == "0" && !cat_rows)) {
       const QuantLinear *gp = e.shared_gate_proj, *up = e.shared_up_proj;
@@ -990,6 +1030,9 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     }
 
     // PLE
+    if (is_comp) {
+      return L;  // a complement shard: the replicated PLE block runs once, on this rank's own layer
+    }
     if (is_mtp) {
       if (r.ple.has_value()) Fail("mtp layer must not carry PLE weights");
     } else {
@@ -1036,6 +1079,22 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
   };
 
   for (const Qwen4MoeLayerRefs& r : m.layer_refs) m.layers.push_back(build_layer(r, /*is_mtp=*/false));
+  if (!options.complement.empty()) {
+    // hybrid prefill (docs/qwen4moe-hybrid.md): the other rank's shards of a contiguous sub-range of this stage
+    if (cfg.tp_world != 2 || m.spec_window != 1 || m.batch_slots != 0) {
+      Fail("a complement (hybrid prefill) needs tp_world 2, spec_window 1 and no batch slots");
+    }
+    m.comp_refs = options.complement;
+    m.comp_first = m.comp_refs.front().index;
+    m.comp_end = m.comp_first + static_cast<int64_t>(m.comp_refs.size());
+    if (m.comp_first < m.first || m.comp_end > m.end) Fail("the complement's layers are outside this stage");
+    for (size_t i = 0; i < m.comp_refs.size(); ++i) {
+      if (m.comp_refs[i].index != m.comp_first + static_cast<int64_t>(i)) Fail("the complement's layers are not consecutive");
+      if (m.comp_refs[i].qsa != cfg.IsQsaLayer(m.comp_refs[i].index)) Fail("a complement layer's kind does not match the config");
+      m.comp_layers.push_back(build_layer(m.comp_refs[i], /*is_mtp=*/false, /*is_comp=*/true));
+    }
+    m.blk_peer = core::DeviceBuffer<uint16_t>(static_cast<size_t>(R * m.hidden));
+  }
   if (hc_fp8) {
     std::fprintf(stderr, "[r4dx::model::Qwen4MoeStage] R4DX_Q4_HC_FP8=1: HC down/up of %zu layers quantized to MXFP8 for "
                          "decode / verify (%.0f MiB on the device; prefill reads bf16)\n",
@@ -1240,14 +1299,21 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     m.w4moe_shared_y = core::DeviceBuffer<uint16_t>(kRows * static_cast<size_t>(m.hidden));
     m.w4moe_shared_gate_logit = core::DeviceBuffer<uint16_t>(kRows);
     if (m.cat_n > 0) m.w4moe_cat_out = core::DeviceBuffer<uint16_t>(kRows * static_cast<size_t>(m.cat_n));
-    const bool any_mx = std::any_of(m.layers.begin(), m.layers.end(), [](const auto& lp) { return lp->grouped_mx; }) ||
-                        (m.mtp_layer && m.mtp_layer->grouped_mx);
+    const bool any_mx = std::any_of(m.layers.begin(), m.layers.end(), [](const auto& lp) { return lp->grouped_mx || lp->grouped_iqr; }) ||
+                        (m.mtp_layer && (m.mtp_layer->grouped_mx || m.mtp_layer->grouped_iqr));
     if (any_mx) {
       m.mx_counts = core::DeviceBuffer<int32_t>(static_cast<size_t>(cfg.num_experts));
       m.mx_offsets = core::DeviceBuffer<int32_t>(static_cast<size_t>(cfg.num_experts) + 1);
       m.mx_sorted = core::DeviceBuffer<int32_t>(kPairs);
       m.mx_pos = core::DeviceBuffer<int32_t>(kPairs);
       m.mx_xs = core::DeviceBuffer<uint16_t>(kPairs * static_cast<size_t>(m.hidden));
+    }
+    const bool any_iqr = std::any_of(m.layers.begin(), m.layers.end(), [](const auto& lp) { return lp->grouped_iqr; });
+    if (any_iqr) {
+      const size_t wmax = static_cast<size_t>(std::max<int64_t>(m.hidden, cfg.moe_intermediate_size));
+      m.iqr_rot = core::DeviceBuffer<uint16_t>(kPairs * wmax);
+      m.iqr_rot_f32 = core::DeviceBuffer<float>(128 * wmax);
+      m.iqr_xrot = core::DeviceBuffer<uint16_t>(kRows * static_cast<size_t>(m.hidden));
     }
   }
   if (const char* e = std::getenv("R4DX_Q4_PREFILL_PROFILE"); e != nullptr && *e != '\0' && std::string(e) != "0") {
@@ -1421,11 +1487,12 @@ static int64_t WideRowsFor(int64_t T) {
 }
 
 void Qwen4MoeStage::Impl::RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, const int32_t* pos_dev,
-                                   const int32_t* rope_dev, bool run_o_proj, int64_t row0) {
+                                   const int32_t* rope_dev, bool run_o_proj, int64_t row0, uint16_t* out_base,
+                                   const qwen4moe::QsaLayerCore* sel_from) {
   const hipStream_t s = stream.get();
   ScopedW4a16WideRows wide_rows(WideRowsFor(T));
   const uint16_t* x_in = x.data() + row0 * hidden;
-  uint16_t* blk_out = blk.data() + row0 * hidden;
+  uint16_t* blk_out = (out_base != nullptr ? out_base : blk.data()) + row0 * hidden;
   const int64_t q_width = cfg.num_attention_heads * cfg.head_dim;
   const int64_t kv_width = cfg.num_key_value_heads * cfg.head_dim;
   const int64_t idx_width = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim;
@@ -1444,7 +1511,7 @@ void Qwen4MoeStage::Impl::RunQsaOn(LayerRt& L, int64_t first_pos, int64_t T, con
   in.v = v;
   in.idxqk = idxqk;
   uint16_t* attn = L.qsa_core->Forward(s, arena, in, L.qsa_w, *L.kv, static_cast<int>(first_pos),
-                                       static_cast<int>(T), pos_dev, rope_dev);
+                                       static_cast<int>(T), pos_dev, rope_dev, nullptr, nullptr, sel_from);
   if (run_o_proj) {
     CapBf16(L.index, "attn_pre_o", attn, T, q_width, first_pos);
     if (capture) {
@@ -1468,11 +1535,20 @@ void Qwen4MoeStage::Impl::RunQsa(LayerRt& L, const Qwen4MoeChunk& c) {
   // Pieces of at most kMaxChunk rows, in order: piece i writes its KV / block keys before piece i + 1 attends, so this is the
   // same causal computation as consecutive chunks of that size (every QSA op is per row given the cache).
   constexpr int64_t kPiece = qwen4moe::QsaLayerCore::kMaxChunk;
+  // A dual chunk (docs/qwen4moe-hybrid.md) runs the complement's shard right after each own piece, attending over the own
+  // selection (QsaLayerCore::Forward sel_from) into blk_peer; ReduceSplit then only adds.
+  LayerRt* const C = (dual_active && !qsa_dual_off) ? &Comp(L.index) : nullptr;
   for (int64_t r0 = 0; r0 < c.rows; r0 += kPiece) {
     if (r0 > 0) arena.Reset();
     const int64_t n = std::min<int64_t>(kPiece, c.rows - r0);
     RunQsaOn(L, c.first_pos + r0, n, positions.data() + r0, rope_dev + 3 * r0, /*run_o_proj=*/true, r0);
+    if (C != nullptr) {
+      arena.Reset();
+      RunQsaOn(*C, c.first_pos + r0, n, positions.data() + r0, rope_dev + 3 * r0, /*run_o_proj=*/true, r0, blk_peer.data(),
+               L.qsa_core.get());
+    }
   }
+  qsa_dual_done = C != nullptr;
 }
 
 // Fills the step metadata (positions, 3-axis rope rows, the GDN launch arrays) and uploads it in one async copy. The previous step ended
@@ -1738,13 +1814,17 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t r
     sg = logits + num_experts;
     su = sg + shared_inter;
     sg_ld = Nd;
-  } else {
-    qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.router, xr, w4moe_logits.data(), rows);
   }
-  qwen4moe::Check(kCtx,
-                  q4x_moe_route_bf16_ld(logits, logits_ld, w4moe_ids.data(), w4moe_weights.data(), nullptr, rows,
-                                        num_experts, top_k, cfg.norm_topk_prob ? 1 : 0, s),
-                  "grouped w4a16 route");
+  // a dual chunk's complement pass (ReduceSplit): the router and shared_gate are replicated weights over the same x, so the
+  // own pass's top-k and shared-gate logit are this pass's too
+  const bool reuse = moe_reuse_route && !cat && !dcat && row0 == 0;
+  if (!cat && !dcat && !reuse) qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.router, xr, w4moe_logits.data(), rows);
+  if (!reuse) {
+    qwen4moe::Check(kCtx,
+                    q4x_moe_route_bf16_ld(logits, logits_ld, w4moe_ids.data(), w4moe_weights.data(), nullptr, rows,
+                                          num_experts, top_k, cfg.norm_topk_prob ? 1 : 0, s),
+                    "grouped w4a16 route");
+  }
   if (!cat) PfMark("moe.router");
 
   if (!cat && !dcat) {
@@ -1755,11 +1835,15 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t r
                   q4x_moe_silu_mul_bf16(sg, su, w4moe_shared_h.data(), rows, shared_inter, sg_ld, sg_ld, s),
                   "grouped w4a16 shared silu_mul");
   qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_down_proj, w4moe_shared_h.data(), w4moe_shared_y.data(), rows);
-  if (!cat) qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_gate, xr, w4moe_shared_gate_logit.data(), rows);
+  if (!cat && !reuse) qwen4moe::ApplyBf16Linear(s, arena, *L.moe_w.shared_gate, xr, w4moe_shared_gate_logit.data(), rows);
   PfMark("moe.shared");
 
   if (L.grouped_mx) {
     RunMoeExpertsMxfp8(L, xr, r, sgl, gate_ld, blkr);
+    return;
+  }
+  if (L.grouped_iqr) {
+    RunMoeExpertsIqr(L, xr, r, sgl, gate_ld, blkr);
     return;
   }
   qwen4moe::Check(kCtx,
@@ -1900,6 +1984,123 @@ void Qwen4MoeStage::Impl::RunMoeExpertsMxfp8(LayerRt& L, const uint16_t* xr, int
   PfMark("moe.combine");
 }
 
+// docs/qwen4moe-iqr.md: the routed experts of an IQR layer, after RunMoeGroupedW4a16's router / shared expert; the
+// MXFP8 path's shape (per-pair GEMV up to kIqrDecodePairs pairs, sort + grouped GEMM above). Each GEMM is two launches
+// over disjoint pairs: the main form (iqrmad on the f32 / bf16 rotated activation, or w8a16 on the bf16 rotated one)
+// skips the bf16 outliers (pointer 0), and the bf16 pass on the unrotated activation skips everything else.
+void Qwen4MoeStage::Impl::RunMoeExpertsIqr(LayerRt& L, const uint16_t* xr, int r, const uint16_t* sgl, int64_t gate_ld,
+                                           uint16_t* blkr) {
+  if (ProfSkip("experts")) return;
+  const hipStream_t s = stream.get();
+  const auto P = [](const void* p) { return reinterpret_cast<int64_t>(p); };
+  const int64_t st = reinterpret_cast<int64_t>(s);
+  const Qwen4MoeMoeIqrPointers& q = L.moe_refs->iqr_ptrs;
+  const bool mad = q.kind == 1;
+  const int top_k = static_cast<int>(cfg.num_experts_per_tok);
+  const int H = static_cast<int>(cfg.hidden_size);
+  const int I = static_cast<int>(cfg.moe_intermediate_size);
+  const int E = static_cast<int>(cfg.num_experts);
+  const int pairs = r * top_k;
+  constexpr int kIqrDecodePairs = 128;
+  uint16_t* const gu = w4moe_gu.data();
+  uint16_t* const act = w4moe_h_f16.data();  // bf16 here (the w4a16 path keeps f16 in it)
+  uint16_t* const yp = w4moe_yp.data();
+  const auto w8_tune = [](int N, int K, int m) {
+    LinearTuning t = PickTuning(Layout::kW8a16, N, K, m, /*variant = group*/ 128);
+    while (t.SK > 1 && (K % (t.SK * 128) != 0 || t.WV * t.SK * 32 > 1024)) --t.SK;
+    while (t.WV > 1 && t.WV * t.NPW * t.SK > 64) --t.WV;
+    return t;
+  };
+  const auto bf_tune = [](int N, int K, int m) {
+    LinearTuning t = PickTuning(Layout::kBf16, N, K, m);
+    while (t.SK > 1 && (K % (t.SK * 16) != 0 || t.WV * t.SK > 32)) --t.SK;
+    return t;
+  };
+  const int32_t* pos = nullptr;
+  if (pairs <= kIqrDecodePairs) {
+    const int32_t* ids = w4moe_ids.data();
+    // gate_up: rows r of xr, a_row_group top_k
+    if (mad) {
+      r4dx_iqr_rot128_f32(P(xr), P(iqr_rot_f32.data()), r, H, st);
+      r4dx_iqrmad_moe_decode(P(iqr_rot_f32.data()), P(q.gate_up_a), P(q.gate_up_b), P(q.gate_up_c), P(ids), P(gu), pairs,
+                             top_k, E, H, 2 * I, st);
+    } else {
+      r4dx_iqr_rot128_bf16(P(xr), P(iqr_rot.data()), r, H, st);
+      const LinearTuning t = w8_tune(2 * I, H, 1);
+      r4dx_gemm_w8a16_moe_decode(P(iqr_rot.data()), P(q.gate_up_a), P(q.gate_up_b), P(ids), P(gu), pairs, top_k, E, H,
+                                 2 * I, 128, t.WV, t.SK, t.NPW, t.NT, st);
+    }
+    if (q.gate_up_has_bf16) {
+      const LinearTuning t = bf_tune(2 * I, H, 1);
+      r4dx_lfm2_gemm_bf16_moe_decode(P(xr), P(q.gate_up_bf16), P(ids), P(gu), pairs, top_k, E, H, 2 * I, t.WV, t.SK, st);
+    }
+    PfMark("moe.gate_up");
+    qwen4moe::Check(kCtx, q4x_moe_silu_mul_bf16(gu, gu + I, act, pairs, I, 2 * I, 2 * I, s), "iqr moe silu_mul");
+    PfMark("moe.silu");
+    if (mad) {
+      r4dx_iqr_rot128_f32(P(act), P(iqr_rot_f32.data()), pairs, I, st);
+      r4dx_iqrmad_moe_decode(P(iqr_rot_f32.data()), P(q.down_a), P(q.down_b), P(q.down_c), P(ids), P(yp), pairs, 1, E, I, H,
+                             st);
+    } else {
+      r4dx_iqr_rot128_bf16(P(act), P(iqr_rot.data()), pairs, I, st);
+      const LinearTuning t = w8_tune(H, I, 1);
+      r4dx_gemm_w8a16_moe_decode(P(iqr_rot.data()), P(q.down_a), P(q.down_b), P(ids), P(yp), pairs, 1, E, I, H, 128, t.WV,
+                                 t.SK, t.NPW, t.NT, st);
+    }
+    if (q.down_has_bf16) {
+      const LinearTuning t = bf_tune(H, I, 1);
+      r4dx_lfm2_gemm_bf16_moe_decode(P(act), P(q.down_bf16), P(ids), P(yp), pairs, 1, E, I, H, t.WV, t.SK, st);
+    }
+    PfMark("moe.down");
+  } else {
+    if (!moe_reuse_route) {  // a dual complement pass: the own pass's sort of the same ids is still there
+      r4dx_inkling2_moe_sort(P(w4moe_ids.data()), r, top_k, E, P(mx_counts.data()), P(mx_offsets.data()),
+                             P(mx_sorted.data()), P(mx_pos.data()), st);
+    }
+    // rotate the r rows once, then gather them (8x fewer rotations than the top_k-gathered pairs); the bf16 outlier
+    // experts read the UNROTATED gather
+    r4dx_iqr_rot128_bf16(P(xr), P(iqr_xrot.data()), r, H, st);
+    r4dx_inkling2_moe_gather_bf16(P(iqr_xrot.data()), P(mx_sorted.data()), P(iqr_rot.data()), pairs, top_k, H, H,
+                                  P(mx_offsets.data() + E), st);
+    if (q.gate_up_has_bf16) {
+      r4dx_inkling2_moe_gather_bf16(P(xr), P(mx_sorted.data()), P(mx_xs.data()), pairs, top_k, H, H,
+                                    P(mx_offsets.data() + E), st);
+    }
+    PfMark("moe.plan");
+    const int64_t off = P(mx_offsets.data());
+    if (ProfSkip("iqr_main")) {
+    } else if (mad) {
+      r4dx_iqrmad_moe_prefill(P(iqr_rot.data()), P(q.gate_up_a), P(q.gate_up_b), P(q.gate_up_c), off, P(gu), pairs, E, H,
+                              2 * I, st);
+    } else {
+      r4dx_iqr_w8_moe_prefill(P(iqr_rot.data()), P(q.gate_up_a), P(q.gate_up_b), off, P(gu), pairs, E, H, 2 * I, st);
+    }
+    if (q.gate_up_has_bf16 && !ProfSkip("iqr_bf16")) {
+      r4dx_iqr_bf16_moe_prefill(P(mx_xs.data()), P(q.gate_up_bf16), off, P(gu), pairs, E, H, 2 * I, st);
+    }
+    PfMark("moe.gate_up");
+    qwen4moe::Check(kCtx, q4x_moe_silu_mul_bf16(gu, gu + I, act, pairs, I, 2 * I, 2 * I, s), "iqr moe silu_mul");
+    PfMark("moe.silu");
+    if (!ProfSkip("iqr_rot")) r4dx_iqr_rot128_bf16(P(act), P(iqr_rot.data()), pairs, I, st);
+    if (ProfSkip("iqr_main")) {
+    } else if (mad) {
+      r4dx_iqrmad_moe_prefill(P(iqr_rot.data()), P(q.down_a), P(q.down_b), P(q.down_c), off, P(yp), pairs, E, I, H, st);
+    } else {
+      r4dx_iqr_w8_moe_prefill(P(iqr_rot.data()), P(q.down_a), P(q.down_b), off, P(yp), pairs, E, I, H, st);
+    }
+    if (q.down_has_bf16 && !ProfSkip("iqr_bf16")) {
+      r4dx_iqr_bf16_moe_prefill(P(act), P(q.down_bf16), off, P(yp), pairs, E, I, H, st);
+    }
+    PfMark("moe.down");
+    pos = mx_pos.data();
+  }
+  qwen4moe::Check(kCtx,
+                  qwen4moe::GroupedW4a16CombineRows(yp, pos, w4moe_weights.data(), w4moe_shared_y.data(), sgl, blkr, r,
+                                                   top_k, H, s, gate_ld),
+                  "iqr moe combine");
+  PfMark("moe.combine");
+}
+
 void Qwen4MoeStage::Impl::RunMlpSmall(LayerRt& L, int64_t T, bool pre_normed, const uint16_t* next_norm_w,
                                       float next_norm_eps) {
   const hipStream_t s = stream.get();
@@ -1971,6 +2172,37 @@ void Qwen4MoeStage::Impl::RunMoe(LayerRt& L, const Qwen4MoeChunk& c) {
   }
 }
 
+void Qwen4MoeStage::Impl::ReduceSplit(LayerRt& L, const Qwen4MoeChunk& c, int64_t rows, bool mixer) {
+  if (!dual_active) {
+    AllReduceBlock(rows);
+    return;
+  }
+  const hipStream_t s = stream.get();
+  LayerRt& C = Comp(L.index);
+  if (mixer && C.qsa && qsa_dual_done) {
+    qsa_dual_done = false;  // both shards' outputs are there (blk, blk_peer)
+  } else {
+    R4DX_HIP_CHECK(hipMemcpyAsync(blk_peer.data(), blk.data(), static_cast<size_t>(rows * hidden) * 2, hipMemcpyDeviceToDevice, s));
+    arena.Reset();
+    if (mixer) {
+      if (C.qsa) RunQsa(C, c);
+      else RunGdn(C, c);
+    } else {
+      // the own pass routed the whole chunk in one call (no row pieces), so its routing is still in the scratch
+      moe_reuse_route = !reuse_off && !moe_cat_rows && L.grouped_w4a16 && C.grouped_w4a16 &&
+                        c.rows <= std::max(w4moe_max_rows, w4moe_prefill_rows);
+      struct Off {
+        bool& f;
+        ~Off() { f = false; }
+      } off{moe_reuse_route};
+      RunMoe(C, c);
+    }
+  }
+  r4dx_tp_add_bf16(reinterpret_cast<int64_t>(blk.data()), reinterpret_cast<int64_t>(blk_peer.data()), rows * hidden,
+                   reinterpret_cast<int64_t>(s));
+  PfMark(mixer ? "dual.mixer" : "dual.moe");
+}
+
 // ---- --tp 2 prefill: all-reduce overlapped with compute (docs/qwen4moe-radiance.md) --------------------------------------
 // Every block (mixer, MoE) of a layer runs on the chunk's two row halves in turn; a half's block output is all-reduced on
 // ar_stream while the stage stream computes the other half, and that half's inject waits for its own all-reduce only.
@@ -1982,7 +2214,7 @@ bool Qwen4MoeStage::Impl::OverlapEligible(const Qwen4MoeChunk& c, bool norm_fuse
     const char* e = std::getenv("R4DX_Q4_AR_OVERLAP");
     return e != nullptr && e[0] == '0';
   }();
-  if (off || comm == nullptr || !c.is_prefill || capture || c.only_layer >= 0 || c.verify || norm_fused) return false;
+  if (off || comm == nullptr || !c.is_prefill || capture || c.only_layer >= 0 || c.verify || norm_fused || c.dual) return false;
   if (c.rows < 1024 || w4moe_prefill_rows <= 0) return false;
   for (const auto& lp : layers) {
     if (lp->grouped || !lp->grouped_w4a16) return false;
@@ -2120,6 +2352,14 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
   const hipStream_t s = m.stream.get();
   const int64_t T = c.rows;
   if (c.is_prefill && m.spec_window > 1) m.CollapseWindow();
+  if (c.dual && (m.comp_layers.empty() || !c.is_prefill || c.verify || c.only_layer >= 0 || c.batch != nullptr || m.capture)) {
+    Fail("RunLayers: a dual chunk is a prefill chunk of a stage with a complement (no capture, no layer isolation)");
+  }
+  struct DualScope {
+    bool& flag;
+    ~DualScope() { flag = false; }
+  } dual_scope{m.dual_active};
+  m.dual_active = c.dual;
   if (c.batch != nullptr) {
     if (m.batch_slots == 0 || c.is_prefill || c.verify || c.only_layer >= 0 || m.capture || c.batch->rows != T || c.first_pos != 0) {
       Fail("RunLayers: a batched step needs a stage with batch slots, a decode chunk of batch->rows rows at first_pos 0, no capture");
@@ -2133,7 +2373,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
     m.profile_recorded = false;
   }
   m.arena.Reset();
-  const bool bounded = m.comm != nullptr && c.is_prefill && m.submit.Active();
+  const bool bounded = m.comm != nullptr && c.is_prefill && m.submit.Active() && !c.dual;
   int64_t unit_layers = bounded ? tp::UnitLayersForContext(m.submit_layers, c.first_pos + T) : 0;
   if (bounded && T > 64) unit_layers = std::max<int64_t>(1, unit_layers * 64 / T);
   if (bounded) m.submit.Reset();
@@ -2200,7 +2440,11 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
 
   const bool overlap = m.OverlapEligible(c, norm_fused);
   if (overlap) m.RunLayersOverlap(c, bounded, unit_layers);
-  for (size_t li = 0; !overlap && li < m.layers.size(); ++li) {
+  // a dual chunk runs only the complement's range; its first layer preps from h (the norm the previous layer would have fused
+  // into its inject ran on the other GPU)
+  const size_t li_lo = c.dual ? static_cast<size_t>(m.comp_first - m.first) : 0;
+  const size_t li_hi = c.dual ? static_cast<size_t>(m.comp_end - m.first) : m.layers.size();
+  for (size_t li = li_lo; !overlap && li < li_hi; ++li) {
     LayerRt& L = *m.layers[li];
     if (c.only_layer >= 0 && L.index != c.only_layer) continue;
     if (bounded && L.index > m.first && (L.index - m.first) % unit_layers == 0) {
@@ -2316,7 +2560,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
 
     // ---- mixer block ----
     m.arena.Reset();
-    if (norm_fused && li > 0 && !L.ple) {
+    if (norm_fused && li > li_lo && !L.ple) {
       L.hc_attn->PrepFromNormed(s, m.arena, m.hc_norm_buf.data(), T, m.x.data(), m.inj.data());
     } else {
       L.hc_attn->Prep(s, m.arena, m.h.data(), T, m.x.data(), m.inj.data());
@@ -2332,7 +2576,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
       m.RunGdn(L, c);
       m.PfMark("gdn");
     }
-    m.AllReduceBlock(T);
+    m.ReduceSplit(L, c, T, /*mixer=*/true);
     m.PfMark("allreduce");
     m.arena.Reset();
     m.CapBf16(L.index, "attn_out", m.blk.data(), T, m.hidden, c.first_pos);
@@ -2388,7 +2632,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
       m.CapBf16(L.index, "mlp_mix", m.x.data(), T, m.hidden, c.first_pos);
       m.CapBf16(L.index, "mlp_inject", m.inj.data(), T, m.hc, c.first_pos);
       m.RunMoe(L, c);
-      m.AllReduceBlock(T);
+      m.ReduceSplit(L, c, T, /*mixer=*/false);
       m.PfMark("allreduce");
       m.arena.Reset();
       m.CapBf16(L.index, "moe_out", m.blk.data(), T, m.hidden, c.first_pos);
@@ -2739,6 +2983,82 @@ void Qwen4MoeStage::BatchImport(int slot, int64_t pos) {
   }
   m.stream.Synchronize();
 }
+int64_t Qwen4MoeStage::ComplementFirst() const { return impl_->comp_first; }
+int64_t Qwen4MoeStage::ComplementEnd() const { return impl_->comp_end; }
+
+namespace {
+// The pieces of one layer's sequence state over [0, pos), in blob order (docs/qwen4moe-hybrid.md): the rank-split state of
+// `S` (this rank's own layer or the complement's shard), then the replicated state (QSA index keys of `S`, PLE conv state of
+// the own layer `O`).
+struct StatePiece {
+  void* dev = nullptr;
+  size_t bytes = 0;
+};
+std::vector<StatePiece> SplitStatePieces(LayerRt& S, int64_t pos) {
+  std::vector<StatePiece> v;
+  if (S.gdn_states) {
+    GdnStateManager& g = *S.gdn_states;
+    v.push_back({g.RecurrentSlotPtr(g.SlotForSeq(0)), static_cast<size_t>(g.RecurrentSlotStride()) * sizeof(float)});
+    v.push_back({g.ConvLinePtr(0), static_cast<size_t>(g.ConvSeqStride()) * sizeof(uint16_t)});
+  }
+  if (S.kv) {
+    const int64_t blocks = (pos + 15) / 16;  // block-major paged cache with the identity table (BatchImport)
+    v.push_back({S.kv->Data(), static_cast<size_t>(blocks * S.kv->KvBlockStride())});
+  }
+  return v;
+}
+}  // namespace
+
+size_t Qwen4MoeStage::LayerStateBytes(int64_t layer, int64_t pos) const {
+  Impl& m = *impl_;
+  LayerRt& O = m.StateLayer(layer, false);
+  size_t n = 0;
+  for (const StatePiece& p : SplitStatePieces(O, pos)) n += p.bytes;
+  if (O.qsa_core) n += O.qsa_core->HostStateBytes(static_cast<int>(pos));
+  if (O.ple) n += O.ple->StateBytes();
+  return n;
+}
+
+void Qwen4MoeStage::ExportLayerState(int64_t layer, bool complement, int64_t pos, uint8_t* host) {
+  Impl& m = *impl_;
+  Qwen4MoeDeviceScope dev(m.device);
+  if (pos < 0 || pos > m.opt.max_ctx) Fail("ExportLayerState: pos out of range");
+  LayerRt& S = m.StateLayer(layer, complement);
+  LayerRt& O = m.StateLayer(layer, false);
+  const hipStream_t s = m.stream.get();
+  size_t off = 0;
+  for (const StatePiece& p : SplitStatePieces(S, pos)) {
+    R4DX_HIP_CHECK(hipMemcpyAsync(host + off, p.dev, p.bytes, hipMemcpyDeviceToHost, s));
+    off += p.bytes;
+  }
+  if (O.qsa_core) {  // the replicated index keys: the own core's (a complement pass reuses the own selection, its keys go stale)
+    O.qsa_core->CopyStateToHost(host + off, static_cast<int>(pos), s);
+    off += O.qsa_core->HostStateBytes(static_cast<int>(pos));
+  }
+  if (O.ple) R4DX_HIP_CHECK(hipMemcpyAsync(host + off, O.ple->StateData(), O.ple->StateBytes(), hipMemcpyDeviceToHost, s));
+  m.stream.Synchronize();
+}
+
+void Qwen4MoeStage::ImportLayerState(int64_t layer, bool complement, int64_t pos, const uint8_t* host) {
+  Impl& m = *impl_;
+  Qwen4MoeDeviceScope dev(m.device);
+  if (pos < 0 || pos > m.opt.max_ctx) Fail("ImportLayerState: pos out of range");
+  LayerRt& D = m.StateLayer(layer, complement);
+  LayerRt& O = m.StateLayer(layer, false);
+  const hipStream_t s = m.stream.get();
+  size_t off = 0;
+  for (const StatePiece& p : SplitStatePieces(D, pos)) {
+    R4DX_HIP_CHECK(hipMemcpyAsync(p.dev, host + off, p.bytes, hipMemcpyHostToDevice, s));
+    off += p.bytes;
+  }
+  if (D.qsa_core) {
+    D.qsa_core->CopyStateFromHost(host + off, static_cast<int>(pos), s);
+    off += D.qsa_core->HostStateBytes(static_cast<int>(pos));
+  }
+  if (!complement && O.ple) R4DX_HIP_CHECK(hipMemcpyAsync(O.ple->StateData(), host + off, O.ple->StateBytes(), hipMemcpyHostToDevice, s));
+  m.stream.Synchronize();
+}
+
 std::vector<float> Qwen4MoeStage::LastHeadRowsLogitsRow(int64_t row) {
   Impl& m = *impl_;
   Qwen4MoeDeviceScope dev(m.device);

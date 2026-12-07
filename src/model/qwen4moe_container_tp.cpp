@@ -307,6 +307,177 @@ void LoadExpertClassSharded(const SafetensorsReader& r, const LinearLoadMeta& me
   }
 }
 
+// docs/qwen4moe-iqr.md: one IQR (layer, class) under TP. gate_up (kRows): whole 128-row runs (iqrmad units [run][kb]
+// keep every column block); down (kCols): every run, the rank's 128-column blocks, and that slice of cf. rs is per row
+// (all rows of a kCols class: the rank's partial sums share it). w8a16 experts and the bf16 outliers take tp_shard's
+// kW8Wq / kW8a16Ws / kBf16 plans. Layout and tables as the TP=1 LoadIqrExpertClass.
+void LoadIqrExpertClassSharded(const SafetensorsReader& r, const ModelConfig& gm, const Qwen4MoeConfig& c, int world,
+                               int rank, const std::string& prefix, const char* cls, int64_t N, int64_t K,
+                               ExpertClassStorage& st, std::vector<ExpertLinears>& experts,
+                               QuantLinear ExpertLinears::*member) {
+  enum class Form { kMad, kW8, kBf16 };
+  const int64_t E = c.num_experts;
+  const tp::ShardRule rule = tp::RuleFor(ExpertBase(prefix, 0, cls), gm);
+  std::vector<tp::Range> rows;
+  tp::Range cols{0, K};
+  int64_t rn = N, rk = K;
+  if (rule.split == tp::Split::kRows) {
+    rows = tp::RankRows(rule, world, rank);
+    rn = 0;
+    for (const tp::Range& g : rows) {
+      if (g.begin % 128 != 0 || g.count % 128 != 0) throw std::runtime_error(kWho + prefix + cls + ": rank rows are not whole 128-row runs");
+      rn += g.count;
+    }
+  } else if (rule.split == tp::Split::kCols) {
+    cols = tp::RankCols(rule, world, rank);
+    if (cols.begin % 128 != 0 || cols.count % 128 != 0) throw std::runtime_error(kWho + prefix + cls + ": rank columns are not whole 128-blocks");
+    rk = cols.count;
+  } else {
+    throw std::runtime_error(kWho + prefix + cls + ": expert class is neither row- nor column-split");
+  }
+  const auto plan_of = [&](tp::Part p, int group) {
+    tp::PartShape s;
+    s.part = p;
+    s.N = N;
+    s.K = K;
+    s.group = group;
+    return rule.split == tp::Split::kRows ? tp::PlanRows(s, rows) : tp::PlanCols(s, cols);
+  };
+  std::vector<Form> forms(static_cast<size_t>(E));
+  int64_t n_bf16 = 0;
+  std::optional<Form> main;
+  for (int64_t e = 0; e < E; ++e) {
+    const std::string base = ExpertBase(prefix, e, cls);
+    Form f = r.Has(base + ".iqrmad.codes") ? Form::kMad : r.Has(base + ".w8a16.wq") ? Form::kW8 : Form::kBf16;
+    if (f == Form::kBf16 && !r.Has(base + ".bf16.w")) throw std::runtime_error(kWho + base + ": no IQR expert tensors");
+    forms[static_cast<size_t>(e)] = f;
+    if (f == Form::kBf16) ++n_bf16;
+    else main = f;
+  }
+  if (!main) throw std::runtime_error(kWho + prefix + cls + ": every expert is bf16");
+  st.N = rn;
+  st.K = rk;
+  st.experts = E;
+  st.layout = Layout::kBf16;
+  st.iqr = *main == Form::kMad ? ExpertClassStorage::Iqr::kMad : ExpertClassStorage::Iqr::kW8;
+  st.iqr_n_bf16 = n_bf16;
+  const int64_t nkb = K / 128, rkb = rk / 128;
+  const size_t unit = 2048 * 4;  // bytes of one 128 x 128 iqrmad unit
+  const size_t codes_per = static_cast<size_t>(rn / 128) * static_cast<size_t>(rkb) * unit;
+  const size_t rs_per = static_cast<size_t>(rn) * 4, cf_per = static_cast<size_t>(rkb) * 4;
+  std::vector<tp::ByteRun> pq, ps, pb;
+  if (*main == Form::kW8) pq = plan_of(tp::Part::kW8Wq, 128), ps = plan_of(tp::Part::kW8a16Ws, 128);
+  if (n_bf16 > 0) pb = plan_of(tp::Part::kBf16, 0);
+  const size_t perq = RunsBytes(pq), pers = RunsBytes(ps), perb = RunsBytes(pb);
+  std::vector<uint8_t> h_main, h_rs, h_cf, h_ws, h_bf;
+  if (*main == Form::kMad) {
+    h_main.resize(static_cast<size_t>(E) * codes_per);
+    h_rs.resize(static_cast<size_t>(E) * rs_per);
+    h_cf.resize(static_cast<size_t>(E) * cf_per);
+  } else {
+    h_main.resize(static_cast<size_t>(E) * perq);
+    h_ws.resize(static_cast<size_t>(E) * pers);
+  }
+  h_bf.resize(static_cast<size_t>(n_bf16) * perb);
+  std::vector<int64_t> bf_slot(static_cast<size_t>(E), -1);
+  int64_t nb = 0;
+  for (int64_t e = 0; e < E; ++e) {
+    const std::string base = ExpertBase(prefix, e, cls);
+    const size_t es = static_cast<size_t>(e);
+    if (forms[es] == Form::kBf16) {
+      bf_slot[es] = nb;
+      GatherInto(r, base + ".bf16.w", pb, h_bf.data() + static_cast<size_t>(nb++) * perb);
+    } else if (forms[es] == Form::kMad) {
+      const uint8_t* codes = r.Data(base + ".iqrmad.codes");
+      const uint8_t* rsrc = r.Data(base + ".iqrmad.rs");
+      const uint8_t* csrc = r.Data(base + ".iqrmad.cf");
+      if (SpanOf(r, base + ".iqrmad.codes") != static_cast<uint64_t>(N) * K / 2) throw std::runtime_error(kWho + base + ": codes size");
+      uint8_t* dc = h_main.data() + es * codes_per;
+      uint8_t* dr = h_rs.data() + es * rs_per;
+      if (rule.split == tp::Split::kRows) {
+        for (const tp::Range& g : rows) {
+          const size_t bytes = static_cast<size_t>(g.count / 128) * static_cast<size_t>(nkb) * unit;
+          std::memcpy(dc, codes + static_cast<size_t>(g.begin / 128) * static_cast<size_t>(nkb) * unit, bytes);
+          dc += bytes;
+          std::memcpy(dr, rsrc + static_cast<size_t>(g.begin) * 4, static_cast<size_t>(g.count) * 4);
+          dr += static_cast<size_t>(g.count) * 4;
+        }
+        std::memcpy(h_cf.data() + es * cf_per, csrc, cf_per);
+      } else {
+        const int64_t kb0 = cols.begin / 128;
+        for (int64_t run = 0; run < N / 128; ++run) {
+          std::memcpy(dc + static_cast<size_t>(run) * static_cast<size_t>(rkb) * unit,
+                      codes + (static_cast<size_t>(run) * static_cast<size_t>(nkb) + static_cast<size_t>(kb0)) * unit,
+                      static_cast<size_t>(rkb) * unit);
+        }
+        std::memcpy(dr, rsrc, rs_per);
+        std::memcpy(h_cf.data() + es * cf_per, csrc + static_cast<size_t>(kb0) * 4, cf_per);
+      }
+    } else {
+      GatherInto(r, base + ".w8a16.wq", pq, h_main.data() + es * perq);
+      GatherInto(r, base + ".w8a16.ws", ps, h_ws.data() + es * pers);
+    }
+  }
+  std::vector<uint64_t> pa(static_cast<size_t>(E), 0), pr(pa), pf(pa), pbt(pa);
+  if (*main == Form::kMad) {
+    st.iqr_codes = core::DeviceBuffer<uint32_t>(h_main.size() / 4);
+    st.iqr_rs = core::DeviceBuffer<float>(h_rs.size() / 4);
+    st.iqr_cf = core::DeviceBuffer<float>(h_cf.size() / 4);
+    CopyToDevice(st.iqr_codes.data(), h_main.data(), h_main.size());
+    CopyToDevice(st.iqr_rs.data(), h_rs.data(), h_rs.size());
+    CopyToDevice(st.iqr_cf.data(), h_cf.data(), h_cf.size());
+  } else {
+    st.iqr_w8_wq = core::DeviceBuffer<uint8_t>(h_main.size());
+    st.iqr_w8_ws = core::DeviceBuffer<uint16_t>(h_ws.size() / 2);
+    CopyToDevice(st.iqr_w8_wq.data(), h_main.data(), h_main.size());
+    CopyToDevice(st.iqr_w8_ws.data(), h_ws.data(), h_ws.size());
+  }
+  if (n_bf16 > 0) {
+    st.iqr_bf16 = core::DeviceBuffer<uint16_t>(h_bf.size() / 2);
+    CopyToDevice(st.iqr_bf16.data(), h_bf.data(), h_bf.size());
+  }
+  for (int64_t e = 0; e < E; ++e) {
+    const size_t es = static_cast<size_t>(e);
+    QuantLinear q;
+    q.N = rn;
+    q.K = rk;
+    q.layout = Layout::kBf16;
+    if (forms[es] == Form::kBf16) {
+      uint16_t* d = st.iqr_bf16.data() + static_cast<size_t>(bf_slot[es]) * (perb / 2);
+      pbt[es] = reinterpret_cast<uint64_t>(d);
+      q.bf16_w = core::DeviceBuffer<uint16_t>::View(d, perb / 2);
+    } else if (forms[es] == Form::kMad) {
+      pa[es] = reinterpret_cast<uint64_t>(st.iqr_codes.data() + es * (codes_per / 4));
+      pr[es] = reinterpret_cast<uint64_t>(st.iqr_rs.data() + es * (rs_per / 4));
+      pf[es] = reinterpret_cast<uint64_t>(st.iqr_cf.data() + es * (cf_per / 4));
+    } else {
+      uint8_t* dq = st.iqr_w8_wq.data() + es * perq;
+      uint16_t* dw = st.iqr_w8_ws.data() + es * (pers / 2);
+      pa[es] = reinterpret_cast<uint64_t>(dq);
+      pr[es] = reinterpret_cast<uint64_t>(dw);
+      q.layout = Layout::kW8a16;
+      q.w8a16_group = 128;
+      q.rot128 = true;
+      q.w8_wq = core::DeviceBuffer<uint8_t>::View(dq, perq);
+      q.w8_ws = core::DeviceBuffer<uint16_t>::View(dw, pers / 2);
+    }
+    experts[es].*member = std::move(q);
+  }
+  const auto table = [](const std::vector<uint64_t>& h, core::DeviceBuffer<uint64_t>& d) {
+    d = core::DeviceBuffer<uint64_t>(h.size());
+    R4DX_HIP_CHECK(hipMemcpy(d.data(), h.data(), h.size() * 8, hipMemcpyHostToDevice));
+  };
+  if (*main == Form::kMad) {
+    table(pa, st.iqr_codes_ptrs);
+    table(pr, st.iqr_rs_ptrs);
+    table(pf, st.iqr_cf_ptrs);
+  } else {
+    table(pa, st.iqr_w8_wq_ptrs);
+    table(pr, st.iqr_w8_ws_ptrs);
+  }
+  table(pbt, st.iqr_bf16_ptrs);
+}
+
 void LoadLayerExpertsShardedW4a16Fast(
     const SafetensorsReader& r, const LinearLoadMeta& meta, const ModelConfig& gm, const Qwen4MoeConfig& c, int world,
     int rank, const std::string& prefix, int64_t gu_N, int64_t gu_K, int64_t dn_N, int64_t dn_K,
@@ -572,6 +743,10 @@ Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qw
   CheckTrellisChoice(meta.trellis, /*rotated=*/false, c.info_.body_layout, path);
   meta.w4a16 = CheckQuantGroups(c.info_.metadata, path, c.info_.body_layout, c.info_.head_layout, Layout::kBf16);
   meta.mxfp8 = CheckMxfp8Choice(c.info_.metadata, path, c.info_.body_layout, c.info_.head_layout);
+  if (c.info_.iqr) {
+    // docs/qwen4moe-iqr.md: ShardLoader slices w8a16 by whole tiles / 128-K groups; v1's TP=1-only rule is LFM2's
+    meta.w8a16 = CheckW8a16Choice(c.info_.metadata, path, Layout::kW8a16, Layout::kW8a16, Layout::kBf16, /*tp_world=*/1);
+  }
   CheckW4a16GroupTensors(reader, meta.w4a16.groups, path);
   CheckTrellisTensors(reader, meta.trellis, path);
   if (meta.w4a16.check_default_per_linear) LogW4a16Groups(meta.w4a16.groups, path);
@@ -580,6 +755,11 @@ Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qw
   const ModelConfig& gm = c.info_.model_config;  // UNSHARDED generic config tp::RuleFor classifies against
   ShardLoader L(reader, gm, o.tp_world, o.tp_rank, meta);
   int fallbacks = 0;
+  const auto lin = [&](const std::string& base, Layout lay, int64_t N, int64_t K) {
+    QuantLinear q = L.Linear(base, lay, N, K, &fallbacks);
+    q.rot128 = std::binary_search(c.info_.rot128.begin(), c.info_.rot128.end(), base);
+    return q;
+  };
 
   const auto load_hc = [&](const std::string& b, bool inject) {
     HcWeights h;
@@ -604,10 +784,10 @@ Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qw
     lw.hc_mlp = load_hc(b + "hc.mlp.", true);
     if (lw.qsa) {
       QsaWeights a;
-      a.qg = L.Linear(b + "attn.qg", body, 2 * qdim, H, &fallbacks);
-      a.k = L.Linear(b + "attn.k", body, kvdim, H, &fallbacks);
-      a.v = L.Linear(b + "attn.v", body, kvdim, H, &fallbacks);
-      a.o = L.Linear(b + "attn.o", body, H, qdim, &fallbacks);
+      a.qg = lin(b + "attn.qg", body, 2 * qdim, H);
+      a.k = lin(b + "attn.k", body, kvdim, H);
+      a.v = lin(b + "attn.v", body, kvdim, H);
+      a.o = lin(b + "attn.o", body, H, qdim);
       a.q_norm = L.Raw<uint16_t>(b + "attn.q_norm");
       a.k_norm = L.Raw<uint16_t>(b + "attn.k_norm");
       a.k_descale = L.Raw<float>(b + "attn.k_descale");
@@ -618,24 +798,31 @@ Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qw
       lw.attn = std::move(a);
     } else {
       qwen4moe::GdnWeights g;
-      g.in_proj_qkv = L.Linear(b + "gdn.in_proj_qkv", body, conv_dim, H, &fallbacks);
-      g.in_proj_z = L.Linear(b + "gdn.in_proj_z", body, value_dim, H, &fallbacks);
+      g.in_proj_qkv = lin(b + "gdn.in_proj_qkv", body, conv_dim, H);
+      g.in_proj_z = lin(b + "gdn.in_proj_z", body, value_dim, H);
       g.in_proj_a = L.Raw<uint16_t>(b + "gdn.in_proj_a");
       g.in_proj_b = L.Raw<uint16_t>(b + "gdn.in_proj_b");
       g.conv1d_weight = L.Raw<uint16_t>(b + "gdn.conv1d_weight");
       g.A_log = L.Raw<float>(b + "gdn.A_log");
       g.dt_bias = L.Raw<float>(b + "gdn.dt_bias");
       g.norm_weight = L.WidenedF32(b + "gdn.norm_weight");
-      g.out_proj = L.Linear(b + "gdn.out_proj", body, H, value_dim, &fallbacks);
+      g.out_proj = lin(b + "gdn.out_proj", body, H, value_dim);
       lw.gdn = std::move(g);
     }
     MoeWeights& m = lw.moe;
     m.router = L.Raw<uint16_t>(b + "moe.router");
     m.shared_gate = L.Raw<uint16_t>(b + "moe.shared_gate");
-    m.shared.gate = L.Linear(b + "moe.shared.gate", Layout::kBf16, Si, H, &fallbacks);
-    m.shared.up = L.Linear(b + "moe.shared.up", Layout::kBf16, Si, H, &fallbacks);
-    m.shared.down = L.Linear(b + "moe.shared.down", Layout::kBf16, H, Si, &fallbacks);
+    const Layout shared_layout = c.info_.iqr ? Layout::kW8a16 : Layout::kBf16;
+    m.shared.gate = lin(b + "moe.shared.gate", shared_layout, Si, H);
+    m.shared.up = lin(b + "moe.shared.up", shared_layout, Si, H);
+    m.shared.down = lin(b + "moe.shared.down", shared_layout, H, Si);
     m.experts.resize(static_cast<size_t>(cfg.num_experts));
+    if (c.info_.iqr) {
+      LoadIqrExpertClassSharded(reader, gm, cfg, o.tp_world, o.tp_rank, b, "gate_up", 2 * I, H, m.gate_up_store, m.experts,
+                                &ExpertLinears::gate_up);
+      LoadIqrExpertClassSharded(reader, gm, cfg, o.tp_world, o.tp_rank, b, "down", H, I, m.down_store, m.experts,
+                                &ExpertLinears::down);
+    } else {
     AsyncUploader* uploader = AsyncUploadScope::Current();
     const bool fast_w4 = uploader != nullptr && body == Layout::kW4a16 &&
                          HasLayout(reader, meta, ExpertBase(b, 0, "gate_up"), Layout::kW4a16) &&
@@ -648,6 +835,7 @@ Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qw
                              m.gate_up_store, m.experts, &ExpertLinears::gate_up, &fallbacks);
       LoadExpertClassSharded(reader, meta, gm, body, cfg, o.tp_world, o.tp_rank, b, "down", H, I, m.down_store,
                              m.experts, &ExpertLinears::down, &fallbacks);
+    }
     }
     if (has_ple) {
       PleWeights p;
@@ -673,7 +861,7 @@ Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qw
     c.has_hc_final_ = true;
   }
   if (o.load_head) {
-    c.lm_head_ = L.Linear("lm_head", c.info_.head_layout, cfg.vocab_size, H, &fallbacks);
+    c.lm_head_ = lin("lm_head", c.info_.head_layout, cfg.vocab_size, H);
     c.has_head_ = true;
   }
   if (o.load_mtp && c.info_.has_mtp) {

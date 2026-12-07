@@ -24,6 +24,7 @@
 #include "r4dx/core/r4d.hpp"
 #include "r4dx/kernels/kernels.h"
 #include "r4dx/kernels/mxfp8_gemm.h"
+#include "r4dx/kernels/iqr_gemm.h"  // r4dx_iqr_rot128_bf16 (QuantLinear::rot128)
 
 namespace r4dx::model {
 
@@ -986,9 +987,46 @@ static void NoteNoInt8Plan(const QuantLinear& w, const TrellisI8Plan& plan) {
   }
 }
 
+static void ApplyLinearUnrotated(hipStream_t stream, core::Arena& arena, const QuantLinear& w, const uint16_t* x,
+                                 uint16_t* y, int64_t M, const PreQuantizedActivation* pre,
+                                 bool temporal_weight_loads);
+
 void ApplyLinear(hipStream_t stream, core::Arena& arena, const QuantLinear& w, const uint16_t* x,
                   uint16_t* y, int64_t M, const PreQuantizedActivation* pre,
                   bool temporal_weight_loads) {
+  if (!w.rot128) {
+    ApplyLinearUnrotated(stream, arena, w, x, y, M, pre, temporal_weight_loads);
+    return;
+  }
+  // IQR (docs/qwen4moe-iqr.md): rotate the activation (bf16, RNE) per <= 2048-row chunk into arena scratch, then the
+  // plain GEMM. A producer's pre-quantized operand is of the unrotated x, so it is never valid here.
+  if (pre != nullptr && (pre->epilogue != r4dx_epilogue_none || pre->transform_id != nullptr)) {
+    throw std::runtime_error("r4dx::model::ApplyLinear: a rot128 linear cannot take a PreQuantizedActivation");
+  }
+  if (w.K % 128 != 0) throw std::runtime_error("r4dx::model::ApplyLinear: rot128 linear with K % 128 != 0");
+  constexpr int64_t kRotChunk = 2048;
+  for (int64_t m0 = 0; m0 < M; m0 += kRotChunk) {
+    const int64_t m = std::min(kRotChunk, M - m0);
+    const size_t mark = arena.Mark();
+    uint16_t* xr = arena.Alloc<uint16_t>(static_cast<size_t>(m * w.K), 16);
+    r4dx_iqr_rot128_bf16(reinterpret_cast<int64_t>(x + m0 * w.K), reinterpret_cast<int64_t>(xr), m, w.K,
+                         reinterpret_cast<int64_t>(stream));
+    if (w.layout == Layout::kW8a16 && w.w8a16_group == 128 && m > 64 && w.N % 16 == 0) {
+      // prefill: one WMMA launch over all m rows (the generic w8a16 kernel is one launch per 64-row chunk)
+      r4dx_iqr_w8_gemm(reinterpret_cast<int64_t>(xr), reinterpret_cast<int64_t>(w.w8_wq.data()),
+                       reinterpret_cast<int64_t>(w.w8_ws.data()), reinterpret_cast<int64_t>(y + m0 * w.N),
+                       static_cast<int>(m), static_cast<int>(w.K), static_cast<int>(w.N),
+                       reinterpret_cast<int64_t>(stream));
+    } else {
+      ApplyLinearUnrotated(stream, arena, w, xr, y + m0 * w.N, m, nullptr, temporal_weight_loads);
+    }
+    arena.Rewind(mark);
+  }
+}
+
+static void ApplyLinearUnrotated(hipStream_t stream, core::Arena& arena, const QuantLinear& w, const uint16_t* x,
+                                 uint16_t* y, int64_t M, const PreQuantizedActivation* pre,
+                                 bool temporal_weight_loads) {
   if (w.N <= 0 || w.K <= 0) throw std::runtime_error("r4dx::model::ApplyLinear: empty weight");
   const int64_t N = w.N, K = w.K;
   const hipStream_t s = stream;

@@ -109,6 +109,12 @@ Bytes LinearBytes(const SafetensorsReader& r, const LinearLoadMeta& meta, const 
     b.device = static_cast<int64_t>(nk + nk / 32);
     return b;
   }
+  if (t.layout == Layout::kW8a16) {
+    if (!meta.w8a16) throw std::logic_error(kWho + "'" + base + "' sized as w8a16 without quant.w8a16");
+    CheckW8a16Shape(r, base, N, K, meta.w8a16->group);
+    b.device = static_cast<int64_t>(nk + nk / static_cast<uint64_t>(meta.w8a16->group) * 2);
+    return b;
+  }
   const TrellisLinearSpec& ts = TrellisFor(meta, base);
   CheckTrellisShape(r, base, ts, N, K, meta.path);
   b.device = static_cast<int64_t>(SpanOf(r, base + ".trellis.w") + 2 * SpanOf(r, base + ".trellis.suh") +
@@ -125,6 +131,9 @@ LinearLoadMeta MakeMeta(const SafetensorsReader& reader, const nlohmann::json& m
   CheckTrellisChoice(meta.trellis, /*rotated=*/false, body, path);
   meta.w4a16 = CheckQuantGroups(metadata, path, body, head, Layout::kBf16);
   meta.mxfp8 = CheckMxfp8Choice(metadata, path, body, head);
+  if (body == Layout::kW8a16 || head == Layout::kW8a16) {
+    meta.w8a16 = CheckW8a16Choice(metadata, path, body, head, Layout::kBf16);
+  }
   CheckW4a16GroupTensors(reader, meta.w4a16.groups, path);
   CheckTrellisTensors(reader, meta.trellis, path);
   return meta;
@@ -243,6 +252,67 @@ ExpertClassInfo InspectExpertClass(const SafetensorsReader& r, const LinearLoadM
   return out;
 }
 
+// ---- IQR experts (docs/qwen4moe-iqr.md) -----------------------------------------------------------------------------
+// Each expert of a class is iqrmad (`.iqrmad.{codes,rs,cf}`), rotated w8a16 (`.w8a16.{wq,ws}`) or bf16 (`.bf16.w`);
+// the non-bf16 ones of a class must share one form.
+enum class IqrForm { kMad, kW8, kBf16 };
+
+IqrForm IqrFormOf(const SafetensorsReader& r, const std::string& base) {
+  if (r.Has(base + ".iqrmad.codes")) return IqrForm::kMad;
+  if (r.Has(base + ".w8a16.wq")) return IqrForm::kW8;
+  if (r.Has(base + ".bf16.w")) return IqrForm::kBf16;
+  throw std::runtime_error(kWho + "IQR expert '" + base + "' has no iqrmad, w8a16 or bf16 tensors");
+}
+
+void CheckIqrSpan(const SafetensorsReader& r, const std::string& name, uint64_t bytes) {
+  if (SpanOf(r, name) != bytes) {
+    throw std::runtime_error(kWho + "tensor '" + name + "' is " + std::to_string(SpanOf(r, name)) + " bytes, expected " +
+                             std::to_string(bytes));
+  }
+}
+
+// The device bytes of one IQR class (all slots of the main form allocated, plus the bf16 experts), checking sizes.
+int64_t InspectIqrClass(const SafetensorsReader& r, const Qwen4MoeConfig& c, const std::string& prefix, const char* cls,
+                        int64_t N, int64_t K, Problems& bad) {
+  int64_t bytes = 0;
+  bad.Guard([&] {
+    if (N % 128 != 0 || K % 128 != 0) throw std::runtime_error(kWho + prefix + cls + ": IQR needs N, K % 128 == 0");
+    const uint64_t nk = static_cast<uint64_t>(N) * static_cast<uint64_t>(K);
+    std::optional<IqrForm> main;
+    int64_t n_bf16 = 0;
+    for (int64_t e = 0; e < c.num_experts; ++e) {
+      const std::string base = ExpertBase(prefix, e, cls);
+      const IqrForm f = IqrFormOf(r, base);
+      if (f == IqrForm::kBf16) {
+        CheckIqrSpan(r, base + ".bf16.w", nk * 2);
+        ++n_bf16;
+        continue;
+      }
+      if (main && *main != f) throw std::runtime_error(kWho + base + ": mixes iqrmad and w8a16 experts in one class");
+      main = f;
+      if (f == IqrForm::kMad) {
+        CheckIqrSpan(r, base + ".iqrmad.codes", nk / 2);
+        CheckIqrSpan(r, base + ".iqrmad.rs", static_cast<uint64_t>(N) * 4);
+        CheckIqrSpan(r, base + ".iqrmad.cf", static_cast<uint64_t>(K) / 128 * 4);
+      } else {
+        CheckIqrSpan(r, base + ".w8a16.wq", nk);
+        CheckIqrSpan(r, base + ".w8a16.ws", nk / 128 * 2);
+      }
+    }
+    if (!main) throw std::runtime_error(kWho + prefix + cls + ": every expert is bf16");
+    const uint64_t per = *main == IqrForm::kMad ? nk / 2 + static_cast<uint64_t>(N) * 4 + static_cast<uint64_t>(K) / 32
+                                                : nk + nk / 64;
+    bytes = static_cast<int64_t>(per * static_cast<uint64_t>(c.num_experts) + nk * 2 * static_cast<uint64_t>(n_bf16));
+  });
+  return bytes;
+}
+
+std::vector<uint64_t> UploadPtrTable(const std::vector<uint64_t>& host, core::DeviceBuffer<uint64_t>& dst) {
+  dst = core::DeviceBuffer<uint64_t>(host.size());
+  R4DX_HIP_CHECK(hipMemcpy(dst.data(), host.data(), host.size() * 8, hipMemcpyHostToDevice));
+  return host;
+}
+
 }  // namespace
 
 // ---- Info --------------------------------------------------------------------------------------------------------
@@ -339,6 +409,30 @@ Qwen4MoeContainerInfo Qwen4MoeContainer::Inspect(const std::string& path, std::o
                           : (reader.Has("lm_head.w4a16.wq")   ? Layout::kW4a16
                              : reader.Has("lm_head.mxfp8.wq") ? Layout::kMxfp8  // docs/qwen4moe-fp8.md
                                                               : Layout::kBf16);
+  if (metadata.contains("quant") && metadata.at("quant").is_object() && metadata.at("quant").contains("rot128")) {
+    // docs/qwen4moe-iqr.md: the container fixes every linear's form; a --layout other than w8a16 cannot be honoured
+    const nlohmann::json& rq = metadata.at("quant").at("rot128");
+    if (!rq.is_object() || rq.value("version", 0) != 1 || !rq.contains("linears") || !rq.at("linears").is_array()) {
+      throw std::runtime_error(who + "__metadata__.quant.rot128 is not a version-1 block with a linears list");
+    }
+    if ((body && *body != Layout::kW8a16) || (head && *head != Layout::kW8a16)) {
+      throw std::runtime_error(who + "an IQR container is read as stored (--layout w8a16 or none), not as " +
+                               LayoutName(body ? *body : *head));
+    }
+    if (metadata.at("quant").contains("iqrmad")) {
+      const nlohmann::json& m = metadata.at("quant").at("iqrmad");
+      if (m.value("version", 0) != 1 || m.value("bits", 0) != 4 || m.value("state_bits", 0) != 16 ||
+          m.value("run_rows", 0) != 128 || m.value("a", int64_t{0}) != 0xB5297B || m.value("b", int64_t{0}) != 0x2545F491) {
+        throw std::runtime_error(who + "__metadata__.quant.iqrmad is not the form this runtime decodes (v1, 4 bits, "
+                                 "L 16, runs of 128, mad 0xB5297B / 0x2545F491): " + m.dump());
+      }
+    }
+    info.iqr = true;
+    for (const auto& n : rq.at("linears")) info.rot128.push_back(n.get<std::string>());
+    std::sort(info.rot128.begin(), info.rot128.end());
+    info.body_layout = Layout::kW8a16;
+    info.head_layout = Layout::kW8a16;
+  }
   const LinearLoadMeta meta = MakeMeta(reader, metadata, path, info.body_layout, info.head_layout);
 
   const int64_t H = c.hidden_size, S = c.hc_count * H, lr = c.hc_lowrank;
@@ -406,9 +500,22 @@ Qwen4MoeContainerInfo Qwen4MoeContainer::Inspect(const std::string& path, std::o
     lb.dense += Raw(reader, bad, b + "moe.router", E * H, 2);
     lb.dense += Raw(reader, bad, b + "moe.shared_gate", H, 2);
     int64_t unused_tk = 0;
-    linear(b + "moe.shared.gate", Layout::kBf16, Si, H, &lb.dense, &unused_tk);
-    linear(b + "moe.shared.up", Layout::kBf16, Si, H, &lb.dense, &unused_tk);
-    linear(b + "moe.shared.down", Layout::kBf16, H, Si, &lb.dense, &unused_tk);
+    const Layout shared_layout = info.iqr ? Layout::kW8a16 : Layout::kBf16;
+    linear(b + "moe.shared.gate", shared_layout, Si, H, &lb.dense, &unused_tk);
+    linear(b + "moe.shared.up", shared_layout, Si, H, &lb.dense, &unused_tk);
+    linear(b + "moe.shared.down", shared_layout, H, Si, &lb.dense, &unused_tk);
+    if (info.iqr) {
+      lb.experts = InspectIqrClass(reader, c, b, "gate_up", 2 * I, H, bad) + InspectIqrClass(reader, c, b, "down", H, I, bad);
+      if (c.IsPleLayer(i)) {
+        lb.ple += Raw(reader, bad, b + "ple.key_proj", S * H, 2);
+        lb.ple += Raw(reader, bad, b + "ple.value_proj", H * H, 2);
+        lb.ple += Raw(reader, bad, b + "ple.norm_key", S, 2);
+        lb.ple += Raw(reader, bad, b + "ple.norm_query", S, 2);
+        lb.ple += Raw(reader, bad, b + "ple.norm_conv", S, 2);
+        lb.ple += Raw(reader, bad, b + "ple.conv1d", S * c.ple_conv_kernel_size, 2);
+      }
+      continue;
+    }
     const ExpertClassInfo gu = InspectExpertClass(reader, meta, info.body_layout, c, b, "gate_up", 2 * I, H, bad);
     const ExpertClassInfo dn = InspectExpertClass(reader, meta, info.body_layout, c, b, "down", H, I, bad);
     lb.experts = gu.device + dn.device;
@@ -819,6 +926,86 @@ void LoadExpertClass(const SafetensorsReader& r, const LinearLoadMeta& meta, Lay
   }
 }
 
+// docs/qwen4moe-iqr.md: one IQR (layer, class). The main form's buffers hold all E slots (an outlier's slot is unused,
+// its pointer 0); the bf16 experts are packed back to back. Sizes were checked by InspectIqrClass.
+void LoadIqrExpertClass(const SafetensorsReader& r, const Qwen4MoeConfig& c, const std::string& prefix, const char* cls,
+                        int64_t N, int64_t K, ExpertClassStorage& st, std::vector<ExpertLinears>& experts,
+                        QuantLinear ExpertLinears::*member) {
+  const int64_t E = c.num_experts;
+  const size_t nk = static_cast<size_t>(N) * static_cast<size_t>(K);
+  st.N = N;
+  st.K = K;
+  st.experts = E;
+  st.layout = Layout::kBf16;
+  std::vector<IqrForm> forms(static_cast<size_t>(E));
+  for (int64_t e = 0; e < E; ++e) {
+    forms[static_cast<size_t>(e)] = IqrFormOf(r, ExpertBase(prefix, e, cls));
+    if (forms[static_cast<size_t>(e)] == IqrForm::kBf16) ++st.iqr_n_bf16;
+  }
+  const IqrForm main = *std::find_if(forms.begin(), forms.end(), [](IqrForm f) { return f != IqrForm::kBf16; });
+  st.iqr = main == IqrForm::kMad ? ExpertClassStorage::Iqr::kMad : ExpertClassStorage::Iqr::kW8;
+  const size_t codes_per = nk / 8, rs_per = static_cast<size_t>(N), cf_per = static_cast<size_t>(K) / 128;
+  const size_t wq_per = nk, ws_per = nk / 128;
+  if (main == IqrForm::kMad) {
+    st.iqr_codes = core::DeviceBuffer<uint32_t>(static_cast<size_t>(E) * codes_per);
+    st.iqr_rs = core::DeviceBuffer<float>(static_cast<size_t>(E) * rs_per);
+    st.iqr_cf = core::DeviceBuffer<float>(static_cast<size_t>(E) * cf_per);
+  } else {
+    st.iqr_w8_wq = core::DeviceBuffer<uint8_t>(static_cast<size_t>(E) * wq_per);
+    st.iqr_w8_ws = core::DeviceBuffer<uint16_t>(static_cast<size_t>(E) * ws_per);
+  }
+  if (st.iqr_n_bf16 > 0) st.iqr_bf16 = core::DeviceBuffer<uint16_t>(static_cast<size_t>(st.iqr_n_bf16) * nk);
+  std::vector<uint64_t> pc(static_cast<size_t>(E), 0), pr(pc), pf(pc), pq(pc), ps(pc), pb(pc);
+  int64_t nb = 0;
+  for (int64_t e = 0; e < E; ++e) {
+    const std::string base = ExpertBase(prefix, e, cls);
+    const size_t es = static_cast<size_t>(e);
+    QuantLinear q;
+    q.N = N;
+    q.K = K;
+    if (forms[es] == IqrForm::kBf16) {
+      uint16_t* dst = st.iqr_bf16.data() + static_cast<size_t>(nb++) * nk;
+      CopyToDevice(dst, r.Data(base + ".bf16.w"), nk * 2);
+      pb[es] = reinterpret_cast<uint64_t>(dst);
+      q.layout = Layout::kBf16;
+      q.bf16_w = core::DeviceBuffer<uint16_t>::View(dst, nk);
+    } else if (forms[es] == IqrForm::kMad) {
+      uint32_t* dc = st.iqr_codes.data() + es * codes_per;
+      float* dr = st.iqr_rs.data() + es * rs_per;
+      float* df = st.iqr_cf.data() + es * cf_per;
+      CopyToDevice(dc, r.Data(base + ".iqrmad.codes"), codes_per * 4);
+      CopyToDevice(dr, r.Data(base + ".iqrmad.rs"), rs_per * 4);
+      CopyToDevice(df, r.Data(base + ".iqrmad.cf"), cf_per * 4);
+      pc[es] = reinterpret_cast<uint64_t>(dc);
+      pr[es] = reinterpret_cast<uint64_t>(dr);
+      pf[es] = reinterpret_cast<uint64_t>(df);
+      q.layout = Layout::kBf16;  // no per-expert GEMM form: only the grouped IQR kernels read it
+    } else {
+      uint8_t* dq = st.iqr_w8_wq.data() + es * wq_per;
+      uint16_t* dw = st.iqr_w8_ws.data() + es * ws_per;
+      CopyToDevice(dq, r.Data(base + ".w8a16.wq"), wq_per);
+      CopyToDevice(dw, r.Data(base + ".w8a16.ws"), ws_per * 2);
+      pq[es] = reinterpret_cast<uint64_t>(dq);
+      ps[es] = reinterpret_cast<uint64_t>(dw);
+      q.layout = Layout::kW8a16;
+      q.w8a16_group = 128;
+      q.rot128 = true;
+      q.w8_wq = core::DeviceBuffer<uint8_t>::View(dq, wq_per);
+      q.w8_ws = core::DeviceBuffer<uint16_t>::View(dw, ws_per);
+    }
+    experts[es].*member = std::move(q);
+  }
+  if (main == IqrForm::kMad) {
+    UploadPtrTable(pc, st.iqr_codes_ptrs);
+    UploadPtrTable(pr, st.iqr_rs_ptrs);
+    UploadPtrTable(pf, st.iqr_cf_ptrs);
+  } else {
+    UploadPtrTable(pq, st.iqr_w8_wq_ptrs);
+    UploadPtrTable(ps, st.iqr_w8_ws_ptrs);
+  }
+  UploadPtrTable(pb, st.iqr_bf16_ptrs);
+}
+
 }  // namespace
 
 Qwen4MoeContainer Qwen4MoeContainer::Load(const std::string& path, const Qwen4MoeLoadOptions& o) {
@@ -853,8 +1040,12 @@ Qwen4MoeContainer Qwen4MoeContainer::Load(const std::string& path, const Qwen4Mo
   if (meta.w4a16.check_default_per_linear) LogW4a16Groups(meta.w4a16.groups, path);
   const Layout body = c.info_.body_layout;
   int fallbacks = 0;
+  const auto rot = [&](QuantLinear q, const std::string& base) {
+    q.rot128 = std::binary_search(c.info_.rot128.begin(), c.info_.rot128.end(), base);
+    return q;
+  };
   const auto linear = [&](const std::string& base, int64_t N, int64_t K) {
-    return LoadQuantLinearWithFallback(reader, meta, base, body, N, K, &fallbacks);
+    return rot(LoadQuantLinearWithFallback(reader, meta, base, body, N, K, &fallbacks), base);
   };
   const auto raw_u16 = [&](const std::string& name) { return UploadRawU16(reader, name); };
   const auto load_hc = [&](const std::string& b, bool inject) {
@@ -907,10 +1098,29 @@ Qwen4MoeContainer Qwen4MoeContainer::Load(const std::string& path, const Qwen4Mo
     MoeWeights& m = lw.moe;
     m.router = raw_u16(b + "moe.router");
     m.shared_gate = raw_u16(b + "moe.shared_gate");
-    m.shared.gate = LoadQuantLinearWithFallback(reader, meta, b + "moe.shared.gate", Layout::kBf16, Si, H, &fallbacks);
-    m.shared.up = LoadQuantLinearWithFallback(reader, meta, b + "moe.shared.up", Layout::kBf16, Si, H, &fallbacks);
-    m.shared.down = LoadQuantLinearWithFallback(reader, meta, b + "moe.shared.down", Layout::kBf16, H, Si, &fallbacks);
+    const Layout shared_layout = c.info_.iqr ? Layout::kW8a16 : Layout::kBf16;
+    m.shared.gate = rot(LoadQuantLinearWithFallback(reader, meta, b + "moe.shared.gate", shared_layout, Si, H, &fallbacks),
+                        b + "moe.shared.gate");
+    m.shared.up = rot(LoadQuantLinearWithFallback(reader, meta, b + "moe.shared.up", shared_layout, Si, H, &fallbacks),
+                      b + "moe.shared.up");
+    m.shared.down = rot(LoadQuantLinearWithFallback(reader, meta, b + "moe.shared.down", shared_layout, H, Si, &fallbacks),
+                        b + "moe.shared.down");
     m.experts.resize(static_cast<size_t>(cfg.num_experts));
+    if (c.info_.iqr) {
+      LoadIqrExpertClass(reader, cfg, b, "gate_up", 2 * I, H, m.gate_up_store, m.experts, &ExpertLinears::gate_up);
+      LoadIqrExpertClass(reader, cfg, b, "down", H, I, m.down_store, m.experts, &ExpertLinears::down);
+      if (has_ple) {
+        PleWeights p;
+        p.key_proj = raw_u16(b + "ple.key_proj");
+        p.value_proj = raw_u16(b + "ple.value_proj");
+        p.norm_key = raw_u16(b + "ple.norm_key");
+        p.norm_query = raw_u16(b + "ple.norm_query");
+        p.norm_conv = raw_u16(b + "ple.norm_conv");
+        p.conv1d = raw_u16(b + "ple.conv1d");
+        lw.ple = std::move(p);
+      }
+      return lw;
+    }
     AsyncUploader* uploader = AsyncUploadScope::Current();
     const bool fast_w4 = uploader != nullptr && body == Layout::kW4a16 &&
                          HasLayout(reader, meta, ExpertBase(b, 0, "gate_up"), Layout::kW4a16) &&
@@ -1049,6 +1259,10 @@ void Qwen4MoeContainer::ForEachBuffer(Fn&& fn) const {
     fn(q.trellis_wscale);
     fn(q.trellis_i8_sw);
     fn(q.trellis_i8_swc);
+    fn(q.w8_wq);
+    fn(q.w8_ws);
+    fn(q.mx_wq);
+    fn(q.mx_ws);
   };
   const auto hc = [&](const HcWeights& h) {
     fn(h.norm);
@@ -1063,6 +1277,14 @@ void Qwen4MoeContainer::ForEachBuffer(Fn&& fn) const {
     fn(s.trellis_w);
     fn(s.trellis_suh);
     fn(s.trellis_svh);
+    fn(s.mx_wq);
+    fn(s.mx_ws);
+    fn(s.iqr_codes);
+    fn(s.iqr_rs);
+    fn(s.iqr_cf);
+    fn(s.iqr_w8_wq);
+    fn(s.iqr_w8_ws);
+    fn(s.iqr_bf16);
   };
   const auto each_layer = [&](const qwen4moe::LayerWeights& lw) {
     hc(lw.hc_attn);

@@ -221,6 +221,8 @@ class Qwen4MoeTpModel final : public TextModel, public TpDiagnostics {
   std::chrono::milliseconds stall_limit_{60000};
   std::unique_ptr<tp::TpGroup> group_;
   std::vector<std::unique_ptr<RankSlot>> ranks_;
+  std::shared_ptr<Qwen4MoeHybridShared> hybrid_;  // docs/qwen4moe-hybrid.md (null = off)
+  int64_t hybrid_min_rows_ = 1024;
 
   std::string model_id_;
   int64_t num_loaded_layers_ = 0;

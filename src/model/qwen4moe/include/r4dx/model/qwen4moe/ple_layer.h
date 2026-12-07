@@ -54,6 +54,7 @@ class PleLayer {
   // Elements (bf16) of the conv state: channels * (conv_kernel - 1) * conv_dilation.
   size_t StateElems() const { return state_.size(); }
   size_t StateBytes() const { return state_.bytes(); }
+  uint16_t* StateData() { return state_.data(); }  // the conv state on the device (the hybrid hand-off copies it to / from the host)
 
   // Arena bytes one Forward call allocates for `rows` rows.
   size_t ArenaBytes(int64_t rows) const;

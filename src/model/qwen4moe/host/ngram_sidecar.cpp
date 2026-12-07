@@ -69,11 +69,21 @@ NgramSidecarHeader NgramSidecarHeader::Parse(const uint8_t* buf, size_t len) {
   h.padded_rows = c.Get<uint64_t>();
   for (auto& b : h.body_sha256) b = c.Get<uint8_t>();
   if (sizeof(kMagic) + c.offset() != kPackedBytes) Bad("internal layout error (packed size)");
+  size_t packed = kPackedBytes;
+  if (h.version == kVersionFp8) {
+    h.elem = c.Get<uint32_t>();
+    h.scale = c.Get<float>();
+    packed += 8;
+    if (h.elem != 1) Bad("v2 elem " + std::to_string(h.elem) + " (this build reads 1 = fp8 e4m3)");
+    if (!(h.scale > 0.0f)) Bad("v2 scale is not positive");
+  }
 
-  if (h.version != kVersion) Bad("unsupported version " + std::to_string(h.version) + " (this build reads " + std::to_string(kVersion) + ")");
+  if (h.version != kVersion && h.version != kVersionFp8) Bad("unsupported version " + std::to_string(h.version) + " (this build reads " + std::to_string(kVersion) + ")");
   if (h.heads != kHeads) Bad("heads " + std::to_string(h.heads) + " != " + std::to_string(kHeads));
   if (h.head_dim == 0) Bad("head_dim == 0");
-  if (h.row_bytes != h.head_dim * 2) Bad("row_bytes " + std::to_string(h.row_bytes) + " != 2 * head_dim (" + std::to_string(h.head_dim * 2) + ")");
+  const uint32_t elem_bytes = h.elem == 1 ? 1 : 2;
+  if (h.row_bytes != h.head_dim * elem_bytes)
+    Bad("row_bytes " + std::to_string(h.row_bytes) + " != " + std::to_string(elem_bytes) + " * head_dim (" + std::to_string(h.head_dim * elem_bytes) + ")");
   if (h.row_bytes > kHeaderBytes) Bad("row_bytes " + std::to_string(h.row_bytes) + " exceeds " + std::to_string(kHeaderBytes));
   if (h.ngram_size != kNgramSize) Bad("ngram_size " + std::to_string(h.ngram_size) + " != " + std::to_string(kNgramSize));
   if (h.heads_per_ngram != kHeadsPerNgram)
@@ -86,7 +96,7 @@ NgramSidecarHeader NgramSidecarHeader::Parse(const uint8_t* buf, size_t len) {
     if (h.multipliers[i] <= 0) Bad("multiplier " + std::to_string(i) + " is not positive");
   for (size_t i = 0; i < h.head_primes.size(); ++i)
     if (h.head_primes[i] == 0) Bad("head prime " + std::to_string(i) + " is 0");
-  for (size_t i = kPackedBytes; i < kHeaderBytes; ++i)
+  for (size_t i = packed; i < kHeaderBytes; ++i)
     if (buf[i] != 0) Bad("padding is not zero at byte " + std::to_string(i));
   return h;
 }

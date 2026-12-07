@@ -3,6 +3,9 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -138,7 +141,25 @@ Qwen4MoeLayerRefs LayerRefsFromWeights(const qwen4moe::LayerWeights& lw, int64_t
     r.moe.expert_gate_up.push_back(&e.gate_up);
     r.moe.expert_down.push_back(&e.down);
   }
-  if (mw.gate_up_store.layout == Layout::kTrellis && mw.down_store.layout == Layout::kTrellis) {
+  using Iqr = qwen4moe::ExpertClassStorage::Iqr;
+  if (mw.gate_up_store.iqr != Iqr::kNone || mw.down_store.iqr != Iqr::kNone) {
+    const auto& g = mw.gate_up_store;
+    const auto& d = mw.down_store;
+    if (g.iqr != d.iqr) throw std::runtime_error("qwen4moe: an IQR layer's gate_up and down classes differ in form");
+    Qwen4MoeMoeIqrPointers& q = r.moe.iqr_ptrs;
+    q.kind = g.iqr == Iqr::kMad ? 1 : 2;
+    if (q.kind == 1) {
+      q.gate_up_a = g.iqr_codes_ptrs.data(), q.gate_up_b = g.iqr_rs_ptrs.data(), q.gate_up_c = g.iqr_cf_ptrs.data();
+      q.down_a = d.iqr_codes_ptrs.data(), q.down_b = d.iqr_rs_ptrs.data(), q.down_c = d.iqr_cf_ptrs.data();
+    } else {
+      q.gate_up_a = g.iqr_w8_wq_ptrs.data(), q.gate_up_b = g.iqr_w8_ws_ptrs.data();
+      q.down_a = d.iqr_w8_wq_ptrs.data(), q.down_b = d.iqr_w8_ws_ptrs.data();
+    }
+    q.gate_up_bf16 = g.iqr_bf16_ptrs.data();
+    q.down_bf16 = d.iqr_bf16_ptrs.data();
+    q.gate_up_has_bf16 = g.iqr_n_bf16 > 0;
+    q.down_has_bf16 = d.iqr_n_bf16 > 0;
+  } else if (mw.gate_up_store.layout == Layout::kTrellis && mw.down_store.layout == Layout::kTrellis) {
     r.moe.trellis_ptrs.gate_up_w = mw.gate_up_store.trellis_w.data();
     r.moe.trellis_ptrs.gate_up_suh = mw.gate_up_store.trellis_suh.data();
     r.moe.trellis_ptrs.gate_up_svh = mw.gate_up_store.trellis_svh.data();
@@ -448,6 +469,33 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
           std::make_unique<Qwen4MoeContainer>(Qwen4MoeContainer::Load(options.container_path, make_load_opts(r))));
     }
   }
+  // hybrid prefill (docs/qwen4moe-hybrid.md): the other rank's shards of this rank's pipeline range
+  int64_t comp_lo = 0, comp_hi = 0;
+  if (options.hybrid_split > 0) {
+    const int64_t k = options.hybrid_split;
+    if (!tp || options.hybrid == nullptr) Fail("hybrid_split needs --tp 2 and a shared hybrid state");
+    if (k < 2 || k > L - 1) Fail("hybrid_split must be in [2, " + std::to_string(L - 1) + "]");
+    for (int64_t p : cfg.ple_layer_indices) {
+      if (p >= k) Fail("hybrid_split " + std::to_string(k) + " puts PLE layer " + std::to_string(p) + " on rank 1's side");
+    }
+    if (eff_spec != 1 || options.batch_slots != 0) Fail("hybrid prefill cannot be combined with MTP, DFlash2, a speculative window or batch slots");
+    comp_lo = options.tp_rank == 0 ? 0 : k;
+    comp_hi = options.tp_rank == 0 ? k : L;
+    Qwen4MoeLoadOptions lo = make_load_opts(ranges[0]);
+    lo.tp_rank = 1 - options.tp_rank;
+    lo.layer_first = comp_lo;
+    lo.layer_last = comp_hi;
+    lo.load_embed = false;
+    lo.load_head = false;
+    lo.load_hc_final = false;
+    lo.load_mtp = false;
+    lo.tp_expert_share = nullptr;
+    m.comp_container_ = std::make_unique<Qwen4MoeContainer>(Qwen4MoeContainer::Load(options.container_path, lo));
+    m.hybrid_ = options.hybrid;
+    std::fprintf(stderr, "[r4dx::model::Qwen4MoeModel] hybrid: rank %d also holds rank %d's shards of layers [%lld, %lld), %.3f GiB\n",
+                 options.tp_rank, 1 - options.tp_rank, static_cast<long long>(comp_lo), static_cast<long long>(comp_hi),
+                 static_cast<double>(m.comp_container_->DeviceBytes()) / (1024.0 * 1024.0 * 1024.0));
+  }
   const double containers_ms = MsSince(t_cont0);
   const auto t_stages0 = Clock::now();
   for (size_t s = 0; s < ranges.size(); ++s) {
@@ -474,6 +522,9 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     so.tp_comm = options.tp_comm;
     so.tp_submit_layers = options.tp_submit_layers;
     so.tp_max_inflight_units = options.tp_max_inflight_units;
+    if (m.comp_container_) {
+      for (int64_t i = comp_lo; i < comp_hi; ++i) so.complement.push_back(LayerRefs(*m.comp_container_, i));
+    }
     if (dc) {
       for (size_t t = 0; t < taps.size(); ++t) {
         if (taps[t] >= r.first && taps[t] < r.last) {
@@ -491,6 +542,7 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     {
       Qwen4MoeDeviceScope dev(r.device);
       m.containers_[s]->ZeroTrellisTickets(m.stages_[s]->Stream());
+      if (m.comp_container_) m.comp_container_->ZeroTrellisTickets(m.stages_[s]->Stream());
       R4DX_HIP_CHECK(hipStreamSynchronize(m.stages_[s]->Stream()));
     }
     std::fprintf(stderr, "[r4dx::model::Qwen4MoeModel] stage %zu: layers [%lld, %lld) on device %d, %.3f GiB weights%s%s\n", s,
@@ -628,6 +680,19 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
            std::to_string(cfg.eos_token_id));
     }
     m.ngram_header_ = h;
+    if (h.elem == 1) {
+      // e4m3fn code -> bf16 (RNE) of code * scale
+      m.ngram_fp8_ = true;
+      for (int c = 0; c < 256; ++c) {
+        const int sgn = c >> 7, ex = (c >> 3) & 15, man = c & 7;
+        float v = ex == 0 ? std::ldexp(static_cast<float>(man), -9) : std::ldexp(1.0f + static_cast<float>(man) / 8.0f, ex - 7);
+        if (ex == 15 && man == 7) v = 0.0f;  // NaN code: never produced by the converter
+        v = (sgn ? -v : v) * h.scale;
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        m.ngram_fp8_lut_[static_cast<size_t>(c)] = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+      }
+    }
     m.ngram_ids_ = std::make_unique<qwen4moe::NgramIds>(h);
     // Random 4 KiB sector reads: NVMe needs a deep queue for its IOPS (R4DX_Q4_NGRAM_QD, R4DX_Q4_NGRAM_THREADS).
     qwen4moe::NgramReader::Options ro;
@@ -777,9 +842,16 @@ const uint16_t* Qwen4MoeModel::WaitNgramRows() {
       if (ngram_share_) ngram_share_->Fail();
       throw;
     }
+    if (ngram_fp8_) {
+      // fp8 codes sit packed in the first half of the buffer: widen back to front (element i's bf16 lands on bytes
+      // 2i, 2i + 1, which only hold codes already widened)
+      uint16_t* d = ngram_rows_host_[ngram_cur_].data();
+      const uint8_t* src = reinterpret_cast<const uint8_t*>(d);
+      for (int64_t i = ngram_chunk_rows_ * cfg_.ple_embed_dim - 1; i >= 0; --i) d[i] = ngram_fp8_lut_[src[i]];
+    }
     ngram_wait_ms_ += MsSince(t0);
   }
-  if (ngram_share_ && !ngram_follower_) ngram_share_->Publish(ngram_serial_, ngram_rows_host_[ngram_cur_].data());
+  if (ngram_share_ && !ngram_follower_ && !ngram_solo_) ngram_share_->Publish(ngram_serial_, ngram_rows_host_[ngram_cur_].data());
   // this chunk's rows are here: start reading the next chunk's while the GPU works on this one
   if (ngram_next_) {
     const std::function<void()> next = std::move(ngram_next_);
@@ -811,7 +883,7 @@ void Qwen4MoeModel::PrefetchNgram(const int32_t* tokens, int64_t rows, int64_t p
     const uint64_t serial = ngram_serial_ + 1;
     qwen4moe::NgramCachedReader::Handle h = 0;
     if (ngram_reader_) {
-      if (ngram_share_) ngram_share_->WaitConsumed(ngram_buf_serial_[buf], ngram_comm_);
+      if (ngram_share_ && !ngram_solo_) ngram_share_->WaitConsumed(ngram_buf_serial_[buf], ngram_comm_);
       h = ngram_reader_->Submit(ngram_ids_host_[buf].data(), static_cast<size_t>(rows) * qwen4moe::NgramIds::kHeads,
                                 ngram_rows_host_[buf].data());
       ngram_buf_serial_[buf] = serial;
@@ -975,7 +1047,7 @@ void Qwen4MoeModel::PrepChunkHost(const int32_t* tokens, int64_t rows, uint16_t*
           ngram_ids_->Generate(tokens, static_cast<size_t>(rows), ngram_ids_host_[ngram_cur_].data());
         }
         if (ngram_reader_) {
-          if (ngram_share_) ngram_share_->WaitConsumed(ngram_buf_serial_[ngram_cur_], ngram_comm_);
+          if (ngram_share_ && !ngram_solo_) ngram_share_->WaitConsumed(ngram_buf_serial_[ngram_cur_], ngram_comm_);
           ngram_pending_ = ngram_reader_->Submit(ngram_ids_host_[ngram_cur_].data(),
                                                  static_cast<size_t>(rows) * qwen4moe::NgramIds::kHeads,
                                                  ngram_rows_host_[ngram_cur_].data());
@@ -1257,6 +1329,176 @@ std::vector<float> Qwen4MoeModel::PrefillPipelined(const std::vector<int32_t>& t
     DrainNgram();
     DropNgramPrefetch();
     throw;
+  }
+  return logits;
+}
+
+// docs/qwen4moe-hybrid.md. Both rank threads run this at once. Rank 0 owns layers [0, k) (its own shards and, in the stage's
+// complement, rank 1's) and the embedding / n-gram rows; rank 1 owns [k, L). Chunk c: rank 0 runs it through [0, k) with
+// both shards and parks the residual in ring slot c & 1; rank 1 picks it up and runs [k, L). Every layer computes exactly what
+// --tp 2 computes (the same shard GEMMs, the all-reduce's add done locally), so the state each rank holds afterwards for its
+// own range is what --tp 2 would have left -- except that the other rank's half of it sits in our complement: the hand-off at
+// the end ships it over. A warm call (pos > 0) first ships the other direction, so the complement continues from the
+// decoded state.
+std::vector<float> Qwen4MoeModel::PrefillHybrid(const std::vector<int32_t>& token_ids) {
+  if (hybrid_ == nullptr) Fail("PrefillHybrid: the model was loaded without hybrid_split");
+  if (token_ids.empty()) Fail("PrefillHybrid: token_ids is empty");
+  if (capture_active_ || mrope_active_ || !mrope_block_images_.empty() || dflash_ || MtpEnabled() || stages_.size() != 1) {
+    Fail("PrefillHybrid: text-only prefill without capture, MTP or DFlash2");
+  }
+  const auto t0 = Clock::now();
+  last_ = Timings{};
+  at_prefill_end_ = false;
+  Qwen4MoeHybridShared& sh = *hybrid_;
+  Qwen4MoeStage& st = *stages_.front();
+  core::TpComm* const comm = opt_.tp_comm;
+  const int rank = opt_.tp_rank;
+  const int64_t k = opt_.hybrid_split, L = st.EndLayer();
+  const int64_t my_lo = rank == 0 ? 0 : k, my_hi = rank == 0 ? k : L;
+  const int64_t peer_lo = rank == 0 ? k : 0, peer_hi = rank == 0 ? L : k;
+  const int64_t total = static_cast<int64_t>(token_ids.size());
+  const int64_t p0 = pos_;
+  if (p0 + total > opt_.max_ctx) Fail("position " + std::to_string(p0 + total) + " exceeds max_ctx " + std::to_string(opt_.max_ctx));
+  const int64_t R = chunk_rows_;
+  const int64_t wide = cfg_.hc_count * cfg_.hidden_size;
+
+  // the blob of layers [lo, hi) at `pos`: `complement` selects the shard (see Qwen4MoeStage::ExportLayerState)
+  const auto export_range = [&](int64_t lo, int64_t hi, bool complement, int64_t pos) {
+    std::vector<uint8_t>& blob = sh.Blob(rank);
+    size_t n = 0;
+    for (int64_t l = lo; l < hi; ++l) n += st.LayerStateBytes(l, pos);
+    blob.resize(n);
+    size_t off = 0;
+    for (int64_t l = lo; l < hi; ++l) {
+      st.ExportLayerState(l, complement, pos, blob.data() + off);
+      off += st.LayerStateBytes(l, pos);
+      sh.Beat(rank);
+    }
+  };
+  const auto import_range = [&](int64_t lo, int64_t hi, bool complement, int64_t pos) {
+    const std::vector<uint8_t>& blob = sh.Blob(1 - rank);
+    size_t off = 0;
+    for (int64_t l = lo; l < hi; ++l) {
+      const size_t n = st.LayerStateBytes(l, pos);
+      if (off + n > blob.size()) Fail("PrefillHybrid: the other rank's state blob is short");
+      st.ImportLayerState(l, complement, pos, blob.data() + off);
+      off += n;
+      sh.Beat(rank);
+    }
+  };
+
+  std::vector<float> logits;
+  double handoff_ms = 0;
+  try {
+    // ---- warm: our complement takes over the other rank's own state of our range ----
+    if (p0 > 0) {
+      const auto tw = Clock::now();
+      export_range(peer_lo, peer_hi, /*complement=*/false, p0);
+      sh.Add(Qwen4MoeHybridShared::kWarmPosted);
+      sh.WaitAtLeast(Qwen4MoeHybridShared::kWarmPosted, 2, rank, comm);
+      import_range(my_lo, my_hi, /*complement=*/true, p0);
+      sh.Add(Qwen4MoeHybridShared::kWarmDone);
+      sh.WaitAtLeast(Qwen4MoeHybridShared::kWarmDone, 2, rank, comm);  // our blob is free again
+      handoff_ms += MsSince(tw);
+    }
+
+    // ---- the chunks ----
+    if (rank == 0) ngram_solo_ = true;
+    int64_t last_n = 0;
+    int64_t c = 0;
+    for (int64_t off = 0; off < total; ++c) {
+      const int64_t n = std::min<int64_t>(R, total - off);
+      const bool last_chunk = off + n == total;
+      const int b = static_cast<int>(c & 1);
+      Qwen4MoeChunk ch;
+      ch.rows = n;
+      ch.first_pos = pos_;
+      ch.is_prefill = true;
+      ch.gdn_prefill_recurrent = gdn_recurrent_;
+      ch.dual = true;
+      if (rank == 0) {
+        if (!last_chunk && ple_enabled_ && ngram_prefetch_on_) {
+          const int64_t next_n = std::min<int64_t>(R, total - off - n);
+          const int32_t* next_tokens = token_ids.data() + off + n;
+          ngram_next_ = [this, next_tokens, next_n, n] { PrefetchNgram(next_tokens, next_n, pos_ + n); };
+        }
+        const auto te = Clock::now();
+        PrepChunkHost(token_ids.data() + off, n, embed_rows_host_[0].data());
+        ch.ple_rows = [this]() { return WaitNgramRows(); };
+        st.LoadEmbedding(embed_rows_host_[0].data(), n);
+        last_.embed_ms += MsSince(te);
+        st.RunLayers(ch);
+        DrainNgram();
+        ngram_next_ = nullptr;
+        sh.WaitAtLeast(Qwen4MoeHybridShared::kConsumed, c - 1, rank, comm);  // slot b's previous chunk (c - 2) is through
+        const auto ts = Clock::now();
+        st.StoreResidual(sh.Slot(b, static_cast<size_t>(R * wide)), n);
+        last_.handoff_ms += MsSince(ts);
+        sh.Set(Qwen4MoeHybridShared::kFilled, c + 1);
+      } else {
+        if (ple_enabled_ && ngram_ids_) {
+          // the n-gram history (the ids of later decode steps depend on it); the rows themselves are rank 0's business
+          ngram_ids_->Generate(token_ids.data() + off, static_cast<size_t>(n), ngram_ids_host_[0].data());
+        }
+        sh.WaitAtLeast(Qwen4MoeHybridShared::kFilled, c + 1, rank, comm);
+        const auto tl = Clock::now();
+        st.LoadResidual(sh.Slot(b, static_cast<size_t>(R * wide)), n);
+        last_.handoff_ms += MsSince(tl);
+        st.RunLayers(ch);  // synchronizes: slot b may be refilled
+        sh.Set(Qwen4MoeHybridShared::kConsumed, c + 1);
+        if (last_chunk) {
+          st.StoreResidual(sh.Tail(static_cast<size_t>(R * wide)), n);
+          sh.Set(Qwen4MoeHybridShared::kLastRow, n);
+        }
+      }
+      last_.stage_ms[rank] += st.LastRunMs();
+      last_.ple_wait_ms += st.LastPleWaitMs();
+      sh.Beat(rank);
+      pos_ += n;
+      off += n;
+      last_n = n;
+      last_.rows = n;
+      ++last_.chunks;
+    }
+    ngram_solo_ = false;
+
+    // ---- the head: the ordinary collective one, over the last row ----
+    sh.WaitAtLeast(Qwen4MoeHybridShared::kLastRow, 1, rank, comm);
+    const auto th = Clock::now();
+    st.LoadResidual(sh.Tail(static_cast<size_t>(R * wide)) + (last_n - 1) * wide, 1);
+    const Qwen4MoeHeadRequest req{Qwen4MoeHeadRequest::Kind::kLogits, 0.0f};
+    logits = st.Head(1, req).logits;
+    last_.head_ms += MsSince(th);
+
+    // ---- hand-off: the other rank's half of our range goes to the other rank's own layers ----
+    const auto tx = Clock::now();
+    export_range(my_lo, my_hi, /*complement=*/true, pos_);
+    if (rank == 0) sh.leader_ngram_serial = ngram_serial_;
+    sh.Add(Qwen4MoeHybridShared::kStatePosted);
+    sh.WaitAtLeast(Qwen4MoeHybridShared::kStatePosted, 2, rank, comm);
+    import_range(peer_lo, peer_hi, /*complement=*/false, pos_);
+    if (ngram_follower_ && ngram_share_) {
+      ngram_serial_ = sh.leader_ngram_serial;  // rank 0 took the n-gram path once per chunk; we did not
+      ngram_share_->Consumed(ngram_serial_);   // its buffers carry those serials
+    }
+    sh.Add(Qwen4MoeHybridShared::kStateDone);
+    sh.WaitAtLeast(Qwen4MoeHybridShared::kStateDone, 2, rank, comm);
+    handoff_ms += MsSince(tx);
+  } catch (...) {
+    ngram_solo_ = false;
+    ngram_next_ = nullptr;
+    DrainNgram();
+    DropNgramPrefetch();
+    sh.Fail();
+    throw;
+  }
+  last_.handoff_ms += handoff_ms;
+  at_prefill_end_ = true;
+  last_.total_ms = MsSince(t0);
+  if (std::getenv("R4DX_Q4_HYBRID_TRACE") != nullptr) {
+    std::fprintf(stderr, "[r4dx::q4::hybrid] rank %d: %lld rows, %lld chunks, stage %.1f ms, handoff %.1f ms (state %.1f), head %.1f, total %.1f ms\n",
+                 rank, static_cast<long long>(total), static_cast<long long>(last_.chunks), last_.stage_ms[rank], last_.handoff_ms,
+                 handoff_ms, last_.head_ms, last_.total_ms);
   }
   return logits;
 }

@@ -136,7 +136,10 @@ size_t QsaLayerCore::ArenaBytes(int T) const {
 
 uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const QsaInputs& in, const QsaWeights& w,
                                 attention::PagedKvCache& kv, int first_pos, int T, const int32_t* positions,
-                                const int32_t* rope3, QsaSeqState* seq, uint16_t* out) {
+                                const int32_t* rope3, QsaSeqState* seq, uint16_t* out, const QsaLayerCore* sel_from) {
+  if (sel_from != nullptr && (seq != nullptr || sel_from->sel_stride_ != sel_stride_ || sel_from->topk_ != topk_)) {
+    throw std::invalid_argument("QsaLayerCore::Forward: sel_from must be a single-sequence core of the same geometry");
+  }
   if (T < 1 || T > kMaxChunk) throw std::invalid_argument("QsaLayerCore::Forward: T must be in 1..256");
   // the sequence's own state (batched decode) or this object's
   int& valid_pos = seq != nullptr ? seq->valid_pos_ : valid_pos_;
@@ -219,6 +222,9 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
   R4DX_HIP_CHECK(r4dx_q4_qsa_prep(&prep, stream));
   if (mark_fn) mark_fn("qsa.prep");
 
+  const int32_t* const sel_tokens = sel_from != nullptr ? sel_from->sel_tokens_.data() : sel_tokens_.data();
+  const int32_t* const sel_count = sel_from != nullptr ? sel_from->sel_count_.data() : sel_count_.data();
+  if (sel_from == nullptr) {
   // ---- 2. block keys of the blocks completing in this chunk ----
   Q4QsaBlockKeyArgs bk{};
   bk.raw_keys = raw_keys;
@@ -272,6 +278,7 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
     R4DX_HIP_CHECK(r4dx_q4_qsa_select(&sel, stream));
     if (mark_fn) mark_fn("qsa.select");
   }
+  }  // sel_from == nullptr
 
   // ---- 4. attention over the selected tokens + output gate ----
   const int max_tokens = std::min(sel_stride_, first_pos + T);  // longest token list of any row of the chunk
@@ -286,8 +293,8 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
   at.kv_cache = kv.Data();
   at.block_table = kv.BlockTable();
   at.positions = positions;
-  at.sel_tokens = sel_tokens_.data();
-  at.sel_count = sel_count_.data();
+  at.sel_tokens = sel_tokens;
+  at.sel_count = sel_count;
   at.k_descale = w.k_descale;
   at.v_descale = w.v_descale;
   at.part_acc = part_acc;
@@ -332,6 +339,38 @@ void QsaLayerCore::ExportState(QsaSeqState& seq, int pos, hipStream_t stream) co
                                   hipMemcpyDeviceToDevice, stream));
   }
   seq.valid_pos_ = pos;
+}
+
+size_t QsaLayerCore::HostStateBytes(int pos) const {
+  if (pos < 0 || pos > dims_.max_ctx) throw std::out_of_range("QsaLayerCore::HostStateBytes: pos out of range");
+  const size_t blocks = static_cast<size_t>(std::min(CeilDiv(pos, dims_.compress_ratio), max_blocks_));
+  return (static_cast<size_t>(pos) + blocks) * dims_.index_dim * sizeof(uint16_t) + static_cast<size_t>(pos) * 3 * sizeof(int32_t);
+}
+
+void QsaLayerCore::CopyStateToHost(void* host, int pos, hipStream_t stream) const {
+  (void)HostStateBytes(pos);
+  if (pos == 0) return;
+  const size_t raw = static_cast<size_t>(pos) * dims_.index_dim * sizeof(uint16_t);
+  const size_t blk = static_cast<size_t>(std::min(CeilDiv(pos, dims_.compress_ratio), max_blocks_)) * dims_.index_dim * sizeof(uint16_t);
+  auto* p = static_cast<uint8_t*>(host);
+  R4DX_HIP_CHECK(hipMemcpyAsync(p, raw_keys_.data(), raw, hipMemcpyDeviceToHost, stream));
+  R4DX_HIP_CHECK(hipMemcpyAsync(p + raw, block_keys_.data(), blk, hipMemcpyDeviceToHost, stream));
+  R4DX_HIP_CHECK(hipMemcpyAsync(p + raw + blk, rope_table_.data(), static_cast<size_t>(pos) * 3 * sizeof(int32_t),
+                                hipMemcpyDeviceToHost, stream));
+}
+
+void QsaLayerCore::CopyStateFromHost(const void* host, int pos, hipStream_t stream) {
+  (void)HostStateBytes(pos);
+  if (pos > 0) {
+    const size_t raw = static_cast<size_t>(pos) * dims_.index_dim * sizeof(uint16_t);
+    const size_t blk = static_cast<size_t>(std::min(CeilDiv(pos, dims_.compress_ratio), max_blocks_)) * dims_.index_dim * sizeof(uint16_t);
+    const auto* p = static_cast<const uint8_t*>(host);
+    R4DX_HIP_CHECK(hipMemcpyAsync(raw_keys_.data(), p, raw, hipMemcpyHostToDevice, stream));
+    R4DX_HIP_CHECK(hipMemcpyAsync(block_keys_.data(), p + raw, blk, hipMemcpyHostToDevice, stream));
+    R4DX_HIP_CHECK(hipMemcpyAsync(rope_table_.data(), p + raw + blk, static_cast<size_t>(pos) * 3 * sizeof(int32_t),
+                                  hipMemcpyHostToDevice, stream));
+  }
+  valid_pos_ = pos;
 }
 
 }  // namespace r4dx::model::qwen4moe

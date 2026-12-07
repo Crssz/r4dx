@@ -1,0 +1,117 @@
+# qwen4_moe prefill to 10k tok/s -- plan (2026-12-07)
+
+Goal: prefill >= 10,000 tok/s at TP2 on the two R9700s for prompts up to 32k, lossless first (bit-for-bit the same
+weights and arithmetic class as today), for the IQR containers (iq4r, iq8r) and, where the change is generic, the FP8
+container too. Long context (>= 128k) is a separate, smaller target (section 5).
+
+## 1. Where we are (TP2, `r4dx-cli --stats`, greedy, 256 decode tokens; full sweep in section 6)
+
+| prompt | FP8 | iq4r | iq8r |
+|---|---|---|---|
+| 4k | 6003 | 6059 | 6751 |
+| 32k | 5913 | 6049 | 6698 |
+| 128k | 5305 | 5494 | 5892 |
+| 512k | 2687 | 2791 | 2889 |
+
+10k at 8k means cutting the iq8r prefill from 1.21 s to 0.82 s (-32%), iq4r -38%.
+
+## 2. Where the time goes
+
+`R4DX_Q4_PREFILL_PROFILE=2` (a device sync per phase: absolute times are ~2x the real ones, shares are what count),
+8207-row prompt, rank 0 GPU time:
+
+| bucket | phases | FP8 | iq4r | iq8r | iq8r @128k |
+|---|---|---|---|---|---|
+| hyper-connections | hc.inject, hc.up, hc.down, hc, hc.norm | 34% | 35% | 36% | 33% |
+| QSA attention | attn, scores, select, prep, bkeys | 15% | 16% | 17% | 29% |
+| routed experts | moe.gate_up, moe.down, silu | 16% | 18% | 14% | 12% |
+| trunk linears | gdn.qkv/z/out, qsa.proj/o, moe.shared | 18% | 15% | 16% | 14% |
+| MoE glue | router, plan, combine | 6% | 6% | 6% | 6% |
+| GDN recurrence etc. | scan, conv, norm, kkt, ab, commit, misc | 8% | 8% | 8% | 6% |
+| all-reduce, ple, submit | | 3% | 4% | 4% | 1% |
+
+**Open question:** `hc.inject` alone is 18% (FP8, iq4r, iq8r alike). At prefill it is `q4x_hc_pf_inject`, an
+element-wise residual update (~36 KB per row moved). At 8k x 80 calls that is ~24 GB, so ~45 ms at bandwidth, but it
+measures ~200 ms real. In the TP2 overlap path (`R4DX_Q4_AR_OVERLAP`, default on) the `finish()` before it waits on
+the all-reduce event, so the phase probably also absorbs all-reduce wait time. Step P0 separates the two.
+
+## 3. Steps
+
+Each step lands only if the greedy smoke is unchanged and `test_iqr_gemm` / the existing qwen4moe tests pass. P4 is
+the only lossy step: it needs a KL gate.
+
+| step | what | expected | risk |
+|---|---|---|---|
+| **P0** measure | (a) iq4r TP1 on device 1: `hc.inject` share without TP. (b) TP2 with `R4DX_Q4_AR_OVERLAP=0`. (c) `R4DX_Q4_PREFILL_CHUNK` 1024 / 2048 / 4096 / 8192. (d) two-stage layer pipeline over both GPUs instead of TP2 (`--tp 1`, both visible; iq8r needs your OK, since earlier it was "TP2 only"). Zero code. | decides P1's target; (c) maybe +5-10%; (d) unknown, possibly the biggest single win (no per-layer all-reduce, full-width GEMMs) | none |
+| **P1** HC prefill | If P0 shows real compute: one kernel `inject + stats` (both read the 16 KB/row residual stream; today h is re-read by inject, stats, gemm1 and up_mix) and `gemm1 + up_mix` on LDS-resident rows. If P0 shows all-reduce wait: move the wait off the critical path (inject on the half not waiting, deeper split than 2 halves). | HC 35% -> ~15%: **-20%** | HC fusion was a decode no-go before (different shape) |
+| **P2** MoE glue | silu-mul into the gate_up epilogue, the combine into the down epilogue (write `w * y` straight into the output row with atomics-free per-row ownership), router top-k + sort in one kernel. | **-4%** | low |
+| **P3** trunk + QSA projections | 128-row tiles for the dense int8 GEMM (better weight reuse than 64), rotate once per shared input (gdn qkv + z, shared gate + up). | **-4%** | low |
+| **P4** int8 activations (lossy, opt-in) | iq8r and the trunk already hold int8 weights: per-row int8 A with RDNA4's iu8 WMMA (2x the bf16 rate). Gate: KL vs today's output <= the kl_rung4 threshold on the reference prompts, greedy smoke equal on the 4 smoke prompts. | GEMMs 30% -> ~15%: **-12%** | accuracy; needs the gate |
+| **P5** iq4r decode cost | iq4r spends ~1.4x iq8r on the experts (the trellis decode per unit). Cache decoded f16 units across a chunk's 64-row tiles of the same expert (one decode per expert per chunk instead of per tile). | iq4r experts -30% | LDS size |
+
+Expected without P4: P1 + P2 + P3 ~ -28% -> iq8r ~9.4k, iq4r ~8.5k at 8k. With P4: iq8r ~10.5k, iq4r ~9.5k. P0 (d) may
+change everything above (if the two-stage pipeline beats TP2, P1-P3 are re-profiled in that mode).
+
+## 4. Order
+
+P0 (half a day, no code) -> P1 -> P2 + P3 -> re-profile -> P4 only if still short of 10k and you approve a lossy
+mode -> P5 for iq4r.
+
+## 5. Long context (>= 128k)
+
+At 128k the QSA share is 29% and growing (scores + select = the indexer: 15%); at 512k prefill is 2.8k tok/s. 10k is not
+reachable there by GEMM work; the long-context track is the indexer (fp8 index keys, block-level pre-select) and is
+planned separately after P0-P3.
+
+## 6. Full sweep (2026-12-07, TP2, `--max-tokens 256`, DFlash2 = RadixArk w4a16 drafter k=5 p_min=0.3, MTP 2 = FP8 container's own head)
+
+Prefill tok/s (TTFT s):
+
+| prompt tokens | FP8 | iq4r | iq8r |
+|---|---|---|---|
+| 4,102 | 6003 (0.68) | 6059 (0.68) | 6751 (0.61) |
+| 16,398 | 6032 (2.72) | 6168 (2.66) | 6714 (2.44) |
+| 32,781 | 5913 (5.54) | 6049 (5.42) | 6698 (4.89) |
+| 65,619 | 5645 (11.6) | 5967 (11.0) | 6493 (10.1) |
+| 131,225 | 5305 (24.7) | 5494 (23.9) | 5892 (22.3) |
+| 265,012 | 4367 (60.7) | 4475 (59.2) | 4735 (56.0) |
+| 535,012 | 2687 (199) | 2791 (192) | 2889 (185) |
+
+Decode tok/s after the prompt:
+
+| prompt tokens | FP8 plain | FP8 MTP 2 | FP8 DFlash2 | iq4r plain | iq4r DFlash2 | iq8r plain | iq8r DFlash2 |
+|---|---|---|---|---|---|---|---|
+| 4,102 | 133 | 203 | 252 | 127 | 250 | 127 | 240 |
+| 16,398 | 132 | 214 | 247 | 125 | 234 | 125 | 230 |
+| 32,781 | 131 | 200 | 185 | 125 | 245 | 127 | 174 |
+| 65,619 | 132 | 204 | 224 | 126 | 244 | 127 | 215 |
+| 131,225 | 129 | 201 | 179 | 124 | 199 | 125 | 204 |
+| 265,012 | 112 | 145 | 151 | 107 | 149 | 108 | 163 |
+| 535,012 | 76 | 106 | 152 | 73 | 161 | 74 | 154 |
+
+Speculative decode depends on content: the prompt ends with a code-writing request; the outputs differ by model, so
+acceptance does too. Raw rows: `E:\models\r4dx\q4moe\iqr\pfdec\results.csv`.
+
+## 7. P0 results (2026-12-07)
+
+Prefill tok/s (decode tok/s), real runs without profiling:
+
+| mode | iq4r 8k | iq4r 32k | iq8r 8k | iq8r 32k |
+|---|---|---|---|---|
+| TP2, chunk 2048 (default) | 6213 (124) | 6208 (124) | 6793 (126) | 6734 (126) |
+| TP2, chunk 1024 | 5251 | 5129 | 5752 | 5716 |
+| TP2, chunk 4096 | 6372 (124) | 6282 | **6866** (124) | 6834 |
+| TP2, all-reduce overlap off | 5549 | 5425 | 5933 | 5953 |
+| two-stage pipeline (`--tp 1`, both GPUs), chunk 1024 (default) | **7098** (88) | **7815** (87) | **8209** (88) | **9031** (87) |
+| two-stage pipeline, chunk 2048 | 6337 | 7527 | 7344 | 8770 |
+| two-stage pipeline, chunk 4096 | 5320 | 7088 | 6132 | 8217 |
+| one GPU (device 1) | 4316 (100) | 4211 (99) | - | - |
+
+Findings:
+- `hc.inject`'s 18% under TP2 was the all-reduce wait. It is 2.9% at TP1 and 3-4% at TP2 with overlap off, where the
+  all-reduce shows as its own phase: 12% (rank 0) / 25% (rank 1). Without P2P the all-reduce goes through host memory;
+  overlap hides only part of it. The real HC compute share is ~15-18%, not 35%.
+- The two-stage pipeline beats TP2 for prefill by 14-34% (no all-reduce, full-width GEMMs): iq8r already does 9.0k at 32k.
+  But its decode is 87-88 tok/s against TP2's 124-126: one GPU works per token, the other waits.
+- Pipeline stages are slightly unbalanced (profile: 1535 vs 1377 ms for layers 0-19 / 20-39), and QSA attention is 16-19% of
+  each stage (no head split in this mode).

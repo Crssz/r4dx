@@ -358,9 +358,26 @@ std::unique_ptr<Qwen4MoeTpModel> Qwen4MoeTpModel::Load(const ModelOptions& opts,
   if (const std::string e = GetEnvVar("R4DX_Q4_NGRAM_SHARE"); e != "0") ngram_share = std::make_shared<Qwen4MoeNgramShare>();
   std::shared_ptr<TpExpertBatchShare> expert_share;
   if (!noop && TpSharedReadEnabled()) expert_share = std::make_shared<TpExpertBatchShare>();
+  // docs/qwen4moe-hybrid.md: R4DX_Q4_HYBRID=<k> (or "on" = L / 2 - 1) prefills prompts of >= R4DX_Q4_HYBRID_MIN rows (default
+  // 1024) as a two-GPU layer pipeline over both ranks' shards, then decodes as --tp 2.
+  int64_t hybrid_split = g.hybrid_split;
+  if (const std::string e = GetEnvVar("R4DX_Q4_HYBRID"); !e.empty() && e != "0") {
+    hybrid_split = e == "on" ? tp_info.layers_present / 2 - 1 : std::stoll(e);
+  }
+  if (hybrid_split > 0) {
+    if (noop) throw std::invalid_argument("Qwen4MoeTpModel::Load: hybrid prefill needs a real or emulated transport");
+    m->hybrid_ = std::make_shared<Qwen4MoeHybridShared>();
+    for (const auto& s : m->ranks_) m->hybrid_->heartbeat[s->rank] = &s->worker->Heartbeat();
+    if (const std::string e = GetEnvVar("R4DX_Q4_HYBRID_MIN"); !e.empty()) m->hybrid_min_rows_ = std::stoll(e);
+    std::fprintf(stderr, "[r4dx-tp] hybrid prefill: layers [0, %lld) on rank 0, [%lld, %lld) on rank 1, prompts >= %lld rows\n",
+                 static_cast<long long>(hybrid_split), static_cast<long long>(hybrid_split),
+                 static_cast<long long>(tp_info.layers_present), static_cast<long long>(m->hybrid_min_rows_));
+  }
   m->Run(m->AllSlots(),
          [&](RankSlot& s) {
            Qwen4MoeModelOptions ro = g;
+           ro.hybrid_split = hybrid_split;
+           ro.hybrid = m->hybrid_;
            ro.ngram_share = ngram_share;
            ro.tp_world = tp.world;
            ro.tp_rank = s.rank;
@@ -891,6 +908,13 @@ StepProfile Qwen4MoeTpModel::PrefillProfiled(const std::vector<int32_t>&) {
 // ---- forward ------------------------------------------------------------------------------------
 
 std::vector<float> Qwen4MoeTpModel::Prefill(const std::vector<int32_t>& token_ids) {
+  if (hybrid_ && static_cast<int64_t>(token_ids.size()) >= hybrid_min_rows_) {
+    hybrid_->Reset();
+    std::vector<std::vector<float>> r =
+        RunCollective([ids = token_ids](Qwen4MoeModel& m, int) { return m.PrefillHybrid(ids); });
+    RequireAllEqual(r, "PrefillHybrid logits");
+    return std::move(r[0]);
+  }
   std::vector<std::vector<float>> r = RunCollective([ids = token_ids](Qwen4MoeModel& m, int) { return m.Prefill(ids); });
   RequireAllEqual(r, "Prefill logits");
   return std::move(r[0]);

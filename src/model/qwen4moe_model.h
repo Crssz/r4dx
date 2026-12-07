@@ -26,6 +26,7 @@
 
 #include <cstdint>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -121,6 +122,76 @@ class Qwen4MoeNgramShare {
   bool failed_ = false;
 };
 
+// docs/qwen4moe-hybrid.md: what the two rank threads of a hybrid prefill share (Qwen4MoeTpModel owns it). Rank 0 runs layers
+// [0, split) with both shards on its GPU and hands each chunk's residual to rank 1 through a two-slot host ring; rank 1 runs
+// [split, L) and hands the last row back for the (ordinary, collective) head; then each rank sends the other the state of the
+// complement shards it computed. Every wait gives up on an abort of the TP group, a failed peer or a 10-minute deadline, and
+// bumps this rank's heartbeat so the facade's progress watchdog sees a live rank.
+class Qwen4MoeHybridShared {
+ public:
+  enum Counter { kFilled = 0, kConsumed, kLastRow, kWarmPosted, kWarmDone, kStatePosted, kStateDone, kCounters };
+  std::atomic<uint64_t>* heartbeat[2] = {nullptr, nullptr};  // the facade's rank workers' (set at load)
+  uint64_t leader_ngram_serial = 0;  // rank 0's n-gram serial after the chunks (written before kStatePosted, read after it)
+
+  void Reset() {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& c : c_) c = 0;
+    failed_ = false;
+  }
+  void Fail() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      failed_ = true;
+    }
+    cv_.notify_all();
+  }
+  void Set(Counter c, int64_t v) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      c_[c] = std::max(c_[c], v);
+    }
+    cv_.notify_all();
+  }
+  void Add(Counter c) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      ++c_[c];
+    }
+    cv_.notify_all();
+  }
+  void WaitAtLeast(Counter c, int64_t v, int rank, core::TpComm* comm) {
+    std::unique_lock<std::mutex> lk(mu_);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(10);
+    while (c_[c] < v) {
+      if (failed_) throw core::TpAbortedError("hybrid prefill: the other rank failed");
+      if (comm != nullptr && comm->Aborted()) throw core::TpAbortedError("hybrid prefill: the TP group aborted");
+      if (std::chrono::steady_clock::now() > deadline) throw core::TpTimeoutError("hybrid prefill: wait timed out");
+      Beat(rank);
+      cv_.wait_for(lk, std::chrono::milliseconds(20));
+    }
+  }
+  void Beat(int rank) {
+    if (rank >= 0 && rank < 2 && heartbeat[rank] != nullptr) heartbeat[rank]->fetch_add(1, std::memory_order_relaxed);
+  }
+  // Pinned scratch, sized on first use by whichever rank gets there first.
+  uint16_t* Slot(int b, size_t elems) { return Grow(slot_[b], elems); }
+  uint16_t* Tail(size_t elems) { return Grow(tail_, elems); }
+  std::vector<uint8_t>& Blob(int rank) { return blob_[rank]; }
+
+ private:
+  uint16_t* Grow(core::PinnedBuffer<uint16_t>& b, size_t elems) {
+    std::lock_guard<std::mutex> lk(alloc_mu_);
+    if (b.size() < elems) b = core::PinnedBuffer<uint16_t>(elems);
+    return b.data();
+  }
+  std::mutex mu_, alloc_mu_;
+  std::condition_variable cv_;
+  int64_t c_[kCounters] = {};
+  bool failed_ = false;
+  core::PinnedBuffer<uint16_t> slot_[2], tail_;
+  std::vector<uint8_t> blob_[2];
+};
+
 struct Qwen4MoeModelOptions {
   std::string container_path;
   // Body layout (GDN / QSA / expert linears): the container's own -- trellis for a trellis container, bf16 or w4a16 for
@@ -167,6 +238,11 @@ struct Qwen4MoeModelOptions {
   const Qwen4MoeContainerInfo* pre_inspected = nullptr;
   // Optional TP=2 shared expert batch reader.
   std::shared_ptr<TpExpertBatchShare> tp_expert_share;
+  // ---- hybrid prefill (docs/qwen4moe-hybrid.md; --tp 2 only). hybrid_split > 0: rank 0 also loads rank 1's shards of layers
+  // [0, hybrid_split), rank 1 rank 0's shards of [hybrid_split, L), and PrefillHybrid runs the prompt as a two-GPU pipeline
+  // over them. Both ranks get the same `hybrid`.
+  int64_t hybrid_split = 0;
+  std::shared_ptr<Qwen4MoeHybridShared> hybrid;
 
   // ---- batched decode (docs/qwen4moe-batch.md) ----
   // 0 = off (nothing allocated, no code path differs). 1..16 sizes that many batch slots of `batch_ctx` tokens next to the single sequence on
@@ -288,6 +364,11 @@ class Qwen4MoeModel {
   // Feeds `token_ids` (>= 1) in chunks of 256 and returns the fp32 logits [vocab] of the last one (the lm_head's bf16
   // output widened). Continues the sequence at PositionCount().
   std::vector<float> Prefill(const std::vector<int32_t>& token_ids);
+  // docs/qwen4moe-hybrid.md: the same prefill as a two-GPU layer pipeline over both ranks' shards (collective: both ranks call
+  // it with the same tokens; needs hybrid_split > 0, no MTP / DFlash / images / batch slots). Leaves both ranks exactly where
+  // Prefill would, and returns the same logits.
+  bool HybridReady() const { return hybrid_ != nullptr; }
+  std::vector<float> PrefillHybrid(const std::vector<int32_t>& token_ids);
   std::vector<float> DecodeStep(int32_t token_id);
   int32_t DecodeStepGreedy(int32_t token_id);
   int32_t DecodeStepSampled(int32_t token_id, const kernels::SampleParams& params, std::mt19937_64& rng);
@@ -375,11 +456,17 @@ class Qwen4MoeModel {
 
   // Declaration order is destruction order reversed: the stages (which borrow the containers' weights) go first.
   std::vector<std::unique_ptr<Qwen4MoeContainer>> containers_;
+  std::unique_ptr<Qwen4MoeContainer> comp_container_;  // hybrid: the other rank's shards of this rank's pipeline range
   std::vector<std::unique_ptr<Qwen4MoeStage>> stages_;
+  std::shared_ptr<Qwen4MoeHybridShared> hybrid_;
+  bool ngram_solo_ = false;  // hybrid prefill on the n-gram leader: the follower takes no rows, so no publish / consume waits
   // n-gram path
   bool ple_enabled_ = false;
   bool gdn_recurrent_ = false;
   std::optional<qwen4moe::NgramSidecarHeader> ngram_header_;
+  // v2 sidecar (docs/qwen4moe-iqr.md): fp8 e4m3 rows, read packed into the bf16 buffer and widened in place by this table
+  bool ngram_fp8_ = false;
+  std::array<uint16_t, 256> ngram_fp8_lut_{};
   std::unique_ptr<qwen4moe::NgramIds> ngram_ids_;
   std::unique_ptr<qwen4moe::NgramCachedReader> ngram_reader_;
   // Two buffer pairs: chunk k reads into ngram_cur_, the prefetch of chunk k + 1 into the other one.

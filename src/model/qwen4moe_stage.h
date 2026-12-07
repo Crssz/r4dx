@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "qwen4moe_config.h"
+#include "qwen4moe_edit.h"
 #include "qwen4moe_gdn.h"
 #include "quant_linear.h"
 #include "r4dx/core/tp_comm.hpp"
@@ -190,6 +191,9 @@ struct Qwen4MoeStageOptions {
   // A Qwen4MoeChunk with `dual` set then runs only that range, each layer's split sections (mixer, MoE) once per shard with the two
   // partials summed locally (the all-reduce's add) instead of through tp_comm. Needs tp_world == 2, spec_window == 1, no batch slots.
   std::vector<Qwen4MoeLayerRefs> complement;
+  // ---- runtime residual-writer edit (docs/qwen4moe-edit.md, qwen4moe_edit.h): applied to the mixer / MoE block outputs of the
+  // layers it lists, after the all-reduce and before the hyper-connection inject. Null = none.
+  std::shared_ptr<const Qwen4MoeEdit> edit;
 };
 
 // Test hook: a named intermediate of the forward pass, handed to the callback with a DEVICE pointer that is valid on

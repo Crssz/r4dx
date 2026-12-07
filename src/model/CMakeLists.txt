@@ -181,6 +181,7 @@ set(R4DX_MODEL_SOURCES
   # qwen4moe_weights.h), the two-stage model (container side) and the TextModel wrapper + LoadQwen4MoeTextModel.
   qwen4moe_gdn.cpp
   qwen4moe_stage.cpp
+  qwen4moe_edit.cpp
   qwen4moe_model.cpp
   qwen4moe_tp_model.cpp
   qwen4moe_local_text_model.cpp

@@ -44,6 +44,7 @@
 #include "r4dx/model/qwen4moe/moe_w4a16_grouped.h"
 #include "r4dx/model/qwen4moe/ple_layer.h"
 #include "r4dx/model/qwen4moe/qsa.h"
+#include "r4dx/model/qwen4moe/rank_edit.h"
 #include "tp/tp_vocab.h"
 
 namespace r4dx::model {
@@ -188,6 +189,10 @@ namespace {
 struct LayerRt {
   int64_t index = 0;
   bool qsa = false;
+  // runtime residual-writer edit (Qwen4MoeStageOptions::edit): B [hidden, edit_k] fp32 per block, empty = not edited
+  int edit_k = 0;
+  core::DeviceBuffer<float> edit_mixer, edit_moe;
+  float edit_mixer_s = 0.0f, edit_moe_s = 0.0f;
   std::deque<QuantLinear> views;  // borrowed bf16 linears (stable addresses: HyperConn etc. keep pointers)
   std::unique_ptr<qwen4moe::HyperConn> hc_attn, hc_mlp;
 
@@ -722,6 +727,15 @@ struct Qwen4MoeStage::Impl {
   // partials (r4dx_tp_add_bf16: the all-reduce's own add, bf16(f32(a) + f32(b)), so the sum matches --tp 2 bit for bit);
   // otherwise the all-reduce.
   void ReduceSplit(LayerRt& L, const Qwen4MoeChunk& c, int64_t rows, bool mixer);
+  // The runtime residual-writer edit (Qwen4MoeStageOptions::edit) on blk rows [row0, row0 + rows): the block's FULL output
+  // (after the all-reduce / dual add), before its inject. No-op on an unedited layer.
+  void ApplyEdit(const LayerRt& L, bool mixer, int64_t rows, int64_t row0 = 0) {
+    const core::DeviceBuffer<float>& b = mixer ? L.edit_mixer : L.edit_moe;
+    if (b.empty() || rows <= 0) return;
+    qwen4moe::Check(kCtx, q4x_rank_edit_bf16(blk.data() + row0 * hidden, rows, static_cast<int>(hidden), b.data(), L.edit_k,
+                                       mixer ? L.edit_mixer_s : L.edit_moe_s, stream.get()),
+                    "rank edit");
+  }
   LayerRt& StateLayer(int64_t layer, bool complement) {
     if (complement) return Comp(layer);
     if (layer < first || layer >= end) Fail("layer " + std::to_string(layer) + " is outside this stage");
@@ -905,6 +919,24 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     auto L = std::make_unique<LayerRt>();
     L->index = r.index;
     L->qsa = r.qsa;
+    if (options.edit && !is_mtp && !is_comp) {  // a complement layer's output is edited through its own layer (ReduceSplit)
+      const auto it = options.edit->layers.find(r.index);
+      if (it != options.edit->layers.end()) {
+        const Qwen4MoeEditLayer& e = it->second;
+        if (options.edit->hidden != cfg.hidden_size) Fail("edit hidden size does not match the model");
+        L->edit_k = e.k;
+        if (e.has_mixer) {
+          L->edit_mixer = core::DeviceBuffer<float>(e.mixer.basis.size());
+          L->edit_mixer.CopyFromHost(e.mixer.basis);
+          L->edit_mixer_s = e.mixer.strength;
+        }
+        if (e.has_moe) {
+          L->edit_moe = core::DeviceBuffer<float>(e.moe.basis.size());
+          L->edit_moe.CopyFromHost(e.moe.basis);
+          L->edit_moe_s = e.moe.strength;
+        }
+      }
+    }
     L->hc_attn = make_hc(*L, r.hc_attn, is_mtp ? "mtp.hc.attn" : "hc.attn");
     L->hc_mlp = make_hc(*L, r.hc_mlp, is_mtp ? "mtp.hc.mlp" : "hc.mlp");
     bump(L->hc_attn->ArenaBytes(R));
@@ -2129,6 +2161,7 @@ void Qwen4MoeStage::Impl::RunMlpSmall(LayerRt& L, int64_t T, bool pre_normed, co
   }
   AllReduceBlock(T);
   PfMark("allreduce");
+  ApplyEdit(L, /*mixer=*/false, T);
   arena.Reset();
   if (next_norm_w != nullptr) {
     qwen4moe::Check(kCtx,
@@ -2266,16 +2299,21 @@ void Qwen4MoeStage::Impl::RunLayersOverlap(const Qwen4MoeChunk& c, bool bounded,
   const int64_t n0 = ((T / 2 + 63) / 64) * 64;
   const int64_t r0s[2] = {0, n0}, ns[2] = {n0, T - n0};
   const qwen4moe::HyperConn* pending[2] = {nullptr, nullptr};  // the block whose inject waits on that half's all-reduce
+  const LayerRt* pending_layer[2] = {nullptr, nullptr};          // its layer and section, for the runtime edit
+  bool pending_mixer[2] = {false, false};
   auto finish = [&](int hh) {
     if (pending[hh] == nullptr) return;
     R4DX_HIP_CHECK(hipStreamWaitEvent(s, ov_ar[hh], 0));
     const int64_t r0 = r0s[hh];
+    ApplyEdit(*pending_layer[hh], pending_mixer[hh], ns[hh], r0);
     pending[hh]->Inject(s, h.data() + r0 * wide, blk.data() + r0 * hidden, inj.data() + r0 * hc, ns[hh],
                         h.data() + r0 * wide);
     PfMark("hc");
     pending[hh] = nullptr;
   };
-  auto all_reduce = [&](int hh, const qwen4moe::HyperConn* block) {
+  auto all_reduce = [&](int hh, const qwen4moe::HyperConn* block, const LayerRt& L, bool mixer) {
+    pending_layer[hh] = &L;
+    pending_mixer[hh] = mixer;
     R4DX_HIP_CHECK(hipEventRecord(ov_done[hh], s));
     R4DX_HIP_CHECK(hipStreamWaitEvent(as, ov_done[hh], 0));
     if (!ProfSkip("ar")) comm->AllReduceSumBf16Rows(blk.data() + r0s[hh] * hidden, ns[hh], hidden, as);
@@ -2330,7 +2368,7 @@ void Qwen4MoeStage::Impl::RunLayersOverlap(const Qwen4MoeChunk& c, bool bounded,
         PfMark("gdn");
       }
       arena.Reset();
-      all_reduce(hh, L.hc_attn.get());
+      all_reduce(hh, L.hc_attn.get(), L, /*mixer=*/true);
     }
     // MoE
     for (int hh = 0; hh < 2; ++hh) {
@@ -2342,7 +2380,7 @@ void Qwen4MoeStage::Impl::RunLayersOverlap(const Qwen4MoeChunk& c, bool bounded,
       PfMark("hc");
       RunMoeRows(L, r0, n);
       arena.Reset();
-      all_reduce(hh, L.hc_mlp.get());
+      all_reduce(hh, L.hc_mlp.get(), L, /*mixer=*/false);
     }
   }
   finish(0);
@@ -2529,6 +2567,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
           m.arena.Reset();
           m.RunGdn(GL, c);
           m.AllReduceBlock(T);
+          m.ApplyEdit(GL, /*mixer=*/true, T);
           m.arena.Reset();
           if (norm_fused) {
             qwen4moe::Check(kCtx,
@@ -2603,6 +2642,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
       m.PfMark("allreduce");
     }
     m.arena.Reset();
+    m.ApplyEdit(L, /*mixer=*/true, T);
     m.CapBf16(L.index, "attn_out", m.blk.data(), T, m.hidden, c.first_pos);
     if (norm_fused) {
       qwen4moe::Check(kCtx,
@@ -2677,6 +2717,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
         m.PfMark("allreduce");
       }
       m.arena.Reset();
+      m.ApplyEdit(L, /*mixer=*/false, T);
       m.CapBf16(L.index, "moe_out", m.blk.data(), T, m.hidden, c.first_pos);
       if (next_norm_w != nullptr) {
         qwen4moe::Check(kCtx,

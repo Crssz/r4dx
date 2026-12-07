@@ -502,6 +502,17 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
   }
   const double containers_ms = MsSince(t_cont0);
   const auto t_stages0 = Clock::now();
+  // docs/qwen4moe-edit.md: a container carrying __metadata__.edit (tools/qwen4moe/rad/embed_edit.py) gets that residual-
+  // writer edit (OpenUncensored's directional ablation) applied to its block outputs: the container's weights were quantized
+  // from the unedited checkpoint, the edit makes it run the edited model.
+  const Qwen4MoeContainerInfo& edit_info = m.containers_.front()->Info();
+  const std::shared_ptr<const Qwen4MoeEdit> edit =
+      LoadQwen4MoeEdit(edit_info.path, edit_info.metadata, cfg.hidden_size, cfg.num_hidden_layers);
+  if (edit) {
+    std::fprintf(stderr, "[r4dx::q4] embedded edit (%s): %zu layers (%lld..%lld)\n", edit->source.c_str(),
+                 edit->layers.size(), static_cast<long long>(edit->layers.begin()->first),
+                 static_cast<long long>(edit->layers.rbegin()->first));
+  }
   for (size_t s = 0; s < ranges.size(); ++s) {
     const Range& r = ranges[s];
     const Qwen4MoeContainer& c = *m.containers_[s];
@@ -526,6 +537,7 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     so.tp_comm = options.tp_comm;
     so.tp_submit_layers = options.tp_submit_layers;
     so.tp_max_inflight_units = options.tp_max_inflight_units;
+    so.edit = edit;
     if (m.comp_container_) {
       for (int64_t i = comp_lo; i < comp_hi; ++i) so.complement.push_back(LayerRefs(*m.comp_container_, i));
     }

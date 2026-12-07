@@ -130,11 +130,21 @@ class QsaLayerCore {
   // score scratch stays this object's (one launch chain after another on the stream). T == 1 is the decode launch chain, byte for byte.
   uint16_t* Forward(hipStream_t stream, core::Arena& arena, const QsaInputs& in, const QsaWeights& w,
                     attention::PagedKvCache& kv, int first_pos, int T, const int32_t* positions,
-                    const int32_t* rope3 = nullptr, QsaSeqState* seq = nullptr, uint16_t* out = nullptr);
+                    const int32_t* rope3 = nullptr, QsaSeqState* seq = nullptr, uint16_t* out = nullptr,
+                    const QsaLayerCore* sel_from = nullptr);
+  // sel_from (docs/qwen4moe-hybrid.md, the dual-shard stage): another core of the same layer that has just run Forward over the
+  // SAME rows (the other TP shard: the indexer is replicated, so both pick the same blocks). This call then skips the block
+  // keys, scores and select and attends over sel_from's selection; this core's block keys are left stale.
 
   // Copies the first `pos` positions of this layer's own state (raw keys, block keys, rope table) into `seq` and marks them valid
   // (BatchImport). Enqueued on `stream`; `seq` must hold at least `pos` positions.
   void ExportState(QsaSeqState& seq, int pos, hipStream_t stream) const;
+  // The same state of the first `pos` positions as one host blob (docs/qwen4moe-hybrid.md: the state hand-off between the two
+  // GPUs): HostStateBytes(pos) bytes, raw keys | block keys | rope table. CopyStateFromHost also sets ValidPositions() = pos.
+  // Both enqueue on `stream`; the caller synchronizes before reading / reusing `host`.
+  size_t HostStateBytes(int pos) const;
+  void CopyStateToHost(void* host, int pos, hipStream_t stream) const;
+  void CopyStateFromHost(const void* host, int pos, hipStream_t stream);
 
   // ---- diagnostics / tests ----
   // Selection of the LAST Forward, rows = chunk rows: sel_tokens [kMaxChunk, SelectStride()] int32 (ascending

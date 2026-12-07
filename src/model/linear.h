@@ -408,4 +408,19 @@ bool TrellisFusionEnabled();
 bool SharedTrellisInput(hipStream_t stream, core::Arena& arena, const uint16_t* x, int64_t M,
                         const QuantLinear* const* ws, int n, PreQuantizedActivation* pre);
 
+// IQR rot128 sharing (docs/qwen4moe-prefill-10k.md P3): declares that `rot` [M, K] bf16 already holds
+// r4dx_iqr_rot128_bf16(src, rot, M, K) on the calling thread's current stream. Any ApplyLinear with w.rot128
+// whose input is a contiguous row slice of `src` with matching K reuses the corresponding slice of `rot`
+// instead of launching rot128 again (bit-identical).
+class PreRotatedActivationScope {
+ public:
+  PreRotatedActivationScope(const uint16_t* src, const uint16_t* rot, int64_t M, int64_t K);
+  ~PreRotatedActivationScope();
+  PreRotatedActivationScope(const PreRotatedActivationScope&) = delete;
+  PreRotatedActivationScope& operator=(const PreRotatedActivationScope&) = delete;
+
+ private:
+  const void* prev_ = nullptr;
+};
+
 }  // namespace r4dx::model

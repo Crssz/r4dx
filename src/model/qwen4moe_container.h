@@ -94,6 +94,11 @@ struct Qwen4MoeContainerInfo {
   int64_t hc_final_bytes = 0;    // device 1
   int64_t lm_head_bytes = 0;     // device 1
   bool has_mtp = false;          // container carries mtp.* (--mtp on at convert time)
+  // docs/qwen4moe-iqr.md: a StillDeadcode IQR container (tools/qwen4moe/rad/rad_to_r4dx.py): __metadata__.quant.rot128
+  // present; trunk, shared experts and lm_head are w8a16 (body and head layouts forced to it), the named linears take
+  // the rotated activation, routed experts are iqrmad / w8a16 with bf16 outliers.
+  bool iqr = false;
+  std::vector<std::string> rot128;  // sorted: __metadata__.quant.rot128.linears
   int64_t mtp_device_bytes = 0;  // device bytes of mtp.* (weights + tickets)
 
   std::vector<int64_t> PerLayerDeviceBytes() const;

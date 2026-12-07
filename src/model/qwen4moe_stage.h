@@ -96,6 +96,16 @@ struct Qwen4MoeMoeMxfp8Pointers {
   const uint64_t* down_ws = nullptr;
 };
 
+// docs/qwen4moe-iqr.md: the [E] device pointer tables of an IQR layer's routed experts (ExpertClassStorage::iqr_*);
+// kind 1 = iqrmad (codes / rs / cf), 2 = rotated w8a16 (wq / ws). bf16 tables hold the outlier experts (0 elsewhere).
+struct Qwen4MoeMoeIqrPointers {
+  int kind = 0;
+  const uint64_t *gate_up_a = nullptr, *gate_up_b = nullptr, *gate_up_c = nullptr;  // mad: codes, rs, cf; w8: wq, ws
+  const uint64_t *down_a = nullptr, *down_b = nullptr, *down_c = nullptr;
+  const uint64_t *gate_up_bf16 = nullptr, *down_bf16 = nullptr;
+  bool gate_up_has_bf16 = false, down_has_bf16 = false;
+};
+
 struct Qwen4MoeMoeRefs {
   const uint16_t* router = nullptr;                   // bf16 [experts, hidden]
   const QuantLinear* shared_gate_proj = nullptr;      // [shared_inter, hidden]
@@ -107,6 +117,7 @@ struct Qwen4MoeMoeRefs {
   Qwen4MoeMoeTrellisPointers trellis_ptrs;
   Qwen4MoeMoeW4a16Pointers w4a16_ptrs;
   Qwen4MoeMoeMxfp8Pointers mxfp8_ptrs;
+  Qwen4MoeMoeIqrPointers iqr_ptrs;
 };
 
 struct Qwen4MoePleRefs {
@@ -175,6 +186,10 @@ struct Qwen4MoeStageOptions {
   // tokens), N PLE conv states per PLE layer. Needs spec_window == 1 and no MTP layer; batch_ctx a multiple of 16 and <= max_ctx.
   int batch_slots = 0;
   int64_t batch_ctx = 0;
+  // ---- hybrid prefill (docs/qwen4moe-hybrid.md): the OTHER rank's shards of a contiguous range of this stage's layers, in order.
+  // A Qwen4MoeChunk with `dual` set then runs only that range, each layer's split sections (mixer, MoE) once per shard with the two
+  // partials summed locally (the all-reduce's add) instead of through tp_comm. Needs tp_world == 2, spec_window == 1, no batch slots.
+  std::vector<Qwen4MoeLayerRefs> complement;
 };
 
 // Test hook: a named intermediate of the forward pass, handed to the callback with a DEVICE pointer that is valid on
@@ -229,6 +244,8 @@ struct Qwen4MoeChunk {
   // Test hook (layer-isolated runs): >= 0 runs ONLY the layer with this global index over the loaded residual, leaving the
   // other layers' state untouched. -1 = every layer of the stage.
   int64_t only_layer = -1;
+  // Hybrid prefill (Qwen4MoeStageOptions::complement): run only the complement's layer range, both shards, no tp_comm.
+  bool dual = false;
 };
 
 struct Qwen4MoeHeadRequest {
@@ -324,6 +341,19 @@ class Qwen4MoeStage {
 
   // ---- sequence state -----------------------------------------------------------------------------------------------
   void Reset();  // GDN state, PLE conv state, QSA bookkeeping; synchronous
+
+  // ---- hybrid prefill state hand-off (docs/qwen4moe-hybrid.md) ------------------------------------------------------------
+  // The complement's layer range [ComplementFirst(), ComplementEnd()) (empty without one).
+  int64_t ComplementFirst() const;
+  int64_t ComplementEnd() const;
+  // The sequence state of layer `layer` over positions [0, pos) as one host blob: the rank-split part (GDN recurrent + conv
+  // state, the QSA fp8 KV blocks) of the complement's shard (`complement`) or of this rank's own, then the replicated part (QSA
+  // index keys / rope table, PLE conv state). The shard's layout is the rank's own, so a blob exported from the complement on
+  // one GPU imports into the other rank's own layer on the other GPU byte for byte. Import into the complement skips the PLE
+  // conv state (the complement runs no PLE). Both synchronize the stream.
+  size_t LayerStateBytes(int64_t layer, int64_t pos) const;
+  void ExportLayerState(int64_t layer, bool complement, int64_t pos, uint8_t* host);
+  void ImportLayerState(int64_t layer, bool complement, int64_t pos, const uint8_t* host);
   // Copies the live GDN + PLE state into the spare copy (needs options.prompt_checkpoint). Synchronous.
   void SaveCheckpoint();
   // Copies it back and rewinds the QSA layers to `pos` positions. Synchronous.

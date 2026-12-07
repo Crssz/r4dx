@@ -35,4 +35,9 @@ int q4x_hc_pf_up_mix(const void* mid, const void* w_up, const void* h, const voi
 // h_out = h + broadcast(block_out) * inj (h_out may alias h), 8 channels per thread.
 int q4x_hc_pf_inject(const void* h, const void* block_out, const void* inj, void* h_out, int64_t rows, int hidden, void* stream);
 
+// Fused Inject + next block's Stats (inv_out[row, g] = rsqrt(mean(h_out[row, g]^2) + eps)). Bit-identical to
+// q4x_hc_pf_inject followed by q4x_hc_pf_stats; skips re-reading h_out from VRAM.
+int q4x_hc_pf_inject_stats(const void* h, const void* block_out, const void* inj, void* h_out, void* inv_out,
+                           int64_t rows, float eps, int hidden, void* stream);
+
 }  // extern "C"

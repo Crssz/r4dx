@@ -21,7 +21,9 @@
 //     208  u64[16]     head primes (per-head vocabulary sizes)
 //     336  u64         padded_rows
 //     344  u8[32]      sha256 of the body
-//     376              zero padding up to 4096
+//     376  u32         (v2 only) elem: 0 bf16 rows, 1 fp8 e4m3 rows (row_bytes = head_dim)
+//     380  f32         (v2 only) scale: an fp8 row's value is code * scale (docs/qwen4moe-iqr.md)
+//     376 / 384        zero padding up to 4096
 //
 // Open parses and validates the header and checks the file size; it never reads the body (95 GiB for the
 // real table). VerifyBodySha256 hashes the whole body and is meant for tools, not for model load.
@@ -37,7 +39,8 @@ namespace r4dx::model::qwen4moe {
 
 struct NgramSidecarHeader {
   static constexpr size_t kHeaderBytes = 4096;
-  static constexpr uint32_t kVersion = 1;
+  static constexpr uint32_t kVersion = 1;    // bf16 rows
+  static constexpr uint32_t kVersionFp8 = 2;  // v2: + elem, scale (fp8 e4m3 rows, IQR containers)
   static constexpr uint32_t kHeads = 16;
   // Swift-1.5-Qwen3.8-Flash-Next defaults; runtime paths must use the instance fields `head_dim` / `row_bytes`.
   static constexpr uint32_t kHeadDim = 160;
@@ -59,6 +62,8 @@ struct NgramSidecarHeader {
   std::array<uint64_t, kHeads> head_primes{};
   uint64_t padded_rows = 0;
   std::array<uint8_t, 32> body_sha256{};
+  uint32_t elem = 0;   // 0 bf16, 1 fp8 e4m3 (v2)
+  float scale = 1.0f;  // fp8 rows: value = code * scale
 
   // Strict parse of the first 4096 bytes (`len` must be >= kHeaderBytes): magic, version, the geometry the
   // runtime is built for (heads 16, head_dim 160, row_bytes 320, 3-grams, 8 heads per order), zero padding,

@@ -186,6 +186,11 @@ struct QuantLinear {
   // N and K are the rank's under tensor parallelism (whole 16-row tiles, whole 32-K groups).
   core::DeviceBuffer<uint8_t> mx_wq;
   core::DeviceBuffer<uint8_t> mx_ws;
+
+  // IQR (docs/qwen4moe-iqr.md): the stored weight is W . H per 128-column block (H the unnormalised Sylvester Hadamard,
+  // its 1/128 folded into the scales), so ApplyLinear first rotates the activation, x -> x . H per 128 columns
+  // (r4dx_iqr_rot128_bf16), and multiplies that by the stored weight. Set from __metadata__.quant.rot128.linears.
+  bool rot128 = false;
 };
 
 }  // namespace r4dx::model

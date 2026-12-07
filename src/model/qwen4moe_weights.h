@@ -69,6 +69,21 @@ struct ExpertClassStorage {
   core::DeviceBuffer<uint8_t> mx_ws;       // kMxfp8: E * N * K / 32 (E8M0 bytes)
   core::DeviceBuffer<uint64_t> mx_wq_ptrs;  // kMxfp8: [E] device pointers into mx_wq (the grouped kernels' tables)
   core::DeviceBuffer<uint64_t> mx_ws_ptrs;  // kMxfp8: [E] device pointers into mx_ws
+
+  // IQR (docs/qwen4moe-iqr.md): a class whose experts are iqrmad (iq4r) or rotated w8a16 (iq8r), with a few experts
+  // stored bf16 (the .rad's outliers). Every [E] pointer table holds 0 for an expert not in that form, so the grouped
+  // kernels of each form skip it and the passes of the two forms write disjoint pairs.
+  enum class Iqr { kNone, kMad, kW8 } iqr = Iqr::kNone;
+  core::DeviceBuffer<uint32_t> iqr_codes;   // kMad: E * N * K / 8 (iqr_gemm.h unit order)
+  core::DeviceBuffer<float> iqr_rs;         // kMad: E * N
+  core::DeviceBuffer<float> iqr_cf;         // kMad: E * K / 128
+  core::DeviceBuffer<uint64_t> iqr_codes_ptrs, iqr_rs_ptrs, iqr_cf_ptrs;  // kMad: [E]
+  core::DeviceBuffer<uint8_t> iqr_w8_wq;    // kW8: E * N * K (w8a16 order, the weight times H)
+  core::DeviceBuffer<uint16_t> iqr_w8_ws;   // kW8: E * N * K / 128
+  core::DeviceBuffer<uint64_t> iqr_w8_wq_ptrs, iqr_w8_ws_ptrs;  // kW8: [E]
+  core::DeviceBuffer<uint16_t> iqr_bf16;    // the bf16 experts, back to back: n_bf16 * N * K (unrotated)
+  core::DeviceBuffer<uint64_t> iqr_bf16_ptrs;  // [E]
+  int64_t iqr_n_bf16 = 0;
 };
 
 // One routed expert's two linears: views into the class storages of the same MoeWeights.

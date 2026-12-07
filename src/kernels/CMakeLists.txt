@@ -255,6 +255,24 @@ add_custom_command(
 )
 set_source_files_properties("${R4DX_W8A16_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
 target_sources(r4dx_kernels PRIVATE "${R4DX_W8A16_OBJ}")
+# ---- IQR weights (docs/qwen4moe-iqr.md) --------------------------------------------------------------------------
+# iqr_gemm.hip: the rot128 activation transform and the computed-trellis (iqrmad) expert GEMV / grouped GEMM
+# (include/r4dx/kernels/iqr_gemm.h). Own hipcc object, r4dx_kernels.hip's flags.
+set(R4DX_IQR_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/iqr_gemm.hip")
+set(R4DX_IQR_OBJ "${R4DX_KERNELS_OBJ_DIR}/iqr_gemm.obj")
+add_custom_command(
+  OUTPUT "${R4DX_IQR_OBJ}"
+  COMMAND "${CMAKE_COMMAND}" -E env "PATH=${R4DX_KERNELS_HIPCC_PATH}"
+          "${R4DX_HIPCC}" ${R4DX_KERNELS_FLAGS} -c "${R4DX_IQR_SRC}" -o "${R4DX_IQR_OBJ}"
+  DEPENDS "${R4DX_IQR_SRC}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/include/r4dx/kernels/iqr_gemm.h"
+          "${CMAKE_CURRENT_SOURCE_DIR}/include/r4dx/kernels/kernels.h"
+          "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/libr4d/r4d_gdn_wmma.h"
+  COMMENT "hipcc (${R4D_GFX_ARCH}) iqr_gemm.obj"
+  VERBATIM
+)
+set_source_files_properties("${R4DX_IQR_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+target_sources(r4dx_kernels PRIVATE "${R4DX_IQR_OBJ}")
 # ---- Inkling2 (docs/inkling2-plan.md 4.1, 5) ------------------------------------------------------------------------
 # mxfp8_gemm.hip: r4dx_gemm_mxfp8_nt (include/r4dx/kernels/mxfp8_gemm.h), a copy-adapt of w8a16_gemm.hip for e4m3 weights
 # with E8M0 per-32 scales. inkling2_kernels.hip: the Inkling2 device pieces and the bias + sink reference attention

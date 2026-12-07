@@ -452,6 +452,12 @@ target_include_directories(test_w8a16_gemm PRIVATE "${CMAKE_SOURCE_DIR}/src/conv
 set_source_files_properties(test_w8a16_gemm.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
 add_test(NAME test_w8a16_gemm COMMAND test_w8a16_gemm)
 set_tests_properties(test_w8a16_gemm PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=1")
+# test_iqr_gemm: GPU, the IQR rot128 / iqrmad kernels (docs/qwen4moe-iqr.md) against CPU references.
+#   ctest --test-dir build\win-hip -R "^test_iqr_gemm$" --output-on-failure
+add_executable(test_iqr_gemm test_iqr_gemm.cpp)
+target_link_libraries(test_iqr_gemm PRIVATE r4dx_core r4dx_kernels r4d_core)
+add_test(NAME test_iqr_gemm COMMAND test_iqr_gemm)
+set_tests_properties(test_iqr_gemm PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=1")
 # tool_w8a16_gemm_bench: GPU bench (not a ctest), w8a16 vs r4d_gemm_bf16_nt_m64 / r4d_gemm_w4a16_nt_m64 over a
 # pooled working set, geometry sweep, writes gemm_tuning_table_w8a16.inc rows with --inc-out:
 #   $env:HIP_VISIBLE_DEVICES='1'; build\win-hip\tests\kernels\tool_w8a16_gemm_bench.exe --inc-out x.inc

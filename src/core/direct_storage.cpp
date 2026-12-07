@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include <pdh.h>
 #include <wrl/client.h>
 
 #include <dstorage.h>
@@ -332,6 +333,59 @@ DirectLoadScope::~DirectLoadScope() {
 bool DirectLoadScope::TryRead(const std::wstring& path, uint64_t offset, uint64_t bytes, void* dst) {
   if (!t_loader || bytes < kMinBytes) return false;
   return t_loader->Read(path, offset, bytes, dst);
+}
+
+LocalVramBudget QueryLocalVramBudget(int hip_device) {
+  LocalVramBudget out;
+  char luid[8];
+  unsigned mask = 0;
+  if (hipDeviceGetLuid(luid, &mask, hip_device) != hipSuccess) return out;
+  ComPtr<IDXGIFactory4> dxgi;
+  if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&dxgi)))) return out;
+  LUID l;
+  std::memcpy(&l, luid, sizeof l);
+  ComPtr<IDXGIAdapter3> adapter;
+  if (FAILED(dxgi->EnumAdapterByLuid(l, IID_PPV_ARGS(&adapter)))) return out;
+  DXGI_ADAPTER_DESC1 desc{};
+  if (FAILED(adapter->GetDesc1(&desc))) return out;
+  DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+  if (FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) return out;
+
+  // Query system-wide dedicated VRAM usage across all processes on this adapter via PDH.
+  // On Windows WDDM, DXGI's `Budget` can stay near total VRAM even when desktop apps (DWM, AMD Software,
+  // browsers) already hold several GiB; subtracting system-wide dedicated usage gives the true free headroom.
+  uint64_t sys_dedicated_used = 0;
+  bool sys_ok = false;
+  PDH_HQUERY query = nullptr;
+  if (PdhOpenQueryW(nullptr, 0, &query) == ERROR_SUCCESS) {
+    wchar_t path[128];
+    std::swprintf(path, sizeof(path) / sizeof(path[0]),
+                  L"\\GPU Adapter Memory(luid_0x%08x_0x%08x_phys_0)\\Dedicated Usage",
+                  static_cast<unsigned int>(l.HighPart), static_cast<unsigned int>(l.LowPart));
+    PDH_HCOUNTER counter = nullptr;
+    if (PdhAddEnglishCounterW(query, path, 0, &counter) == ERROR_SUCCESS &&
+        PdhCollectQueryData(query) == ERROR_SUCCESS) {
+      PDH_FMT_COUNTERVALUE val{};
+      if (PdhGetFormattedCounterValue(counter, PDH_FMT_LARGE, nullptr, &val) == ERROR_SUCCESS &&
+          val.largeValue >= 0) {
+        sys_dedicated_used = static_cast<uint64_t>(val.largeValue);
+        sys_ok = true;
+      }
+    }
+    PdhCloseQuery(query);
+  }
+
+  const uint64_t dxgi_avail = info.Budget > info.CurrentUsage ? info.Budget - info.CurrentUsage : 0;
+  const uint64_t total_dedicated = static_cast<uint64_t>(desc.DedicatedVideoMemory);
+  uint64_t avail = dxgi_avail;
+  if (sys_ok) {
+    const uint64_t sys_free = total_dedicated > sys_dedicated_used ? total_dedicated - sys_dedicated_used : 0;
+    avail = std::min(avail, sys_free);
+  }
+  out.budget_bytes = avail + info.CurrentUsage;
+  out.usage_bytes = info.CurrentUsage;
+  out.ok = true;
+  return out;
 }
 
 }  // namespace r4dx::core

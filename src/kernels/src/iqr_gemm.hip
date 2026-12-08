@@ -38,9 +38,10 @@ __device__ __forceinline__ unsigned short f2bf_rne(float f) {
 // ---- rot128 -------------------------------------------------------------------------------------------------------
 // One wave per (row, 128-block); lane l holds elements 4l .. 4l + 3. Stages h = 1, 2 in the lane, h = 4 .. 64 across
 // lanes (partner lane l ^ (h / 4)); the lower index computes a + b, the upper a - b (a = lower's value).
+// y2 != nullptr (kF32 false only): also the f32 values before rounding, i.e. rot128_kernel<true>'s output.
 template <bool kF32>
 __global__ __launch_bounds__(256) void rot128_kernel(const unsigned short* __restrict__ x, void* __restrict__ y,
-                                                     int64_t items, int64_t K) {
+                                                     int64_t items, int64_t K, float* __restrict__ y2 = nullptr) {
   const int lane = threadIdx.x % kWave;
   const int64_t item = (int64_t)blockIdx.x * (blockDim.x / kWave) + threadIdx.x / kWave;
   if (item >= items) return;
@@ -78,11 +79,15 @@ __global__ __launch_bounds__(256) void rot128_kernel(const unsigned short* __res
     out.x = (unsigned)f2bf_rne(v[0]) | ((unsigned)f2bf_rne(v[1]) << 16);
     out.y = (unsigned)f2bf_rne(v[2]) | ((unsigned)f2bf_rne(v[3]) << 16);
     *reinterpret_cast<uint2*>(static_cast<unsigned short*>(y) + base) = out;
+    if (y2 != nullptr) {
+      float4v o2 = {v[0], v[1], v[2], v[3]};
+      *reinterpret_cast<float4v*>(y2 + base) = o2;
+    }
   }
 }
 
 template <bool kF32>
-void LaunchRot(int64_t x, int64_t y, int64_t M, int64_t K, int64_t stream, const char* who) {
+void LaunchRot(int64_t x, int64_t y, int64_t M, int64_t K, int64_t stream, const char* who, int64_t y2 = 0) {
   if (M < 0 || K <= 0 || K % 128 != 0) Fail(who, "need K % 128 == 0 and M >= 0");
   if (M == 0) return;
   if (!x || !y) Fail(who, "null pointer");
@@ -90,7 +95,7 @@ void LaunchRot(int64_t x, int64_t y, int64_t M, int64_t K, int64_t stream, const
   const int per_block = 8;
   dim3 grid((unsigned)((items + per_block - 1) / per_block)), block(per_block * kWave);
   hipLaunchKernelGGL((rot128_kernel<kF32>), grid, block, 0, (hipStream_t)stream, (const unsigned short*)x, (void*)y,
-                     items, K);
+                     items, K, (float*)y2);
   CheckLaunch(who);
 }
 
@@ -523,6 +528,11 @@ extern "C" {
 
 void r4dx_iqr_rot128_bf16(int64_t x_bf16, int64_t y_bf16, int64_t M, int64_t K, int64_t stream) {
   LaunchRot<false>(x_bf16, y_bf16, M, K, stream, "r4dx_iqr_rot128_bf16");
+}
+
+void r4dx_iqr_rot128_dual(int64_t x_bf16, int64_t y_bf16, int64_t y_f32, int64_t M, int64_t K, int64_t stream) {
+  if (!y_f32) Fail("r4dx_iqr_rot128_dual", "null pointer");
+  LaunchRot<false>(x_bf16, y_bf16, M, K, stream, "r4dx_iqr_rot128_dual", y_f32);
 }
 
 void r4dx_iqr_rot128_f32(int64_t x_bf16, int64_t y_f32, int64_t M, int64_t K, int64_t stream) {

@@ -103,6 +103,16 @@ bool ProfSkip(const char* key) {
   return !list.empty() && list.find("," + std::string(key) + ",") != std::string::npos;
 }
 
+// R4DX_Q4_DEC_ROTSHARE=1: decode / verify (not prefill) also rotate each block's input once (PreRotatedActivationScope),
+// and the MLP block's one launch also writes the f32 rotation the iqrmad expert GEMV reads. Bit-identical.
+bool DecRotShare() {
+  static const bool on = [] {
+    const char* e = std::getenv("R4DX_Q4_DEC_ROTSHARE");
+    return e != nullptr && std::string(e) == "1";
+  }();
+  return on;
+}
+
 int g_graph_printed = 0;  // R4DX_Q4_GRAPH_STATS: graphs whose kernel names were printed
 
 // Records `record()` into a HIP graph on `s` and instantiates it into *exec. False (nothing recorded, stream usable)
@@ -411,6 +421,7 @@ struct Qwen4MoeStage::Impl {
   core::DeviceBuffer<float> iqr_rot_f32;     // IQR decode: rotated f32 rows, 128 * max(hidden, moe_inter)
   core::DeviceBuffer<uint16_t> iqr_xrot;     // IQR prefill: the block's rotated rows (kRows * hidden), gathered after
   bool iqr_xrot_valid = false;               // true while iqr_xrot holds rot128(x[0..T)) for the current block
+  bool iqr_xrot_f32_valid = false;           // DecRotShare: iqr_rot_f32 holds the f32 rot128(x[0..T)) for this block
   void RunMoeExpertsMxfp8(LayerRt& L, const uint16_t* xr, int r, const uint16_t* sgl, int64_t gate_ld, uint16_t* blkr);
   void RunMoeExpertsIqr(LayerRt& L, const uint16_t* xr, int r, const uint16_t* sgl, int64_t gate_ld, uint16_t* blkr);
 
@@ -418,6 +429,22 @@ struct Qwen4MoeStage::Impl {
   void RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t row0 = 0);
   void RunMlpDecode(LayerRt& L);  // MLP-side Prep -> grouped MoE -> Inject for one decode token
   void RunMlpSmall(LayerRt& L, int64_t T, bool pre_normed, const uint16_t* next_norm_w, float next_norm_eps);
+  // DecRotShare (decode / verify): rot128 x[0..T) once into iqr_xrot (dual: also f32 into iqr_rot_f32 and set
+  // iqr_xrot_f32_valid) and declare it in `scope`. No-op when off or the buffers do not fit.
+  void DecodeRotShare(std::optional<PreRotatedActivationScope>& scope, int64_t T, bool dual) {
+    if (!DecRotShare() || iqr_xrot.empty() || static_cast<size_t>(T * hidden) > iqr_xrot.size()) return;
+    const hipStream_t s = stream.get();
+    dual = dual && T <= 128 && !iqr_rot_f32.empty();
+    if (dual) {
+      r4dx_iqr_rot128_dual(reinterpret_cast<int64_t>(x.data()), reinterpret_cast<int64_t>(iqr_xrot.data()),
+                           reinterpret_cast<int64_t>(iqr_rot_f32.data()), T, hidden, reinterpret_cast<int64_t>(s));
+    } else {
+      r4dx_iqr_rot128_bf16(reinterpret_cast<int64_t>(x.data()), reinterpret_cast<int64_t>(iqr_xrot.data()), T, hidden,
+                           reinterpret_cast<int64_t>(s));
+    }
+    scope.emplace(x.data(), iqr_xrot.data(), T, hidden);
+    iqr_xrot_f32_valid = dual;
+  }
   // The decode step's [router | shared gate | shared up] as ONE bf16 GEMV over L.moe_cat's first E + 2 si rows. A bf16
   // GEMV's output row depends on its split-K SK only (the per-split WMMA chain and the split sum order), so this is
   // bit-identical to the three separate launches when all three pick the same SK (checked here; true for every fallback
@@ -2058,7 +2085,8 @@ void Qwen4MoeStage::Impl::RunMoeExpertsIqr(LayerRt& L, const uint16_t* xr, int r
     const int32_t* ids = w4moe_ids.data();
     // gate_up: rows r of xr, a_row_group top_k
     if (mad) {
-      r4dx_iqr_rot128_f32(P(xr), P(iqr_rot_f32.data()), r, H, st);
+      if (!iqr_xrot_f32_valid || xr != x.data()) r4dx_iqr_rot128_f32(P(xr), P(iqr_rot_f32.data()), r, H, st);
+      iqr_xrot_f32_valid = false;  // the down pass below overwrites iqr_rot_f32
       r4dx_iqrmad_moe_decode(P(iqr_rot_f32.data()), P(q.gate_up_a), P(q.gate_up_b), P(q.gate_up_c), P(ids), P(gu), pairs,
                              top_k, E, H, 2 * I, st);
     } else {
@@ -2154,10 +2182,15 @@ void Qwen4MoeStage::Impl::RunMlpSmall(LayerRt& L, int64_t T, bool pre_normed, co
   }
   PfMark("hc");
   arena.Reset();
-  if (T == 1 && L.grouped && !capture) {
-    RunMoeGroupedDecode(L);
-  } else {
-    RunMoeGroupedW4a16(L, T);
+  {
+    std::optional<PreRotatedActivationScope> rot_scope;
+    DecodeRotShare(rot_scope, T, /*dual=*/true);
+    if (T == 1 && L.grouped && !capture) {
+      RunMoeGroupedDecode(L);
+    } else {
+      RunMoeGroupedW4a16(L, T);
+    }
+    iqr_xrot_f32_valid = false;
   }
   AllReduceBlock(T);
   PfMark("allreduce");
@@ -2565,7 +2598,11 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
             GL.hc_attn->Prep(s, m.arena, m.h.data(), T, m.x.data(), m.inj.data());
           }
           m.arena.Reset();
-          m.RunGdn(GL, c);
+          {
+            std::optional<PreRotatedActivationScope> rot_scope;
+            m.DecodeRotShare(rot_scope, T, /*dual=*/false);
+            m.RunGdn(GL, c);
+          }
           m.AllReduceBlock(T);
           m.ApplyEdit(GL, /*mixer=*/true, T);
           m.arena.Reset();
@@ -2626,7 +2663,8 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
     m.CapBf16(L.index, "attn_inject", m.inj.data(), T, m.hc, c.first_pos);
     {
       std::optional<PreRotatedActivationScope> rot_scope;
-      if (c.is_prefill && !m.iqr_xrot.empty() && static_cast<size_t>(T * m.hidden) <= m.iqr_xrot.size()) {
+      if ((c.is_prefill || DecRotShare()) && !m.iqr_xrot.empty() &&
+          static_cast<size_t>(T * m.hidden) <= m.iqr_xrot.size()) {
         r4dx_iqr_rot128_bf16(reinterpret_cast<int64_t>(m.x.data()), reinterpret_cast<int64_t>(m.iqr_xrot.data()), T,
                              m.hidden, reinterpret_cast<int64_t>(s));
         rot_scope.emplace(m.x.data(), m.iqr_xrot.data(), T, m.hidden);
@@ -2705,15 +2743,25 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
       m.CapBf16(L.index, "mlp_inject", m.inj.data(), T, m.hc, c.first_pos);
       {
         std::optional<PreRotatedActivationScope> rot_scope;
-        if (c.is_prefill && !m.iqr_xrot.empty() && static_cast<size_t>(T * m.hidden) <= m.iqr_xrot.size()) {
-          r4dx_iqr_rot128_bf16(reinterpret_cast<int64_t>(m.x.data()), reinterpret_cast<int64_t>(m.iqr_xrot.data()), T,
-                               m.hidden, reinterpret_cast<int64_t>(s));
+        if ((c.is_prefill || DecRotShare()) && !m.iqr_xrot.empty() &&
+            static_cast<size_t>(T * m.hidden) <= m.iqr_xrot.size()) {
+          const bool dual = !c.is_prefill && T <= 128 && !m.iqr_rot_f32.empty();
+          if (dual) {
+            r4dx_iqr_rot128_dual(reinterpret_cast<int64_t>(m.x.data()), reinterpret_cast<int64_t>(m.iqr_xrot.data()),
+                                 reinterpret_cast<int64_t>(m.iqr_rot_f32.data()), T, m.hidden,
+                                 reinterpret_cast<int64_t>(s));
+          } else {
+            r4dx_iqr_rot128_bf16(reinterpret_cast<int64_t>(m.x.data()), reinterpret_cast<int64_t>(m.iqr_xrot.data()), T,
+                                 m.hidden, reinterpret_cast<int64_t>(s));
+          }
           rot_scope.emplace(m.x.data(), m.iqr_xrot.data(), T, m.hidden);
           m.iqr_xrot_valid = true;
+          m.iqr_xrot_f32_valid = dual;
         }
         m.RunMoe(L, c);
         m.ReduceSplit(L, c, T, /*mixer=*/false);
         m.iqr_xrot_valid = false;
+        m.iqr_xrot_f32_valid = false;
         m.PfMark("allreduce");
       }
       m.arena.Reset();

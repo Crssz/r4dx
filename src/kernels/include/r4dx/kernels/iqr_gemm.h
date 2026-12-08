@@ -32,6 +32,8 @@ extern "C" {
 
 void r4dx_iqr_rot128_bf16(int64_t x_bf16, int64_t y_bf16, int64_t M, int64_t K, int64_t stream);
 void r4dx_iqr_rot128_f32(int64_t x_bf16, int64_t y_f32, int64_t M, int64_t K, int64_t stream);
+// Both at once: y_bf16 = r4dx_iqr_rot128_bf16's output, y_f32 = r4dx_iqr_rot128_f32's (one launch, same bits).
+void r4dx_iqr_rot128_dual(int64_t x_bf16, int64_t y_bf16, int64_t y_f32, int64_t M, int64_t K, int64_t stream);
 
 // Fused silu(gate) * up + rot128 on gu[M, 2 * I] bf16 -> rot_out[M, I] bf16 (and optional unrotated act_out[M, I] bf16
 // when act_out != 0, e.g. for bf16 outlier experts). Bit-identical to q4x_moe_silu_mul_bf16 + r4dx_iqr_rot128_bf16.

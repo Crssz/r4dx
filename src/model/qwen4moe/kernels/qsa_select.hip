@@ -128,6 +128,93 @@ __global__ __launch_bounds__(kScoreThreads) void ScoreKernel(Q4QsaScoreArgs a) {
     }
   }
 }
+// R4DX_Q4_QSA_SCORE_WMMA=1: ScoreKernel's scores from bf16 WMMA (16 blocks x 16 (row, head) columns per instruction, 8 K-steps
+// of 16 dims). NOT bit-identical (WMMA's internal summation order differs from the sequential fma chain), so the top-k selection
+// can differ at near-ties. Wave = NB * 4 consecutive rows x kWmmaScoreTiles tiles of 16 blocks; workgroup = 8 waves along blocks.
+typedef short v8s_t __attribute__((ext_vector_type(8)));
+typedef float v8f_t __attribute__((ext_vector_type(8)));
+constexpr int kWmmaScoreTiles = 4;
+template <int NB>
+__global__ __launch_bounds__(256) void ScoreWmmaKernel(Q4QsaScoreArgs a) {
+  const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int n = lane & 15, kg = lane >> 4;
+  const int r0 = blockIdx.y * NB * 4;
+  int nb_max = 0;
+  for (int i = 0; i < NB * 4; ++i) {
+    const int r = r0 + i;
+    if (r < a.rows) {
+      const int nbi = (a.positions[a.row0 + r] + 1) / a.ratio;
+      if (nbi > a.topk) nb_max = max(nb_max, nbi);
+    }
+  }
+  const int tb0 = (blockIdx.x * 8 + wave) * kWmmaScoreTiles * 16;  // first block of this wave
+  if (tb0 >= nb_max) return;
+  // B fragments: column n = (row 4 f + n / 4 of the group, head n % 4); lane kg holds dims 16 s + 8 kg .. + 7
+  v8s_t qf[NB][8];
+#pragma unroll
+  for (int f = 0; f < NB; ++f) {
+    const int r = r0 + 4 * f + (n >> 2), h = n & 3;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+      uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+      if (r < a.rows) {
+        raw = *reinterpret_cast<const uint4*>(a.idx_q + (static_cast<int64_t>(a.row0 + r) * kIndexHeads + h) * kIndexDim + 16 * s + 8 * kg);
+      }
+      qf[f][s] = __builtin_bit_cast(v8s_t, raw);
+    }
+  }
+  int nbr[NB];  // this lane's row's block count (0 = dense) for the h == 0 writer lanes
+#pragma unroll
+  for (int f = 0; f < NB; ++f) {
+    const int r = r0 + 4 * f + (n >> 2);
+    nbr[f] = 0;
+    if (r < a.rows) {
+      const int nbi = (a.positions[a.row0 + r] + 1) / a.ratio;
+      nbr[f] = nbi > a.topk ? nbi : 0;
+    }
+  }
+#pragma unroll 1
+  for (int t = 0; t < kWmmaScoreTiles; ++t) {
+    const int tb = tb0 + 16 * t;
+    if (tb >= nb_max) break;
+    const int b = tb + n;  // A row: block b
+    const uint4* krow = reinterpret_cast<const uint4*>(a.block_keys + static_cast<int64_t>(b < nb_max ? b : 0) * kIndexDim + 8 * kg);
+    v8s_t kf[8];
+#pragma unroll
+    for (int s = 0; s < 8; ++s) kf[s] = __builtin_bit_cast(v8s_t, krow[2 * s]);
+#pragma unroll
+    for (int f = 0; f < NB; ++f) {
+      v8f_t c = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int s = 0; s < 8; ++s) c = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(kf[s], qf[f][s], c);
+      // c[e] = dot(block tb + 8 kg + e, column n); sum relu over the 4 heads (lanes 4 j .. 4 j + 3) in head order
+      float out[8];
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const float v = fmaxf(c[e], 0.0f);
+        const float v1 = __shfl_down(v, 1, 32), v2 = __shfl_down(v, 2, 32), v3 = __shfl_down(v, 3, 32);
+        out[e] = (((0.0f + v) + v1) + v2) + v3;
+      }
+      if ((n & 3) == 0 && nbr[f] > 0) {
+        float* dst = a.scores + static_cast<int64_t>(r0 + 4 * f + (n >> 2)) * a.score_stride;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int bb = tb + 8 * kg + e;
+          if (bb < nbr[f]) dst[bb] = out[e] / kSqrtIndexDim;
+        }
+      }
+    }
+  }
+}
+
+bool ScoreWmma() {
+  static const bool on = [] {
+    const char* e = std::getenv("R4DX_Q4_QSA_SCORE_WMMA");
+    return e != nullptr && e[0] == '1';
+  }();
+  return on;
+}
+
 // NREG > 0: the row's scores (at most NREG * 1024 of them) are read once into registers and every pass works from there; NREG == 0:
 // every pass re-reads them from global memory (any row length). Same arithmetic either way.
 template <int NREG>
@@ -600,6 +687,11 @@ extern "C" hipError_t r4dx_q4_qsa_scores(const Q4QsaScoreArgs* a, hipStream_t st
   if (a->rows <= 0 || a->blocks_max <= 0) return hipSuccess;
   const unsigned rows = static_cast<unsigned>(a->rows);
   const unsigned nbk = static_cast<unsigned>(a->blocks_max);
+  if (ScoreWmma() && a->rows >= 8) {
+    constexpr unsigned per_wg = 8 * kWmmaScoreTiles * 16;
+    hipLaunchKernelGGL(ScoreWmmaKernel<2>, dim3((nbk + per_wg - 1) / per_wg, (rows + 7) / 8), dim3(256), 0, stream, *a);
+    return hipGetLastError();
+  }
   if (a->rows >= 8) {
     hipLaunchKernelGGL((ScoreKernel<8, 2>), dim3((nbk + 2 * kScoreThreads - 1) / (2 * kScoreThreads), (rows + 7) / 8), dim3(kScoreThreads), 0,
                        stream, *a);

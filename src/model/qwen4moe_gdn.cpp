@@ -225,13 +225,19 @@ void Qwen4MoeGdn::Forward(hipStream_t s, core::Arena& arena, GdnStateManager& st
     if (slice != T && slice != kScanChunk) Fail("seq_slice must be 0 (auto), -1 (the whole call) or 64");
     if (call.conv_prep != 1 && call.conv_prep != 2) Fail("conv_prep must be 1 or 2");
     const auto conv_prep = call.conv_prep == 2 ? &core::r4d::GdnConvPrep2 : &core::r4d::GdnConvPrep;
-    uint16_t* A_buf = arena.Alloc<uint16_t>(static_cast<size_t>(slice * H_ * kScanChunk));
+    // Auto slicing of a ragged T (> 64, not a whole number of chunks): the 64-aligned bulk as ONE call, then the short
+    // remainder -- the same bytes as the consecutive 64-row calls (the whole-chunks case above relies on the same
+    // contract), without a conv / kkt / scan / norm launch round per 64 rows (a prompt's tail chunk is almost never
+    // aligned).
+    const int64_t bulk = (call.seq_slice == 0 && slice == kScanChunk && T > kScanChunk) ? T - T % kScanChunk : 0;
+    uint16_t* A_buf = arena.Alloc<uint16_t>(static_cast<size_t>(std::max(slice, bulk) * H_ * kScanChunk));
     float* h0 = states.RecurrentSlotPtr(slot);
     float* ht_scratch = arena.Alloc<float>(static_cast<size_t>(H_ * V_ * K_));
     uint16_t* o_core = arena.Alloc<uint16_t>(static_cast<size_t>(T * H_ * V_));
 
-    for (int64_t r0 = 0; r0 < T; r0 += slice) {
-      const int ts = static_cast<int>(std::min<int64_t>(slice, T - r0));
+    for (int64_t r0 = 0; r0 < T;) {
+      const int64_t step = (r0 == 0 && bulk > 0) ? bulk : slice;
+      const int ts = static_cast<int>(std::min<int64_t>(step, T - r0));
       const int32_t* cu_dev = control.CuPair(ts);
       const uint8_t* has_init_dev = (call.has_init || r0 > 0) ? control.HasInitTrue() : nullptr;
 
@@ -272,6 +278,7 @@ void Qwen4MoeGdn::Forward(hipStream_t s, core::Arena& arena, GdnStateManager& st
                                    kActSilu, s);
       }
       if (call.mark != nullptr) (*call.mark)("gdn.norm");
+      r0 += ts;
     }
   } else if (batched) {
     // N sequences, one token each (docs/qwen4moe-batch.md): one conv_update and one recurrent_update launch over all of them, a

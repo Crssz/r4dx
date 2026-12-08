@@ -257,7 +257,8 @@ inline void ConvertDflashHf(const DflashHfOptions& o) {
   layouts.bf16 = false;
   if (o.layout == "bf16") layouts.bf16 = true;
   else if (o.layout == "w4a16") layouts.w4a16 = true;
-  else throw std::runtime_error("dflash2_hf: --layout must be bf16 or w4a16 (got '" + o.layout + "')");
+  else if (o.layout == "w8a16") layouts.w8a16 = true;  // symmetric int8, group kW8A16Group (the loader infers it)
+  else throw std::runtime_error("dflash2_hf: --layout must be bf16, w4a16 or w8a16 (got '" + o.layout + "')");
 
   const DflashHfConfig c =
       ParseDflashHfConfig(nlohmann::json::parse(ReadTextFileUtf8(o.input_dir + "\\config.json")));

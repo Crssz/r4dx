@@ -176,11 +176,18 @@ QuantLinear LoadQuantLinear(const DflashDraftWeights& w, const std::string& base
       throw std::runtime_error("r4dx::model::DflashDraft: '" + base +
                                "' requested as trellis -- a DFlash2 draft container has no trellis "
                                "layout (w4a16 or bf16)");
-    case Layout::kW8a16:
-      // docs/w8a16.md 6.1: a w8a16 drafter is out of scope (no converter writes one).
-      throw std::runtime_error("r4dx::model::DflashDraft: '" + base +
-                               "' requested as w8a16 -- a DFlash2 draft container has no w8a16 "
-                               "layout (w4a16 or bf16)");
+    case Layout::kW8a16: {
+      // r4dx-convert --dflash-hf --layout w8a16: `<base>.w8a16.wq` int8[N*K] + `.ws` f16[N*K/group]; group from the sizes
+      q.w8_wq = UploadRawU8(w, base + ".w8a16.wq");
+      q.w8_ws = UploadRawU16(w, base + ".w8a16.ws");
+      const int64_t groups = static_cast<int64_t>(q.w8_ws.size());
+      if (groups <= 0 || (N * K) % groups != 0 || static_cast<int64_t>(q.w8_wq.size()) != N * K) {
+        throw std::runtime_error("r4dx::model::DflashDraft: '" + base + "' w8a16 tensors do not match [" +
+                                 std::to_string(N) + ", " + std::to_string(K) + "]");
+      }
+      q.w8a16_group = static_cast<int>(N * K / groups);
+      break;
+    }
     case Layout::kMxfp8:
       throw std::runtime_error("r4dx::model::DflashDraft: '" + base +
                                "' requested as mxfp8 -- a DFlash2 draft container has no mxfp8 "

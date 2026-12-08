@@ -314,6 +314,12 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
   at.head_split = (T == 1 && (FuseMask() & kFuseQsa) != 0) ? 4 : 1;
   // WMMA prefill kernel for chunks that run one split per (query, kv head) (T > 64); opt-in with R4DX_Q4_QSA_WMMA=1 (default: scalar, bit-exact vs the fp32 reference path).
   at.wmma = (T > 64 && QsaWmmaEnabled() && static_cast<uint64_t>(kv.KvBlockStride()) * static_cast<uint64_t>(kv.MaxBlocks()) < (uint64_t{1} << 32)) ? 1 : 0;
+  // R4DX_Q4_QSA_HALF=1 (with WMMA): two workgroups per kv head, half the PV accumulators each (no register spills; bit-identical)
+  static const bool half_on = [] {
+    const char* e = std::getenv("R4DX_Q4_QSA_HALF");
+    return e != nullptr && e[0] == '1';
+  }();
+  if (at.wmma == 1 && half_on) at.wmma = 2;
   at.kv_block_stride = kv.KvBlockStride();
   at.kv_head_stride = kv.KvHeadStride();
   R4DX_HIP_CHECK(r4dx_q4_qsa_attn(&at, stream));

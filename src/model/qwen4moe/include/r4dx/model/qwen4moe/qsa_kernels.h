@@ -131,7 +131,8 @@ struct Q4QsaAttnArgs {
   int T, heads_q, heads_kv, sel_stride, ratio, topk;
   int tiles_per_split;           // 256-token tiles per workgroup
   int nsplit;                    // grid.x of the main kernel; ceil(max tiles / tiles_per_split)
-  int wmma;                      // 1: WMMA kernel (prefill; ignores head_split; needs kv bytes per head < 4 GiB), 0: scalar kernel
+  int wmma;                      // 1: WMMA kernel (prefill; ignores head_split; needs kv bytes per head < 4 GiB), 2: the same split
+                                 // over two workgroups per kv head (half the PV accumulators each; bit-identical to 1), 0: scalar
   int head_split;                // workgroups per kv head (divides heads_q / heads_kv; 0 = 1): the query heads are divided between them
   int64_t kv_block_stride, kv_head_stride;
 };

@@ -459,11 +459,166 @@ __global__ __launch_bounds__(kWmmaWaves * 32) void AttnWmmaKernel(Q4QsaAttnArgs 
   }
 }
 
+// AttnWmmaKernel with the 16 PV accumulators split over two workgroups (blockIdx.y = 2 g + half): both compute S (same
+// values, same softmax statistics); half h owns the accumulators j = 8 h .. 8 h + 7 (d % 16 in 8 h .. 8 h + 7) and loads only
+// those 8 bytes of each V row. Every accumulator sees AttnWmmaKernel's operations in its order: bit-identical. 8 instead of
+// 16 v8f accumulators: no scratch spills (the full kernel's ~220 VGPRs spill).
+template <int kG>
+__global__ __launch_bounds__(kWmmaWaves * 32) void AttnWmmaHalfKernel(Q4QsaAttnArgs a) {
+  __shared__ __attribute__((aligned(16))) u4v q_lds[kWmmaWaves * 512];
+  const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int t = blockIdx.z * kWmmaWaves + wave;
+  const int sp = blockIdx.x, g = blockIdx.y >> 1, half = blockIdx.y & 1;
+  if (t >= a.T) return;  // no workgroup-level barrier below
+  const int p = a.positions[t];
+  const bool sparse = (p + 1) / a.ratio > a.topk;
+  const int n_tok = sparse ? a.sel_count[t] : p + 1;
+  const int ntiles = (n_tok + kTile - 1) / kTile;
+  const int tile0 = sp * a.tiles_per_split;
+  if (tile0 >= ntiles) return;
+  const int tbeg = tile0 * kTile;
+  const int tend = min(n_tok, min(ntiles, tile0 + a.tiles_per_split) * kTile);
+  const int m = lane & 15, kg = lane >> 4;
+
+  u4v* ql = q_lds + wave * 512;
+  {
+    const u4v* qsrc = reinterpret_cast<const u4v*>(a.q + (static_cast<int64_t>(t) * a.heads_q + g * kG + (m < kG ? m : 0)) * kHD);
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+      u4v lo = {0u, 0u, 0u, 0u}, hi = {0u, 0u, 0u, 0u};
+      if (m < kG) {
+        lo = qsrc[(32 * c + 16 * kg) / 8];
+        hi = qsrc[(32 * c + 16 * kg) / 8 + 1];
+      }
+      ql[((2 * c) * 2 + kg) * 16 + m] = lo;
+      ql[((2 * c + 1) * 2 + kg) * 16 + m] = hi;
+    }
+  }
+
+  const float k_scale = a.k_descale[g] * kScale;
+  const int32_t* list = a.sel_tokens + static_cast<int64_t>(t) * a.sel_stride;
+  const uint8_t* head_base = a.kv_cache + static_cast<int64_t>(g) * a.kv_head_stride;
+  const uint32_t blk_stride = static_cast<uint32_t>(a.kv_block_stride);
+
+  v8f acc[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) acc[j] = (v8f){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float m_run = -INFINITY, lsum = 0.0f;
+
+  for (int i0 = tbeg; i0 < tend; i0 += 16) {
+    const int ti = i0 + m;
+    int tok = 0;
+    if (ti < tend) tok = sparse ? list[ti] : ti;
+    const uint32_t off = static_cast<uint32_t>(a.block_table[tok >> 4]) * blk_stride + static_cast<uint32_t>(tok & 15) * (2 * kHD);
+    v8f s = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    {
+      const uint8_t* krow = head_base + off + 16 * kg;
+#pragma unroll 2
+      for (int c = 0; c < 8; ++c) {
+        const u4v kr = *reinterpret_cast<const u4v*>(krow + 32 * c);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          union {
+            u4v u;
+            v8s v;
+          } qf;
+          qf.u = ql[((2 * c + h) * 2 + kg) * 16 + m];
+          s = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(KFrag(kr[2 * h], kr[2 * h + 1]), qf.v, s);
+        }
+      }
+    }
+    uint2 vh[8];  // bytes 16 m + 8 half .. + 7 of the V rows of tokens i0 + 8 kg + e
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const uint32_t o = __shfl(off, 8 * kg + e, 32);
+      vh[e] = *reinterpret_cast<const uint2*>(head_base + o + kHD + 16 * m + 8 * half);
+    }
+
+    float sc[8], mt = -INFINITY;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      sc[e] = (i0 + 8 * kg + e < tend) ? s[e] * k_scale : -INFINITY;
+      mt = fmaxf(mt, sc[e]);
+    }
+    mt = fmaxf(mt, __shfl_xor(mt, 16, 32));
+    const float m_new = fmaxf(m_run, mt);
+    const float alpha = __builtin_amdgcn_exp2f((m_run - m_new) * kLog2e);
+    m_run = m_new;
+    float pr[8], ps = 0.0f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      pr[e] = __builtin_amdgcn_exp2f((sc[e] - m_new) * kLog2e);
+      ps += pr[e];
+    }
+    lsum = lsum * alpha + ps;
+    if (__ballot(alpha != 1.0f) != 0) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) acc[j] *= alpha;
+    }
+    union {
+      unsigned u[4];
+      v8h v;
+    } pf, pl;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const _Float16 h0 = static_cast<_Float16>(pr[2 * i]), h1 = static_cast<_Float16>(pr[2 * i + 1]);
+      pf.u[i] = static_cast<unsigned>(__builtin_bit_cast(unsigned short, h0)) | (static_cast<unsigned>(__builtin_bit_cast(unsigned short, h1)) << 16);
+      pl.u[i] = PkHalfRne(pr[2 * i] - static_cast<float>(h0), pr[2 * i + 1] - static_cast<float>(h1));
+    }
+#pragma unroll
+    for (int jp = 0; jp < 4; ++jp) {  // local j = 2 jp is AttnWmmaKernel's j + 8 half
+      const int j = 2 * jp, k = j >> 2, b = j & 3;
+      const unsigned sel = static_cast<unsigned>(b) | (static_cast<unsigned>(4 + b) << 8) | (static_cast<unsigned>(b + 1) << 16) |
+                           (static_cast<unsigned>(5 + b) << 24);
+      union {
+        unsigned u[4];
+        v8h v;
+      } f0, f1;
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        const unsigned x0 = k == 0 ? vh[2 * w].x : vh[2 * w].y, x1 = k == 0 ? vh[2 * w + 1].x : vh[2 * w + 1].y;
+        const unsigned x = __builtin_amdgcn_perm(x1, x0, sel);
+        const v2f lo = __builtin_amdgcn_cvt_pk_f32_fp8(x, false);
+        const v2f hi = __builtin_amdgcn_cvt_pk_f32_fp8(x, true);
+        f0.u[w] = PkHalf(lo.x, lo.y);
+        f1.u[w] = PkHalf(hi.x, hi.y);
+      }
+      acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(f0.v, pf.v, acc[j]);
+      acc[j + 1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(f1.v, pf.v, acc[j + 1]);
+      acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(f0.v, pl.v, acc[j]);
+      acc[j + 1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(f1.v, pl.v, acc[j + 1]);
+    }
+  }
+
+  const float l = lsum + __shfl_xor(lsum, 16, 32);
+  const int64_t slot = (static_cast<int64_t>(t) * a.heads_kv + g) * a.nsplit + sp;
+  if (m < kG) {
+    if (kg == 0 && half == 0) {
+      a.part_ml[(slot * kG + m) * 2 + 0] = m_run;
+      a.part_ml[(slot * kG + m) * 2 + 1] = l;
+    }
+    float* dst = a.part_acc + (slot * kG + m) * kHD + 128 * kg + 8 * half;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+#pragma unroll
+      for (int q = 0; q < 2; ++q) {
+        const float4 v = make_float4(acc[4 * q][e], acc[4 * q + 1][e], acc[4 * q + 2][e], acc[4 * q + 3][e]);
+        *reinterpret_cast<float4*>(dst + 16 * e + 4 * q) = v;
+      }
+    }
+  }
+}
+
 template <int kG>
 hipError_t LaunchQsaAttnWmma(const Q4QsaAttnArgs* a, hipStream_t stream) {
-  const dim3 grid(static_cast<unsigned>(a->nsplit), static_cast<unsigned>(a->heads_kv),
+  const unsigned halves = a->wmma == 2 ? 2u : 1u;
+  const dim3 grid(static_cast<unsigned>(a->nsplit), halves * static_cast<unsigned>(a->heads_kv),
                   static_cast<unsigned>((a->T + kWmmaWaves - 1) / kWmmaWaves));
-  hipLaunchKernelGGL(AttnWmmaKernel<kG>, grid, dim3(kWmmaWaves * 32), 0, stream, *a);
+  if (halves == 2) {
+    hipLaunchKernelGGL(AttnWmmaHalfKernel<kG>, grid, dim3(kWmmaWaves * 32), 0, stream, *a);
+  } else {
+    hipLaunchKernelGGL(AttnWmmaKernel<kG>, grid, dim3(kWmmaWaves * 32), 0, stream, *a);
+  }
   hipLaunchKernelGGL(AttnCombineKernel<kG>, dim3(static_cast<unsigned>(a->heads_q), static_cast<unsigned>(a->T)), dim3(kHD), 0,
                      stream, *a);
   return hipGetLastError();

@@ -20,8 +20,8 @@ constexpr size_t kScoreScratchBytes = size_t{16} << 20;  // target size of the s
 
 bool QsaWmmaEnabled() {
   static const bool v = [] {
-    const char* e = std::getenv("R4DX_Q4_QSA_WMMA");
-    return e != nullptr && e[0] != '0' && e[0] != 0;
+    const char* e = std::getenv("R4DX_Q4_QSA_WMMA");  // default on; =0 selects the scalar kernel
+    return e == nullptr || e[0] != '0';
   }();
   return v;
 }
@@ -312,12 +312,14 @@ uint16_t* QsaLayerCore::Forward(hipStream_t stream, core::Arena& arena, const Qs
   // heads of each kv head over four workgroups (three heads each; bit-identical, see qsa_attn.hip; 4 measured best of
   // 1 / 2 / 3 / 4 / 6 / 12 at 243 and 2000 tokens). R4DX_Q4_FUSE_QSA=0 keeps one workgroup per kv head.
   at.head_split = (T == 1 && (FuseMask() & kFuseQsa) != 0) ? 4 : 1;
-  // WMMA prefill kernel for chunks that run one split per (query, kv head) (T > 64); opt-in with R4DX_Q4_QSA_WMMA=1 (default: scalar, bit-exact vs the fp32 reference path).
+  // WMMA prefill kernel for chunks that run one split per (query, kv head) (T > 64); default on (not bit-exact: real-text KL vs the
+  // scalar kernel median ~1e-7, the size of TP1-vs-TP2 drift). R4DX_Q4_QSA_WMMA=0: the scalar kernel, bit-exact vs the fp32 reference path.
   at.wmma = (T > 64 && QsaWmmaEnabled() && static_cast<uint64_t>(kv.KvBlockStride()) * static_cast<uint64_t>(kv.MaxBlocks()) < (uint64_t{1} << 32)) ? 1 : 0;
-  // R4DX_Q4_QSA_HALF=1 (with WMMA): two workgroups per kv head, half the PV accumulators each (no register spills; bit-identical)
+  // With WMMA, default: two workgroups per kv head, half the PV accumulators each (no register spills; bit-identical to the
+  // one-workgroup WMMA kernel). R4DX_Q4_QSA_HALF=0: one workgroup per kv head.
   static const bool half_on = [] {
     const char* e = std::getenv("R4DX_Q4_QSA_HALF");
-    return e != nullptr && e[0] == '1';
+    return e == nullptr || e[0] != '0';
   }();
   if (at.wmma == 1 && half_on) at.wmma = 2;
   at.kv_block_stride = kv.KvBlockStride();

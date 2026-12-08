@@ -48,6 +48,9 @@ q4moe_add_test(test_gpu_moe_block KERNELS GPU SINGLE_DEVICE)
 q4moe_add_test(test_gpu_moe_route KERNELS GPU SINGLE_DEVICE)
 q4moe_add_test(test_gpu_ple KERNELS GPU SINGLE_DEVICE)
 q4moe_add_test(test_gpu_qsa KERNELS GPU SINGLE_DEVICE)
+# test_gpu_qsa checks exact equality with the fp32 reference (selected sets, ties included): pin the scalar attention and
+# scoring kernels, which are no longer the default (R4DX_Q4_QSA_WMMA / R4DX_Q4_QSA_SCORE_WMMA default to 1).
+set_tests_properties(test_gpu_qsa PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=1;R4DX_Q4_QSA_WMMA=0;R4DX_Q4_QSA_SCORE_WMMA=0")
 q4moe_add_test(test_gpu_trellis_kb3 KERNELS GPU SINGLE_DEVICE)
 q4moe_add_test(test_gpu_w4a16_k640 KERNELS GPU SINGLE_DEVICE)
 

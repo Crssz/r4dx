@@ -129,7 +129,12 @@ Decode is not bandwidth bound. A token reads about 1.7 GB of active weights, spl
 - `R4DX_Q4_PREFILL_CHUNK` [1024]: chunk rows. 4096 is allowed but slower.
 - `R4DX_Q4_PREFILL_PIPELINE` [1]: TP1 two-stage overlap.
 - `R4DX_Q4_PREFILL_RAMP` [off]: smaller first and last chunks.
-- `R4DX_Q4_QSA_WMMA` [0]: WMMA attention, not bit-exact.
+- `R4DX_Q4_QSA_WMMA` [1]: WMMA attention, not bit-exact (real-text KL vs scalar: median ~1e-7, the size of the
+  TP1-vs-TP2 drift; see P1). 0 = the scalar kernel, bit-exact vs the fp32 reference.
+- `R4DX_Q4_QSA_HALF` [1]: with WMMA, the PV accumulators split over two workgroups (no spills; bit-identical to
+  one workgroup). 23.5k attention 1432 -> 444 ms with WMMA.
+- `R4DX_Q4_QSA_SCORE_WMMA` [1]: bf16 WMMA indexer scores (604 -> 149 ms at 64k), not bit-exact.
+- `R4DX_Q4_DEC_ROTSHARE` [1] (decode/verify): one rot128 per block input, shared by its linears. Bit-identical.
 - Legacy A/B switches: `R4DX_Q4_HC_LEGACY` [0] and `R4DX_Q4_GDN_LEGACY` [0]. `R4DX_Q4_GDN_LEGACY` also turns
   off the wide w4a16 launches for QSA and the MoE.
 - `R4DX_Q4_MOE_CAT` [0]: concatenated router/shared GEMM. Not bit-exact; gains 0.7%.
@@ -192,7 +197,10 @@ know the best k.
 
 ### P. Prefill, remaining
 
-**P1. Real-text KL check for `R4DX_Q4_QSA_WMMA`.** The user deferred this; ask before doing it.
+**P1. Real-text KL check for `R4DX_Q4_QSA_WMMA`.** DONE 2026-12-08, WMMA is now the default. On the 23.5k
+paiton-compare prompt (46 positions, segment 512), the KL vs the scalar kernel had a median of 1.3e-7 and top-1
+agreement of 46/46. Only the last token is sensitive: 0.13 on TP1 and 0.027 on TP2. Stock TP1 vs stock TP2
+measures 0.066 there, so this is drift, not error. The original plan follows.
 - The WMMA attention kernel differs from the scalar one by about 1e-4 relative: p is split hi/lo, fp32 softmax.
 - It gives -1 to -2 s at 128k.
 - Build a gate on real text, e.g. `tools/reference/kl_corpus/tokens_q35moe_long.json`, tiled, through

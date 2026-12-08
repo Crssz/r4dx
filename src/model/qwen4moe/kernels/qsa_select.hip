@@ -128,7 +128,7 @@ __global__ __launch_bounds__(kScoreThreads) void ScoreKernel(Q4QsaScoreArgs a) {
     }
   }
 }
-// R4DX_Q4_QSA_SCORE_WMMA=1: ScoreKernel's scores from bf16 WMMA (16 blocks x 16 (row, head) columns per instruction, 8 K-steps
+// Default (R4DX_Q4_QSA_SCORE_WMMA=0 turns it off): ScoreKernel's scores from bf16 WMMA (16 blocks x 16 (row, head) columns per instruction, 8 K-steps
 // of 16 dims). NOT bit-identical (WMMA's internal summation order differs from the sequential fma chain), so the top-k selection
 // can differ at near-ties. Wave = NB * 4 consecutive rows x kWmmaScoreTiles tiles of 16 blocks; workgroup = 8 waves along blocks.
 typedef short v8s_t __attribute__((ext_vector_type(8)));
@@ -210,7 +210,7 @@ __global__ __launch_bounds__(256) void ScoreWmmaKernel(Q4QsaScoreArgs a) {
 bool ScoreWmma() {
   static const bool on = [] {
     const char* e = std::getenv("R4DX_Q4_QSA_SCORE_WMMA");
-    return e != nullptr && e[0] == '1';
+    return e == nullptr || e[0] != '0';
   }();
   return on;
 }

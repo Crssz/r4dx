@@ -103,12 +103,13 @@ bool ProfSkip(const char* key) {
   return !list.empty() && list.find("," + std::string(key) + ",") != std::string::npos;
 }
 
-// R4DX_Q4_DEC_ROTSHARE=1: decode / verify (not prefill) also rotate each block's input once (PreRotatedActivationScope),
-// and the MLP block's one launch also writes the f32 rotation the iqrmad expert GEMV reads. Bit-identical.
+// Default (R4DX_Q4_DEC_ROTSHARE=0 turns it off): decode / verify (not prefill) also rotate each block's input once
+// (PreRotatedActivationScope), and the MLP block's one launch also writes the f32 rotation the iqrmad expert GEMV reads.
+// Bit-identical (TP1 and TP2).
 bool DecRotShare() {
   static const bool on = [] {
     const char* e = std::getenv("R4DX_Q4_DEC_ROTSHARE");
-    return e != nullptr && std::string(e) == "1";
+    return e == nullptr || std::string(e) != "0";
   }();
   return on;
 }

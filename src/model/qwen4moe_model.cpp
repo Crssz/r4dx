@@ -47,6 +47,44 @@ float SummaryInvTemperature(const kernels::SampleParams& params) {
   return inv;
 }
 
+// R4DX_Q4_LOOKUP_MAX=N (0 = off): DFlash rounds also look the context up for the latest earlier occurrence of its last
+// tokens and may verify up to N copied tokens (prompt-lookup speculation). Lossless: verify decides as for any draft.
+int LookupMax() {
+  static const int v = [] {
+    const char* e = std::getenv("R4DX_Q4_LOOKUP_MAX");
+    return e != nullptr ? std::max(0, std::min(32, std::atoi(e))) : 0;
+  }();
+  return v;
+}
+// R4DX_Q4_LOOKUP_TRUST=n (default 8): a suffix match of >= n tokens replaces the DFlash drafts even where they disagree.
+int LookupTrust() {
+  static const int v = [] {
+    const char* e = std::getenv("R4DX_Q4_LOOKUP_TRUST");
+    return e != nullptr ? std::atoi(e) : 8;
+  }();
+  return v;
+}
+
+// The continuation of the latest earlier occurrence of the longest suffix (8 down to 3 tokens) of seq, up to max_n
+// tokens; *match = the suffix length (0 = none).
+std::vector<int32_t> LookupContinuation(const std::vector<int32_t>& seq, int max_n, int* match) {
+  *match = 0;
+  const int64_t S = static_cast<int64_t>(seq.size());
+  for (int n = 8; n >= 3; --n) {
+    if (S < n + 1) continue;
+    const int32_t* suf = seq.data() + S - n;
+    for (int64_t j = S - n - 1; j >= 0; --j) {  // occurrence seq[j, j + n) ending before the suffix itself
+      if (seq[static_cast<size_t>(j)] != suf[0]) continue;
+      if (!std::equal(suf, suf + n, seq.data() + j)) continue;
+      const int64_t c0 = j + n, c1 = std::min<int64_t>(S, c0 + max_n);
+      if (c1 <= c0) continue;
+      *match = n;
+      return std::vector<int32_t>(seq.begin() + c0, seq.begin() + c1);
+    }
+  }
+  return {};
+}
+
 std::string HexLower(const std::array<uint8_t, 32>& d) {
   static const char* kHex = "0123456789abcdef";
   std::string s;
@@ -272,6 +310,7 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
       }
     }
     eff_spec = std::max<int64_t>(eff_spec, options.dflash_draft_k + 1);
+    if (LookupMax() > 0) eff_spec = std::max<int64_t>(eff_spec, LookupMax() + 1);
     // R4DX_Q4_DFLASH_TAP: how the 4 hyper-connection streams entering a tapped layer become the drafter's ONE 2048-wide vector per tap.
     // The drafter's training code (a private sglang fork) is not public, so this is chosen empirically by acceptance rate:
     //   mix  the model's final hyper-connection mixer (text.hc_final, as applied after the last layer) on the 4 streams
@@ -1016,6 +1055,7 @@ void Qwen4MoeModel::RunChunk(const int32_t* tokens, int64_t rows, bool is_prefil
       out->summary = r.summary;
     }
   }
+  if (!verify) NoteTokens(tokens, rows, pos_);
   pos_ += rows;
   last_.rows = rows;
   ++last_.chunks;
@@ -1324,6 +1364,7 @@ std::vector<float> Qwen4MoeModel::PrefillPipelined(const std::vector<int32_t>& t
         }
         return r;
       });
+      NoteTokens(token_ids.data() + off, n, pos_);
       pos_ += n;
       last_.rows = n;
       ++last_.chunks;
@@ -1478,6 +1519,7 @@ std::vector<float> Qwen4MoeModel::PrefillHybrid(const std::vector<int32_t>& toke
       last_.stage_ms[rank] += st.LastRunMs();
       last_.ple_wait_ms += st.LastPleWaitMs();
       sh.Beat(rank);
+      NoteTokens(token_ids.data() + off, n, pos_);
       pos_ += n;
       off += n;
       last_n = n;
@@ -1721,6 +1763,7 @@ std::vector<int32_t> Qwen4MoeModel::DecodeStepMtpImpl(int32_t token_id, int64_t 
   // No stream sync: the commit's GPU work is stream-ordered before the next round, and MtpPrimeKv's staging is guarded
   // by its own event (Qwen4MoeStage::MtpPrimeKv); the next draft step's argmax synchronizes anyway.
   const double commit_ms = MsSince(t_commit0);
+  NoteTokens(candidates.data(), num_committed, pos_);
   pos_ += num_committed;
   at_prefill_end_ = false;
   last_.total_ms = MsSince(t0);
@@ -1785,6 +1828,16 @@ void Qwen4MoeModel::InjectCaptured(int64_t rows, int64_t start_pos, int64_t min_
   dflash_arena_.Reset();
 }
 
+void Qwen4MoeModel::NoteTokens(const int32_t* tokens, int64_t n, int64_t at) {
+  if (LookupMax() <= 0 || tokens == nullptr || n <= 0) return;
+  if (at > static_cast<int64_t>(lookup_hist_.size())) {  // positions we never saw: no reliable history until Reset
+    lookup_hist_.clear();
+    return;
+  }
+  lookup_hist_.resize(static_cast<size_t>(at));
+  lookup_hist_.insert(lookup_hist_.end(), tokens, tokens + n);
+}
+
 std::vector<int32_t> Qwen4MoeModel::DecodeStepDflashGreedy(int32_t token_id, int64_t k, float p_min, int64_t n_min,
                                                            int64_t* walk_len_out) {
   return DecodeStepDflashImpl(token_id, k, p_min, n_min, walk_len_out, /*params=*/nullptr, /*rng=*/nullptr);
@@ -1839,6 +1892,26 @@ std::vector<int32_t> Qwen4MoeModel::DecodeStepDflashImpl(int32_t token_id, int64
     const DflashLmHeadProvider lm_head = MakeLmHeadProviderFromLinear(&containers_.back()->LmHead());
     draft = dflash_->DraftRound(*dflash_stream_, dflash_arena_, token_id, k, p_min, n_min, embed, lm_head);
     dflash_arena_.Reset();
+  }
+  // R4DX_Q4_LOOKUP_MAX: the continuation of the latest earlier occurrence of the context's last tokens replaces the DFlash
+  // drafts when it extends them (they are its prefix) or the match is >= LookupTrust() tokens long.
+  bool lookup_used = false;
+  if (LookupMax() > 0 && static_cast<int64_t>(lookup_hist_.size()) == pos_) {
+    const int64_t cap = std::min<int64_t>(LookupMax(), opt_.max_ctx - pos_ - 1);
+    if (cap > static_cast<int64_t>(draft.tokens.size())) {
+      lookup_hist_.push_back(token_id);  // the anchor ends the searched sequence (popped below)
+      int match = 0;
+      std::vector<int32_t> look = LookupContinuation(lookup_hist_, static_cast<int>(cap), &match);
+      lookup_hist_.pop_back();
+      if (!look.empty()) {
+        const size_t d = draft.tokens.size();
+        const bool extends = look.size() > d && std::equal(draft.tokens.begin(), draft.tokens.end(), look.begin());
+        if (extends || match >= LookupTrust()) {
+          draft.tokens = std::move(look);
+          lookup_used = true;
+        }
+      }
+    }
   }
   const double draft_ms = MsSince(t0);
   if (walk_len_out != nullptr) *walk_len_out = draft.walk_len;
@@ -1913,6 +1986,8 @@ std::vector<int32_t> Qwen4MoeModel::DecodeStepDflashImpl(int32_t token_id, int64
   }
   stages_.back()->SyncStream();
   const double commit_ms = MsSince(t_commit0);
+  NoteTokens(cands.data(), committed, pos_);
+  if (lookup_used) ++lookup_rounds_;
   pos_ += committed;
   last_.total_ms = MsSince(t0);
 
@@ -1939,7 +2014,9 @@ std::string Qwen4MoeModel::DflashStatsLine() const {
                 static_cast<long long>(r.rounds), static_cast<double>(r.tokens) / n, static_cast<long long>(r.accepted),
                 static_cast<long long>(r.drafted), r.drafted > 0 ? 100.0 * static_cast<double>(r.accepted) / static_cast<double>(r.drafted) : 0.0,
                 r.total_ms / n, r.draft_ms / n, r.verify_ms / n, r.inject_ms / n, r.commit_ms / n);
-  return buf;
+  std::string s = buf;
+  if (LookupMax() > 0) s += "; lookup rounds " + std::to_string(lookup_rounds_);
+  return s;
 }
 
 // ---- vision -----------------------------------------------------------------------------------------------------------
@@ -2076,6 +2153,7 @@ void Qwen4MoeModel::Reset() {  DrainNgram();
   ngram_buf_serial_[0] = ngram_buf_serial_[1] = 0;
   if (ngram_share_) ngram_share_->Reset();  // idempotent: both ranks call it inside one command
   pos_ = 0;
+  lookup_hist_.clear();
   at_prefill_end_ = false;
   ckpt_pos_ = -1;
   tap_min_pos_ = 0;
@@ -2119,6 +2197,7 @@ void Qwen4MoeModel::RestoreCheckpoint() {
   for (auto& st : stages_) st->RestoreCheckpoint(ckpt_pos_);
   if (ngram_ids_) ngram_ids_->Restore(ckpt_ngram_);
   pos_ = ckpt_pos_;
+  if (static_cast<int64_t>(lookup_hist_.size()) > pos_) lookup_hist_.resize(static_cast<size_t>(pos_));
   mrope_active_ = ckpt_mrope_active_;
   mrope_delta_ = ckpt_mrope_delta_;
   if (dflash_) dflash_->SetRopeDelta(mrope_delta_);

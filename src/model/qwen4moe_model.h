@@ -527,6 +527,11 @@ class Qwen4MoeModel {
   Qwen4MoeTapMode tap_mode_ = Qwen4MoeTapMode::kMix;
   int64_t tap_min_pos_ = 0;  // RunChunk skips the taps of positions below this (a long prompt's rows older than the drafter's window)
   std::vector<int32_t> last_drafts_;
+  // R4DX_Q4_LOOKUP_MAX > 0: prompt / context lookup drafts merged into DFlash rounds. lookup_hist_[p] = the token at
+  // position p for p < lookup_hist_.size() (kept equal to pos_ by NoteTokens; a gap clears it until the next Reset).
+  std::vector<int32_t> lookup_hist_;
+  int64_t lookup_rounds_ = 0;  // rounds that verified lookup drafts
+  void NoteTokens(const int32_t* tokens, int64_t n, int64_t at);
   DflashStats dflash_stats_;
 
   // ---- vision state ----

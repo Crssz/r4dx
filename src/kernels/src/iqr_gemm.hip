@@ -9,6 +9,7 @@
 #include "r4d_gdn_wmma.h"          // rowGo, v8f
 
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -99,9 +100,11 @@ void LaunchRot(int64_t x, int64_t y, int64_t M, int64_t K, int64_t stream, const
   CheckLaunch(who);
 }
 
+// kF32: rot_out is f32 (rot128_kernel<true>'s output on the bf16 activation), else bf16.
+template <bool kF32>
 __global__ __launch_bounds__(256) void silu_mul_rot128_kernel(const unsigned short* __restrict__ gu,
                                                               unsigned short* __restrict__ act_out,
-                                                              unsigned short* __restrict__ rot_out, int64_t items,
+                                                              void* __restrict__ rot_out, int64_t items,
                                                               int64_t I) {
   const int lane = threadIdx.x % kWave;
   const int64_t item = (int64_t)blockIdx.x * (blockDim.x / kWave) + threadIdx.x / kWave;
@@ -148,16 +151,35 @@ __global__ __launch_bounds__(256) void silu_mul_rot128_kernel(const unsigned sho
       v[q] = upper ? (o - v[q]) : (v[q] + o);
     }
   }
+  if (kF32) {
+    float4v o = {v[0], v[1], v[2], v[3]};
+    *reinterpret_cast<float4v*>(static_cast<float*>(rot_out) + out_base) = o;
+    return;
+  }
   uint2 r_out;
   r_out.x = static_cast<unsigned>(f2bf_rne(v[0])) | (static_cast<unsigned>(f2bf_rne(v[1])) << 16);
   r_out.y = static_cast<unsigned>(f2bf_rne(v[2])) | (static_cast<unsigned>(f2bf_rne(v[3])) << 16);
-  *reinterpret_cast<uint2*>(rot_out + out_base) = r_out;
+  *reinterpret_cast<uint2*>(static_cast<unsigned short*>(rot_out) + out_base) = r_out;
 }
+
+template <bool kF32>
+void LaunchSiluRot(int64_t gu, int64_t act_out, int64_t rot_out, int64_t M, int64_t I, int64_t stream, const char* who) {
+  if (M < 0 || I <= 0 || I % 128 != 0) Fail(who, "need I % 128 == 0 and M >= 0");
+  if (M == 0) return;
+  if (!gu || !rot_out) Fail(who, "null pointer");
+  const int64_t items = M * (I / 128);
+  const int per_block = 8;
+  dim3 grid((unsigned)((items + per_block - 1) / per_block)), block(per_block * kWave);
+  hipLaunchKernelGGL((silu_mul_rot128_kernel<kF32>), grid, block, 0, (hipStream_t)stream, (const unsigned short*)gu,
+                     (unsigned short*)act_out, (void*)rot_out, items, I);
+  CheckLaunch(who);
+}
+
 
 // ---- iqrmad value ---------------------------------------------------------------------------------------------------
 __device__ __forceinline__ unsigned mad_bytesum(unsigned st) {
   const unsigned h = (st * kMadA + kMadB) & 0x3F3F3F3Fu;  // st < 2^16: the low 32 bits of the 24x24 product
-  return (h * 0x01010101u) >> 24;                         // 4 bytes <= 63 each: no carry out of the top byte
+  return __builtin_amdgcn_udot4(h, 0x01010101u, 0u, false);  // the 4 bytes' sum (v_dot4_u32_u8, full rate)
 }
 // state of row i (0..7) of a chunk from the previous chunk's word and this one's
 __device__ __forceinline__ unsigned mad_state(unsigned prev, unsigned cur, int i) {
@@ -169,31 +191,43 @@ __device__ __forceinline__ unsigned mad_state(unsigned prev, unsigned cur, int i
 // 8 rows the lane's 8 partials (its 4 columns) are reduced across the wave by a transposed butterfly (xor 16, 8, 4 move
 // halves; xor 2, 1 sum), leaving row 4 b4 + 2 b3 + b2 of the chunk in lanes with bits 1..0 clear. Then a fixed-order
 // sum over the blocks per row.
+// S waves per block (blockDim = 32 * S * K / 128): wave part p of block b takes chunks [16 p / S, 16 (p + 1) / S) and
+// also loads the chunk before them (chunk 0's state starts in chunk 15's word). Every chunk's sum is computed as with
+// S = 1, so the result does not depend on S; more waves hide the load and ALU latency of these small launches.
+template <int S>
 __device__ __forceinline__ void iqrmad_gemv_body(const float* __restrict__ a, const unsigned* __restrict__ codes,
                                                  const float* __restrict__ rs, const float* __restrict__ cf,
                                                  unsigned short* __restrict__ c, int K, int run, float* red,
                                                  float* xsum) {
-  const int lane = threadIdx.x % kWave, b = threadIdx.x / kWave;
+  constexpr int C = 16 / S;
+  const int lane = threadIdx.x % kWave, wv = threadIdx.x / kWave, b = wv / S, part = wv % S;
   const int nkb = K / 128;
   const float4v x = *reinterpret_cast<const float4v*>(a + b * 128 + 4 * lane);
-  float xs = (x[0] + x[1]) + (x[2] + x[3]);
+  if (part == 0) {
+    float xs = (x[0] + x[1]) + (x[2] + x[3]);
 #pragma unroll
-  for (int s = 16; s >= 1; s >>= 1) xs += __shfl_xor(xs, s, kWave);
-  if (lane == 0) xsum[b] = xs;
+    for (int s = 16; s >= 1; s >>= 1) xs += __shfl_xor(xs, s, kWave);
+    if (lane == 0) xsum[b] = xs;
+  }
 
-  const uint4v* unit = reinterpret_cast<const uint4v*>(codes + ((size_t)run * nkb + b) * (16 * 32 * 4));
-  uint4v w[16];
+  // global (not flat) loads: a flat load also counts on the LDS counter, so the LDS stores' waits would wait for it
+  typedef __attribute__((address_space(1))) const uint4v GU4;
+  GU4* unit = (GU4*)(codes + ((size_t)run * nkb + b) * (16 * 32 * 4));
+  const int c0 = part * C;
+  uint4v w[C + 1];  // w[0] = chunk c0 - 1 (mod 16), w[1 + j] = chunk c0 + j
+  w[0] = unit[((c0 + 15) & 15) * 32 + lane];
 #pragma unroll
-  for (int ch = 0; ch < 16; ch++) w[ch] = unit[ch * 32 + lane];
+  for (int j = 0; j < C; j++) w[1 + j] = unit[(c0 + j) * 32 + lane];
 #pragma unroll
-  for (int ch = 0; ch < 16; ch++) {
-    const uint4v pw = w[(ch + 15) & 15];
+  for (int j = 0; j < C; j++) {
+    const int ch = c0 + j;
+    const uint4v pw = w[j];
     float v[8];
 #pragma unroll
     for (int i = 0; i < 8; i++) {
       float acc = 0.f;
 #pragma unroll
-      for (int q = 0; q < 4; q++) acc = fmaf((float)mad_bytesum(mad_state(pw[q], w[ch][q], i)), x[q], acc);
+      for (int q = 0; q < 4; q++) acc = fmaf((float)mad_bytesum(mad_state(pw[q], w[j + 1][q], i)), x[q], acc);
       v[i] = acc;
     }
     // transposed butterfly: xor 16 keeps rows 0..3 (bit 4 clear) or 4..7
@@ -242,9 +276,10 @@ __global__ __launch_bounds__(1024) void iqrmad_gemv_kernel(const float* __restri
                                                            unsigned short* __restrict__ c, int K) {
   __shared__ float red[32 * 128];
   __shared__ float xsum[32];
-  iqrmad_gemv_body(a, codes, rs, cf, c, K, blockIdx.x, red, xsum);
+  iqrmad_gemv_body<1>(a, codes, rs, cf, c, K, blockIdx.x, red, xsum);
 }
 
+template <int S>
 __global__ __launch_bounds__(1024) void iqrmad_moe_decode_kernel(const float* __restrict__ a,
                                                                  const uint64_t* __restrict__ codes_ptrs,
                                                                  const uint64_t* __restrict__ rs_ptrs,
@@ -259,7 +294,7 @@ __global__ __launch_bounds__(1024) void iqrmad_moe_decode_kernel(const float* __
   if (e < 0 || e >= n_experts) return;
   const unsigned* codes = reinterpret_cast<const unsigned*>(codes_ptrs[e]);
   if (!codes) return;
-  iqrmad_gemv_body(a + (size_t)(p / a_row_group) * K, codes, reinterpret_cast<const float*>(rs_ptrs[e]),
+  iqrmad_gemv_body<S>(a + (size_t)(p / a_row_group) * K, codes, reinterpret_cast<const float*>(rs_ptrs[e]),
                    reinterpret_cast<const float*>(cf_ptrs[e]), c + (size_t)p * N, K, blockIdx.x, red, xsum);
 }
 
@@ -558,8 +593,17 @@ void r4dx_iqrmad_moe_decode(int64_t a_f32, int64_t codes_ptrs, int64_t rs_ptrs, 
   if (n_pairs < 1 || n_pairs > 65535 || a_row_group < 1 || n_pairs % a_row_group != 0 || n_experts < 1)
     Fail(who, "bad pair geometry");
   if (!a_f32 || !codes_ptrs || !rs_ptrs || !cf_ptrs || !ids || !c_bf16) Fail(who, "null pointer");
-  dim3 grid(N / 128, 1, n_pairs), block(32 * (K / 128));
-  hipLaunchKernelGGL(iqrmad_moe_decode_kernel, grid, block, 0, (hipStream_t)stream, (const float*)a_f32,
+  // waves per 128 x 128 unit: as many as fit 1024 threads, at most 4 (bit-identical for every choice; see the body)
+  static const int max_split = [] {
+    const char* e = std::getenv("R4DX_IQR_MAD_SPLIT");  // 1 = the old one-wave-per-unit launch
+    const int v = e != nullptr ? std::atoi(e) : 4;
+    return v >= 4 ? 4 : v >= 2 ? 2 : 1;
+  }();
+  const int nkb = K / 128;
+  const int split = (max_split >= 4 && nkb * 4 <= 32) ? 4 : (max_split >= 2 && nkb * 2 <= 32) ? 2 : 1;
+  dim3 grid(N / 128, 1, n_pairs), block(32 * nkb * split);
+  const auto kern = split == 4 ? iqrmad_moe_decode_kernel<4> : split == 2 ? iqrmad_moe_decode_kernel<2> : iqrmad_moe_decode_kernel<1>;
+  hipLaunchKernelGGL(kern, grid, block, 0, (hipStream_t)stream, (const float*)a_f32,
                      (const uint64_t*)codes_ptrs, (const uint64_t*)rs_ptrs, (const uint64_t*)cf_ptrs,
                      (const int32_t*)ids, (unsigned short*)c_bf16, a_row_group, n_experts, K, N);
   CheckLaunch(who);
@@ -624,16 +668,11 @@ void r4dx_iqr_w8_gemm(int64_t a_bf16, int64_t wq, int64_t ws, int64_t c_bf16, in
 }
 
 void r4dx_iqr_silu_mul_rot128_bf16(int64_t gu, int64_t act_out, int64_t rot_out, int64_t M, int64_t I, int64_t stream) {
-  constexpr const char* who = "r4dx_iqr_silu_mul_rot128_bf16";
-  if (M < 0 || I <= 0 || I % 128 != 0) Fail(who, "need I % 128 == 0 and M >= 0");
-  if (M == 0) return;
-  if (!gu || !rot_out) Fail(who, "null pointer");
-  const int64_t items = M * (I / 128);
-  const int per_block = 8;
-  dim3 grid((unsigned)((items + per_block - 1) / per_block)), block(per_block * kWave);
-  hipLaunchKernelGGL(silu_mul_rot128_kernel, grid, block, 0, (hipStream_t)stream, (const unsigned short*)gu,
-                     (unsigned short*)act_out, (unsigned short*)rot_out, items, I);
-  CheckLaunch(who);
+  LaunchSiluRot<false>(gu, act_out, rot_out, M, I, stream, "r4dx_iqr_silu_mul_rot128_bf16");
+}
+
+void r4dx_iqr_silu_mul_rot128_f32(int64_t gu, int64_t act_out, int64_t rot_out, int64_t M, int64_t I, int64_t stream) {
+  LaunchSiluRot<true>(gu, act_out, rot_out, M, I, stream, "r4dx_iqr_silu_mul_rot128_f32");
 }
 
 }  // extern "C"

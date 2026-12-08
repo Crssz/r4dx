@@ -2101,10 +2101,20 @@ void Qwen4MoeStage::Impl::RunMoeExpertsIqr(LayerRt& L, const uint16_t* xr, int r
       r4dx_lfm2_gemm_bf16_moe_decode(P(xr), P(q.gate_up_bf16), P(ids), P(gu), pairs, top_k, E, H, 2 * I, t.WV, t.SK, st);
     }
     PfMark("moe.gate_up");
-    qwen4moe::Check(kCtx, q4x_moe_silu_mul_bf16(gu, gu + I, act, pairs, I, 2 * I, 2 * I, s), "iqr moe silu_mul");
+    // R4DX_Q4_DEC_SILUROT (default on; =0 = two launches): silu_mul + the down pass's rot128 in one kernel (bit-identical)
+    static const bool silurot = [] {
+      const char* e = std::getenv("R4DX_Q4_DEC_SILUROT");
+      return e == nullptr || e[0] != '0';
+    }();
+    const bool fused = mad && silurot;
+    if (fused) {
+      r4dx_iqr_silu_mul_rot128_f32(P(gu), q.down_has_bf16 ? P(act) : 0, P(iqr_rot_f32.data()), pairs, I, st);
+    } else {
+      qwen4moe::Check(kCtx, q4x_moe_silu_mul_bf16(gu, gu + I, act, pairs, I, 2 * I, 2 * I, s), "iqr moe silu_mul");
+    }
     PfMark("moe.silu");
     if (mad) {
-      r4dx_iqr_rot128_f32(P(act), P(iqr_rot_f32.data()), pairs, I, st);
+      if (!fused) r4dx_iqr_rot128_f32(P(act), P(iqr_rot_f32.data()), pairs, I, st);
       r4dx_iqrmad_moe_decode(P(iqr_rot_f32.data()), P(q.down_a), P(q.down_b), P(q.down_c), P(ids), P(yp), pairs, 1, E, I, H,
                              st);
     } else {

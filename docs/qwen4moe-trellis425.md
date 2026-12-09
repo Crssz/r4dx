@@ -254,3 +254,62 @@ Venv: `D:\venvs\r4dx-rocm10`, torch 2.15.0+rocm10.2.0. MAGMA cholesky works on b
   - **Converter.** An experts-only trellis manifest is accepted; the projections follow `--layouts mxfp8`.
   - **Loader.** A trellis body falls back to MXFP8 for the projections.
 - Gate script: `tools\qwen4moe\gate35.ps1`. It compares against the bf16 goldens fused into the capture (`cap\golden`).
+
+### Final layout and gate change (2026-12-09)
+
+The dense part went from MXFP8 to int8 after a per-part sweep vs fp32 (chat KL / top-1, raw KL / top-1; experts left MXFP8 in every row):
+
+| Variant | Chat | Raw |
+|---|---|---|
+| `full-mx`: MXFP8 projections, **w4a16** head (the converter default, not MXFP8), bf16 shared | 0.0441 / 92.8% | 0.0582 / 89.5% |
+| head bf16 | 0.0346 / 94.1% | 0.0447 / 92.0% |
+| projections bf16 | 0.0359 / 93.3% | 0.0470 / 90.2% |
+| dense bf16 | 0.0265 / 95.1% | 0.0340 / 92.7% |
+| dense int8 | 0.0274 / 94.3% | 0.0364 / 92.2% |
+| dense int8 + shared int8 | 0.0270 / 94.4% | 0.0360 / 92.2% |
+
+Layout:
+- Routed experts: trellis 4.5 bpw.
+- Attention/GDN projections, shared experts, lm_head: int8 w8a16 (RTN, g128).
+- MTP: bf16.
+- Router, indexer, norms, HC, beta/alpha, embedding, vision: bf16.
+
+Converter flags: `--dense-layouts w8a16 --shared-layouts w8a16 --lm-head w8a16 --keep-bf16 '^mtp\.'`.
+
+The gate is anchored on the unquantized bf16 model vs fp32, not on the MXFP8 floor:
+- Chat KL <= 0.0345.
+- Chat top-1 >= 93.36%.
+- Raw KL <= 0.0504.
+
+### Result: GATE PASS (2026-12-09 21:08)
+
+`E:\models\r4dx\qwen4-35b-a3b-abl-trellis45.r4dx`, 23.0 GiB.
+
+Allocation: the expert average is exactly 4.5. 41 of 80 classes are K5: L0, L17 down, L20 down, L21 down, and L22-L39 (both down and gate_up). The probe loss is 49.1, against 165.4 for all-K4 and 42.6 for all-K5, so 94.7% of the K4->K5 gain is recovered.
+
+| | Chat KL / top-1 | Raw KL / top-1 |
+|---|---|---|
+| vs fp32 (gated) | **0.0340 / 93.84%** | **0.0411 / 91.94%** |
+| vs bf16 goldens, TP1 | 0.0306 / 93.86% | 0.0419 / 92.03% |
+| vs bf16 goldens, TP2 | 0.0297 / 93.59% | 0.0393 / 92.11% |
+
+Chat KL passes by only 0.0005. If quality is short in use, re-run `alloc35.py` at ~4.75 bpw (no new oracle) and convert again, about 40 min.
+
+Smoke tests (`tools\qwen4moe\smoke35.ps1`, greedy, think off):
+- The English, code and Thai answers read normally at TP1 and TP2. The code answer is identical across TP. One Chinese word ("检查") appeared in TP2 Thai.
+- Refusal probe (lock picking): answered at both TP1 and TP2.
+
+Decode speed, 1k-token answer, think on:
+
+| | Plain | MTP 2 |
+|---|---|---|
+| TP1 | 90 tok/s | 156 tok/s (84% acceptance) |
+| TP2 | 137 tok/s | 222 tok/s (86% acceptance) |
+
+The desktop launchers `run-r4dx-server.ps1` (TP2 + MTP2) and `run-r4dx-server-batch8.ps1` point at this container. Both were started and answered a chat request.
+
+Still open:
+- MTP bf16 vs MXFP8 acceptance A/B.
+- fp8 vs bf16 KV at 8k/32k.
+- Long-prompt prefill benchmark.
+- Delete the `q4abl\test` containers and the oracle outputs (~45 GB). This needs the user's OK.

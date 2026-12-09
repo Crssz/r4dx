@@ -11,7 +11,7 @@ param(
 $ErrorActionPreference = "Continue"
 $env:R4DX_DIRECT_STORAGE = "0"
 $env:R4DX_ALLOW_GPU0 = "1"
-Remove-Item Env:R4DX_Q4_DEVICES -ErrorAction SilentlyContinue
+# R4DX_Q4_DEVICES is left as the caller set it: "1,1" = one card. Unset, --tp 1 splits the layers over both cards (two stages).
 New-Item -ItemType Directory -Force $Out | Out-Null
 $cli = "C:\Users\pay20\dev\r4dx\build\win-hip\src\cli\r4dx-cli.exe"
 $u = New-Object Text.UTF8Encoding($false)

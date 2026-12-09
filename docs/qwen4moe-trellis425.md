@@ -306,7 +306,33 @@ Decode speed, 1k-token answer, think on:
 | TP1 | 90 tok/s | 156 tok/s (84% acceptance) |
 | TP2 | 137 tok/s | 222 tok/s (86% acceptance) |
 
-Prefill (`tools\qwen4moe\prefill35.ps1`, cold, one process per run, then a 64-token decode):
+**Correction.** The "TP1" rows below ran with both cards visible. In that case `--tp 1` puts layers 0-21 on device 0 and 22-39 on device 1 (two stages), so they are not one-card numbers. True one card is `R4DX_Q4_DEVICES=1,1` (19.7 GiB of weights on device 1):
+
+| One card | 2k | 8k | 32k | 128k |
+|---|---|---|---|---|
+| TTFT | 0.50 s | 1.96 s | 7.87 s | 33.0 s |
+| Prefill tok/s | 4,123 | 4,185 | 4,170 | 3,974 |
+| Decode tok/s, plain | 110 | 110 | 110 | 107 |
+| Decode tok/s, MTP 2, prose | 134 | 133 | 134 | 130 |
+
+On code (1k tokens), one card decodes 113 tok/s plain and 185 tok/s with MTP 2 (84% acceptance).
+
+One-card decode cost per token: 8.83 ms in total. Measured with `R4DX_Q4_PROF_SKIP`, i.e. how much the wall time drops when the block is skipped:
+
+| Block | ms per token |
+|---|---|
+| GDN | 2.18 |
+| MoE | 2.42 (routed experts 1.48) |
+| HC | 1.49 |
+| QSA | 0.78 |
+| lm_head | 0.74 |
+| Rest | ~1.2 |
+
+A GDN layer's decode graph is 26 kernels. Several of them run on one workgroup: route, plan, combine, silu, the norms, and the ab GEMV.
+
+`R4DX_Q4_PREFILL_CHUNK` of 1024, 2048 or 4096 changes 32k prefill by less than 2%.
+
+Two-stage prefill (`tools\qwen4moe\prefill35.ps1`, cold, one process per run, then a 64-token decode):
 
 | Prompt | TP1 TTFT / tok/s | TP2 TTFT / tok/s | Decode TP1 / TP2 |
 |---|---|---|---|

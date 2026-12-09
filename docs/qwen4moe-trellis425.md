@@ -315,6 +315,17 @@ Prefill (`tools\qwen4moe\prefill35.ps1`, cold, one process per run, then a 64-to
 | 32k | 4.44 s / 7,385 | 5.36 s / 6,121 | 89 / 136 |
 | 128k | 17.9 s / 7,319 | 22.7 s / 5,787 | 88 / 132 |
 
+Decode with MTP 2 after the long prompt (`prefill35.ps1 -Mtp 2 -DecodeTokens 512`; the answer is an open-ended essay):
+
+| Prompt | TP1 tok/s (acceptance) | TP2 tok/s (acceptance) |
+|---|---|---|
+| 2k | 113 (55%) | 166 (58%) |
+| 8k | 113 (55%) | 172 (58%) |
+| 32k | 113 (56%) | 171 (58%) |
+| 128k | 108 (56%) | 172 (61%) |
+
+MTP speed depends on the content. On code (the 1k-token interval-merge answer) acceptance is ~85%, giving 156 (TP1) / 222 (TP2) tok/s. On free prose it is ~57%, giving ~113 / ~170. Decode barely slows with context up to 128k.
+
 TP1 prefill is faster than TP2 at every length, because the TP2 all-reduce goes through host memory with no P2P. TP2 wins on decode.
 
 The desktop launchers `run-r4dx-server.ps1` (TP2 + MTP2) and `run-r4dx-server-batch8.ps1` point at this container. Both were started and answered a chat request.

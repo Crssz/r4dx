@@ -135,6 +135,8 @@ LinearLoadMeta MakeMeta(const SafetensorsReader& reader, const nlohmann::json& m
   meta.mxfp8 = CheckMxfp8Choice(metadata, path, Qwen4MoeMixedMx(metadata, body) ? Layout::kMxfp8 : body, head);
   if (body == Layout::kW8a16 || head == Layout::kW8a16) {
     meta.w8a16 = CheckW8a16Choice(metadata, path, body, head, Layout::kBf16);
+  } else if (Qwen4MoeHasW8(metadata)) {  // --dense-layouts w8a16 next to a trellis / MXFP8 body (Qwen4MoeBodyLayoutFor)
+    meta.w8a16 = CheckW8a16Choice(metadata, path, Layout::kW8a16, head, Layout::kBf16);
   }
   CheckW4a16GroupTensors(reader, meta.w4a16.groups, path);
   CheckTrellisTensors(reader, meta.trellis, path);
@@ -409,6 +411,7 @@ Qwen4MoeContainerInfo Qwen4MoeContainer::Inspect(const std::string& path, std::o
   info.body_layout = body ? *body : (info.has_trellis ? Layout::kTrellis : Layout::kBf16);
   info.head_layout = head ? (*head == Layout::kTrellis ? Layout::kW4a16 : *head)
                           : (reader.Has("lm_head.w4a16.wq")   ? Layout::kW4a16
+                             : reader.Has("lm_head.w8a16.wq") ? Layout::kW8a16  // --lm-head w8a16 (trellis45)
                              : reader.Has("lm_head.mxfp8.wq") ? Layout::kMxfp8  // docs/qwen4moe-fp8.md
                                                               : Layout::kBf16);
   if (metadata.contains("quant") && metadata.at("quant").is_object() && metadata.at("quant").contains("rot128")) {
@@ -1102,11 +1105,11 @@ Qwen4MoeContainer Qwen4MoeContainer::Load(const std::string& path, const Qwen4Mo
     m.router = raw_u16(b + "moe.router");
     m.shared_gate = raw_u16(b + "moe.shared_gate");
     const Layout shared_layout = c.info_.iqr ? Layout::kW8a16 : Layout::kBf16;
-    m.shared.gate = rot(LoadQuantLinearWithFallback(reader, meta, b + "moe.shared.gate", shared_layout, Si, H, &fallbacks),
+    m.shared.gate = rot(LoadQuantLinearWithFallback(reader, meta, b + "moe.shared.gate", Qwen4MoeBodyLayoutFor(reader, meta, b + "moe.shared.gate", shared_layout), Si, H, &fallbacks),
                         b + "moe.shared.gate");
-    m.shared.up = rot(LoadQuantLinearWithFallback(reader, meta, b + "moe.shared.up", shared_layout, Si, H, &fallbacks),
+    m.shared.up = rot(LoadQuantLinearWithFallback(reader, meta, b + "moe.shared.up", Qwen4MoeBodyLayoutFor(reader, meta, b + "moe.shared.up", shared_layout), Si, H, &fallbacks),
                       b + "moe.shared.up");
-    m.shared.down = rot(LoadQuantLinearWithFallback(reader, meta, b + "moe.shared.down", shared_layout, H, Si, &fallbacks),
+    m.shared.down = rot(LoadQuantLinearWithFallback(reader, meta, b + "moe.shared.down", Qwen4MoeBodyLayoutFor(reader, meta, b + "moe.shared.down", shared_layout), H, Si, &fallbacks),
                         b + "moe.shared.down");
     m.experts.resize(static_cast<size_t>(cfg.num_experts));
     if (c.info_.iqr) {

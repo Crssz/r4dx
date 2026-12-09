@@ -1,4 +1,4 @@
-﻿"""tools/reference/qwen4moe/stream_ref35.py  (docs/qwen4moe-gsq-rco.md, G0)
+"""tools/reference/qwen4moe/stream_ref35.py  (docs/qwen4moe-gsq-rco.md, G0)
 
 Layer-major bf16 reference of Qwen4-35B-A3B (the OpenUncensored bf16 checkpoint), built from HF transformers 5.26's own
 qwen4_moe modules. Its outputs are the golden logprobs and the calibration statistics of the GSQ+RCO track.

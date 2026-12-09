@@ -182,10 +182,21 @@ inline bool Qwen4MoeMixedMx(const nlohmann::json& metadata, Layout body) {
   return body == Layout::kTrellis && metadata.is_object() && metadata.contains("quant") && metadata["quant"].is_object() &&
          metadata["quant"].contains("mxfp8");
 }
+// Whether the container carries a `quant.w8a16` block (r4dx-convert --dense-layouts w8a16).
+inline bool Qwen4MoeHasW8(const nlohmann::json& metadata) {
+  return metadata.is_object() && metadata.contains("quant") && metadata["quant"].is_object() && metadata["quant"].contains("w8a16");
+}
 inline Layout Qwen4MoeBodyLayoutFor(const SafetensorsReader& r, const LinearLoadMeta& meta, const std::string& base,
                                     Layout requested) {
-  if (requested == Layout::kTrellis && !HasLayout(r, meta, base, Layout::kTrellis) && HasLayout(r, meta, base, Layout::kMxfp8))
-    return Layout::kMxfp8;
+  // r4dx-convert --dense-layouts: a quantized body whose non-expert linears carry another 8-bit layout (w8a16 first)
+  if ((requested == Layout::kTrellis || requested == Layout::kMxfp8) && !HasLayout(r, meta, base, requested)) {
+    if (meta.w8a16 && HasLayout(r, meta, base, Layout::kW8a16)) return Layout::kW8a16;
+    if (requested == Layout::kTrellis && HasLayout(r, meta, base, Layout::kMxfp8)) return Layout::kMxfp8;
+  }
+  // a linear read as bf16 (the shared experts) that the container stores only as w8a16 (--dense-layouts with shared)
+  if (requested == Layout::kBf16 && meta.w8a16 && !HasLayout(r, meta, base, Layout::kBf16) && !r.Has(base) &&
+      HasLayout(r, meta, base, Layout::kW8a16))
+    return Layout::kW8a16;
   return requested;
 }
 // The three-tier fallback chain (requested layout -> bf16 -> bare tensor).

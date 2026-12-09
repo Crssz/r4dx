@@ -745,7 +745,7 @@ Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qw
   meta.mxfp8 = CheckMxfp8Choice(c.info_.metadata, path,
                                 Qwen4MoeMixedMx(c.info_.metadata, c.info_.body_layout) ? Layout::kMxfp8 : c.info_.body_layout,
                                 c.info_.head_layout);
-  if (c.info_.iqr) {
+  if (c.info_.iqr || Qwen4MoeHasW8(c.info_.metadata)) {
     // docs/qwen4moe-iqr.md: ShardLoader slices w8a16 by whole tiles / 128-K groups; v1's TP=1-only rule is LFM2's
     meta.w8a16 = CheckW8a16Choice(c.info_.metadata, path, Layout::kW8a16, Layout::kW8a16, Layout::kBf16, /*tp_world=*/1);
   }

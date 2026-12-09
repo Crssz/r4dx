@@ -476,6 +476,11 @@ struct AppArgs {
   // only (r4dx_convert::KeepBf16Selector, keep_bf16.hpp). Empty (default) = every linear is
   // quantized exactly as before this flag existed, byte for byte.
   std::string keep_bf16;
+  // qwen4_moe: the layout list of every NON-expert body linear (attention / GDN projections, shared experts), e.g.
+  // `w8a16` next to a trellis experts-only manifest; empty = --layouts (docs/qwen4moe-trellis425.md section 7)
+  std::string dense_layouts_spec;
+  // qwen4_moe: the layout list of the shared experts (default: what the converter always writes for them, bf16)
+  std::string shared_layouts_spec;
 
   // LDLQ error-feedback rounding (docs/quant2.md section 2; this file's header comment). `ldlq` is an
   // ECMAScript regex over container base names, empty (default) = no linear is LDLQ'd and every
@@ -617,6 +622,8 @@ AppArgs ParseArgs(int argc, char** argv) {
     else if (arg == "--quant") a.quant = next(i);
     else if (arg == "--imatrix") a.imatrix = next(i);
     else if (arg == "--keep-bf16") a.keep_bf16 = next(i);
+    else if (arg == "--dense-layouts") a.dense_layouts_spec = next(i);
+    else if (arg == "--shared-layouts") a.shared_layouts_spec = next(i);
     else if (arg == "--ldlq") a.ldlq = next(i);
     else if (arg == "--hessian-dir") a.hessian_dir = next(i);
     else if (arg == "--ldlq-damp") {
@@ -2038,7 +2045,7 @@ int RunConvert(const AppArgs& args) {
   layouts.w8a16_group = args.w8a16_group;
   lm_head_layouts.w8a16_group = args.w8a16_group;
   CheckW8a16Flags(args, layouts.w8a16 || lm_head_layouts.w8a16, layouts.w4a16 || lm_head_layouts.w4a16,
-                  !args.trellis.from.empty());
+                  !args.trellis.from.empty() && !is_qwen4);  // qwen4_moe: trellis experts next to w8a16 dense (trellis425)
   r4dx_convert::W8a16RunTally().groups = 0;
   r4dx_convert::W8a16RunTally().zero_groups = 0;
   if (args.no_bf16) {
@@ -2051,6 +2058,21 @@ int RunConvert(const AppArgs& args) {
     // vocab-tail KL loss sits) -- only the DEFAULT lm_head spec is subject to --no-bf16.
     if (!args.lm_head_spec_explicit) lm_head_layouts.bf16 = false;
   }
+  // --dense-layouts (qwen4_moe): the non-expert body linears' own layout list
+  const bool has_dense_layouts = !args.dense_layouts_spec.empty();
+  if (has_dense_layouts && !is_qwen4) throw std::runtime_error("--dense-layouts applies to qwen4_moe checkpoints only");
+  LayoutSet dense_layouts = has_dense_layouts ? ParseLayoutList(args.dense_layouts_spec, /*bf16_default_on=*/true) : layouts;
+  dense_layouts.w8a16_group = args.w8a16_group;
+  if (has_dense_layouts && args.no_bf16) dense_layouts.bf16 = false;
+  const bool has_shared_layouts = !args.shared_layouts_spec.empty();
+  if (has_shared_layouts && !is_qwen4) throw std::runtime_error("--shared-layouts applies to qwen4_moe checkpoints only");
+  LayoutSet shared_layouts = has_shared_layouts ? ParseLayoutList(args.shared_layouts_spec, /*bf16_default_on=*/true) : layouts;
+  shared_layouts.w8a16_group = args.w8a16_group;
+  if (has_shared_layouts && args.no_bf16) shared_layouts.bf16 = false;
+  if (has_shared_layouts && shared_layouts.w8a16)
+    CheckW8a16Flags(args, true, shared_layouts.w4a16 || layouts.w4a16 || lm_head_layouts.w4a16, !args.trellis.from.empty() && !is_qwen4);
+  if (has_dense_layouts && dense_layouts.w8a16)
+    CheckW8a16Flags(args, true, dense_layouts.w4a16 || layouts.w4a16 || lm_head_layouts.w4a16, !args.trellis.from.empty() && !is_qwen4);
   if (is_inkling2) {
     // One body layout per container: mxfp8 (`--layouts mxfp8 --no-bf16`) or dequantized bf16 (`--layouts bf16`). The
     // default --layouts (w4a16) and a bf16 companion next to mxfp8 (which would double a 27 GB container) are refused.
@@ -2416,6 +2438,13 @@ int RunConvert(const AppArgs& args) {
     // only (`--lm-head bf16`), so LDLQ applies only when some 4-bit layout survives.
     // --w4a16-group-rule resolves the w4a16 group into `requested` first, so --keep-bf16's "would
     // have been" bytes are priced at the group the linear would really have had.
+    // --dense-layouts: a non-expert body linear (never lm_head / the MTP draft head, which arrive with their own sets)
+    // (the shared experts keep the set their caller passes: the qwen4_moe loader reads them as bf16)
+    if (has_dense_layouts && container_base.rfind("text.", 0) == 0 && container_base.find(".moe.experts.") == std::string::npos &&
+        container_base.find(".moe.shared.") == std::string::npos)
+      requested = dense_layouts;
+    if (has_shared_layouts && container_base.rfind("text.", 0) == 0 && container_base.find(".moe.shared.") != std::string::npos)
+      requested = shared_layouts;
     requested = w4a16_groups.Apply(container_base, requested);
     const bool kept = keep_bf16.Matches(container_base);
     // --trellis-from (docs/trellis-kernel.md 3.4): a body linear the manifest covers is written in

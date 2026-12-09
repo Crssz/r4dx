@@ -58,7 +58,8 @@ try {
     if (-not (Test-Path $Container)) {
         Run "r4dx-convert -> $Container" {
             & build\win-hip\src\convert\r4dx-convert.exe --input $ModelDir --output $Container --trellis-from (Join-Path $mix "weights_override.json") `
-                --layouts mxfp8 --no-bf16 --mtp on --vision on --ngram-sidecar $Sidecar --threads 32
+                --layouts mxfp8 --dense-layouts w8a16 --shared-layouts w8a16 --lm-head w8a16 --keep-bf16 '^mtp\.' --no-bf16 `
+                --mtp on --vision on --ngram-sidecar $Sidecar --threads 32
         }
     }
 
@@ -88,7 +89,11 @@ try {
             & $Py -I tools\reference\kl_report.py --ref-dir $fp32 --test-dir (Join-Path $Root "cap\golden") --tokens $chat --use-score-mask --out (Join-Path $Root "ref-fp32\kl_bf16_chat.json")
         }
         # 7. the adjusted gate: relative to the 8-bit floor of the same dense format
-        $floor = Join-Path $Root "gate\full-mx-stages"
+        # anchored on the bf16 original vs fp32 (user decision 2026-12-09): limits = bf16 + 0.012 / -2 pts / +0.020
+        $floor = Join-Path $Root "gate\bf16-ref"
+        New-Item -ItemType Directory -Force $floor | Out-Null
+        Copy-Item (Join-Path $Root "ref-fp32\kl_bf16_chat.json") (Join-Path $floor "kl32_chat.json") -Force
+        Copy-Item (Join-Path $Root "ref-fp32\kl_bf16_raw.json") (Join-Path $floor "kl32_raw.json") -Force
         $ErrorActionPreference = "Continue"
         & $Py -I tools\reference\qwen4moe\gate_check35.py --test (Join-Path $Root "gate\$stem-tp1") --floor $floor 2>&1 |
             ForEach-Object { "$_" } | Add-Content -LiteralPath $Log -Encoding utf8

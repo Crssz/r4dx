@@ -115,6 +115,22 @@ I read the per-tensor types from remote GGUF headers by HTTP range request, and 
 Mia's series on 128k held-out assistant tokens vs bf16: routed 4.00 bpw, KL 0.0156 / top-1 96.5%; 3.5 bpw 0.0199; 3.0
 bpw 0.0274. That gives a calibrated reference point for our gate.
 
+Published KL / top-1 vs bf16 (README numbers). Each publisher uses its own eval set, so rows compare only inside a group:
+
+| Eval type | Build | Size / bpw | Mean KL | Top-1 |
+|---|---|---|---|---|
+| WikiText raw | komeijishiki EXL3 4.22 (K4 experts, **K5 on L0 + L39**, dense/head 8) vs abliterated bf16 | 4.22 | **0.0416** | **91.8%** |
+| WikiText raw | bartowski Q4_K_L | 5.54 | 0.0531 | 90.7% |
+| WikiText raw | bartowski Q4_K_M | 5.29 | 0.0586 | 90.4% |
+| WikiText raw | bartowski IQ4_XS | 4.57 | 0.0661 | 89.8% |
+| assistant tokens, 11 domains | Mia EXL3 24GB (K4 uniform, dense 8) | 4.00 routed, 18.5 GiB | **0.0156** | **96.5%** |
+| same | Mia EXL3 3.5 / 3.0 | 3.5 / 3.0 | 0.0199 / 0.0274 | 96.0 / 95.3% |
+| held-out windows | 0xSero EXL3 3.0 experts, rest bf16 | 3.0 routed | 0.0229 | 95.3% |
+| own set | Strata "Ultra" pack | 28 GB | 0.0134 | 97.6% |
+
+ISTA publishes task scores only (IQ3_XXS 3.25 bpw = 100.2% task recovery), and unsloth publishes no KL. The trellis + Hessian
+builds (EXL3) have the lowest KL per bit in both groups.
+
 The builders agree on four points:
 1. **Every builder keeps the dense part at 6-8 bits.** GDN, QSA q/o, shared expert, HC, indexer: ~2.3 B params, ~7% of the
    bytes. Only ISTA's search takes any dense tensor down to 4-5 bits, and only at 2.8-3.5 bpw overall.

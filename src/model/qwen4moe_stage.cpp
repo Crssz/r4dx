@@ -893,6 +893,13 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     return e != nullptr && e[0] == '1' && e[1] == 0 &&
            q4x_hc_fused_mx_supported(4, 2048, 256) != 0;
   }() && cfg.hc_count == 4 && m.hidden == 2048 && cfg.hc_lowrank == 256;
+  // R4DX_Q4_HC_I8 (default on; =0 = bf16 HC on every path; docs/qwen4moe-trellis425.md): load-time int8 copies
+  // (q4x_hc_pack_i8_bf16, f16 scale per 32 weights) of the same two for the decode / verify rows, same reader; takes precedence
+  // over R4DX_Q4_HC_FP8. Not bit-exact: +7% one-card decode, passes the fp32-anchored gate (MXFP8 HC does not).
+  const bool hc_i8 = [] {
+    const char* e = std::getenv("R4DX_Q4_HC_I8");
+    return !(e != nullptr && e[0] == '0');
+  }() && q4x_hc_fused_mx_supported(4, 2048, 256) != 0 && cfg.hc_count == 4 && m.hidden == 2048 && cfg.hc_lowrank == 256;
   size_t hc_fp8_bytes = 0;
   const auto make_hc = [&](LayerRt& L, const Qwen4MoeHcRefs& r, const char* what) {
     qwen4moe::HyperConnWeights w;
@@ -905,7 +912,25 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
       L.views.push_back(BorrowedBf16Linear(r.inject, cfg.hc_count, m.wide, what));
       w.inject = &L.views.back();
     }
-    if (hc_fp8) {  // R4DX_Q4_HC_FP8=1: owned MXFP8 copies of down / up for the decode / verify path
+    if (hc_i8) {  // R4DX_Q4_HC_I8=1: owned int8 copies of down / up for the decode / verify path
+      const auto pack = [&](const uint16_t* src, int64_t N, int64_t K) {
+        QuantLinear q;
+        q.layout = Layout::kW8a16;
+        q.N = N;
+        q.K = K;
+        q.w8a16_group = 32;
+        q.w8_wq = core::DeviceBuffer<uint8_t>(static_cast<size_t>(N * K));
+        q.w8_ws = core::DeviceBuffer<uint16_t>(static_cast<size_t>(N * K / 32));
+        qwen4moe::Check(kCtx, q4x_hc_pack_i8_bf16(src, q.w8_wq.data(), q.w8_ws.data(), static_cast<int>(N), static_cast<int>(K), nullptr),
+                        "hc int8 pack");
+        R4DX_HIP_CHECK(hipStreamSynchronize(nullptr));
+        L.views.push_back(std::move(q));
+        return &L.views.back();
+      };
+      w.down_mx = pack(r.down, cfg.hc_lowrank, m.wide);
+      w.up_mx = pack(r.up, m.wide, cfg.hc_lowrank);
+      hc_fp8_bytes += static_cast<size_t>(2 * cfg.hc_lowrank * m.wide) * 34 / 32;
+    } else if (hc_fp8) {  // R4DX_Q4_HC_FP8=1: owned MXFP8 copies of down / up for the decode / verify path
       const auto quant = [&](const uint16_t* src, int64_t N, int64_t K) {
         QuantLinear q;
         q.layout = Layout::kMxfp8;
@@ -1178,7 +1203,7 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     }
     m.blk_peer = core::DeviceBuffer<uint16_t>(static_cast<size_t>(R * m.hidden));
   }
-  if (hc_fp8) {
+  if (hc_fp8 && !hc_i8) {
     std::fprintf(stderr, "[r4dx::model::Qwen4MoeStage] R4DX_Q4_HC_FP8=1: HC down/up of %zu layers quantized to MXFP8 for "
                          "decode / verify (%.0f MiB on the device; prefill reads bf16)\n",
                  m.layers.size(), static_cast<double>(hc_fp8_bytes) / (1 << 20));

@@ -120,6 +120,37 @@ Qwen4MoeGdn::Qwen4MoeGdn(const GdnGeometry& geo, const Qwen4MoeGdnRefs& w)
       zm.mx_wq = core::DeviceBuffer<uint8_t>::View(qkvz_.mx_wq.data() + qw, zw);
       zm.mx_ws = core::DeviceBuffer<uint8_t>::View(qkvz_.mx_ws.data() + qs, zs);
     }
+    // w8a16: int8 rows [N, K] and f16 group scales [N, K / group] are both row-major, so the stack is the same byte
+    // concatenation. Only when both decode tunings split K the same way (then each output row is computed exactly as
+    // by its own launch: bit-identical).
+    if (q.layout == Layout::kW8a16 && z.layout == Layout::kW8a16 && q.K == z.K && q.w8a16_group == z.w8a16_group) {
+      const LinearTuning tq = PickTuning(Layout::kW8a16, q.N, q.K, 1, q.w8a16_group);
+      const LinearTuning tz = PickTuning(Layout::kW8a16, z.N, z.K, 1, z.w8a16_group);
+      if (std::getenv("R4DX_Q4_GDN_FUSE_LOG") != nullptr) {
+        std::fprintf(stderr, "[gdn] w8a16 qkv N=%lld WV %d SK %d MB %d NPW %d NT %d | z N=%lld WV %d SK %d MB %d NPW %d NT %d\n",
+                     static_cast<long long>(q.N), tq.WV, tq.SK, tq.MB, tq.NPW, tq.NT, static_cast<long long>(z.N), tz.WV,
+                     tz.SK, tz.MB, tz.NPW, tz.NT);
+      }
+      if (tq.SK == tz.SK) {
+        qkvz_.layout = Layout::kW8a16;
+        qkvz_.N = q.N + z.N;
+        qkvz_.K = q.K;
+        qkvz_.w8a16_group = q.w8a16_group;
+        qkvz_.w8_wq = core::DeviceBuffer<uint8_t>(q.w8_wq.size() + z.w8_wq.size());
+        qkvz_.w8_ws = core::DeviceBuffer<uint16_t>(q.w8_ws.size() + z.w8_ws.size());
+        R4DX_HIP_CHECK(hipMemcpy(qkvz_.w8_wq.data(), q.w8_wq.data(), q.w8_wq.size(), hipMemcpyDeviceToDevice));
+        R4DX_HIP_CHECK(hipMemcpy(qkvz_.w8_wq.data() + q.w8_wq.size(), z.w8_wq.data(), z.w8_wq.size(), hipMemcpyDeviceToDevice));
+        R4DX_HIP_CHECK(hipMemcpy(qkvz_.w8_ws.data(), q.w8_ws.data(), q.w8_ws.size() * 2, hipMemcpyDeviceToDevice));
+        R4DX_HIP_CHECK(hipMemcpy(qkvz_.w8_ws.data() + q.w8_ws.size(), z.w8_ws.data(), z.w8_ws.size() * 2, hipMemcpyDeviceToDevice));
+        auto& qm = const_cast<QuantLinear&>(q);
+        auto& zm = const_cast<QuantLinear&>(z);
+        const size_t qw = q.w8_wq.size(), qs = q.w8_ws.size(), zw = z.w8_wq.size(), zs = z.w8_ws.size();
+        qm.w8_wq = core::DeviceBuffer<uint8_t>::View(qkvz_.w8_wq.data(), qw);
+        qm.w8_ws = core::DeviceBuffer<uint16_t>::View(qkvz_.w8_ws.data(), qs);
+        zm.w8_wq = core::DeviceBuffer<uint8_t>::View(qkvz_.w8_wq.data() + qw, zw);
+        zm.w8_ws = core::DeviceBuffer<uint16_t>::View(qkvz_.w8_ws.data() + qs, zs);
+      }
+    }
     const size_t ab = static_cast<size_t>(H_ * hidden_);
     ab_w_ = core::DeviceBuffer<uint16_t>(2 * ab);
     R4DX_HIP_CHECK(hipMemcpy(ab_w_.data(), w.in_proj_a, ab * 2, hipMemcpyDeviceToDevice));
@@ -176,7 +207,13 @@ void Qwen4MoeGdn::Forward(hipStream_t s, core::Arena& arena, GdnStateManager& st
   const bool fuse_qkvz = T == 1 && !call.is_prefill && qkvz_.N > 0;
   const bool fuse_ab = T == 1 && !call.is_prefill && ab_w_.size() > 0;
   uint16_t* mixed_qkv = arena.Alloc<uint16_t>(static_cast<size_t>(T * (conv_dim_ + (fuse_qkvz ? value_dim_ : 0))));
-  if (fuse_qkvz) {
+  if (fuse_qkvz && qkvz_.layout == Layout::kW8a16) {
+    const LinearTuning tq = PickTuning(Layout::kW8a16, conv_dim_, hidden_, 1, qkvz_.w8a16_group);
+    r4dx_gemm_w8a16_nt_m64(reinterpret_cast<int64_t>(x), reinterpret_cast<int64_t>(qkvz_.w8_wq.data()),
+                           reinterpret_cast<int64_t>(qkvz_.w8_ws.data()), reinterpret_cast<int64_t>(mixed_qkv), 1,
+                           static_cast<int>(hidden_), static_cast<int>(qkvz_.N), qkvz_.w8a16_group, tq.WV, tq.SK, tq.MB,
+                           tq.NPW, tq.NT, reinterpret_cast<int64_t>(s));
+  } else if (fuse_qkvz) {
     const LinearTuning tq = PickTuning(Layout::kMxfp8, conv_dim_, hidden_, 1), tz = PickTuning(Layout::kMxfp8, value_dim_, hidden_, 1);
     if (tq.SK != tz.SK) Fail("in_proj_qkv / in_proj_z decode tunings split K differently; set R4DX_Q4_GDN_FUSE=0");
     r4dx_gemm_mxfp8_nt(reinterpret_cast<int64_t>(x), reinterpret_cast<int64_t>(qkvz_.mx_wq.data()),

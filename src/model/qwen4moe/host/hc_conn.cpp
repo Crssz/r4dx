@@ -60,7 +60,11 @@ HyperConn::HyperConn(const HyperConnConfig& cfg, const HyperConnWeights& w) : cf
   if (w.down_mx != nullptr) {
     CheckLinear(kCtx, w.down_mx, "down_mx", cfg.lowrank, wide);
     CheckLinear(kCtx, w.up_mx, "up_mx", wide, cfg.lowrank);
-    if (w.down_mx->layout != Layout::kMxfp8 || w.up_mx->layout != Layout::kMxfp8) Fail("down_mx / up_mx must be mxfp8");
+    // kMxfp8 (R4DX_Q4_HC_FP8) or kW8a16 = the int8 tile packing of q4x_hc_pack_i8_bf16 (R4DX_Q4_HC_I8; codes in w8_wq,
+    // f16 scales in w8_ws)
+    const bool mx = w.down_mx->layout == Layout::kMxfp8 && w.up_mx->layout == Layout::kMxfp8;
+    const bool i8 = w.down_mx->layout == Layout::kW8a16 && w.up_mx->layout == Layout::kW8a16;
+    if (!mx && !i8) Fail("down_mx / up_mx must both be mxfp8 or both the int8 packing");
   }
 }
 
@@ -145,6 +149,17 @@ void HyperConn::PrepFromNormed(hipStream_t stream, core::Arena& arena, const uin
   if (rows >= 1 && rows < kPrefillMinRows && w_.down_mx != nullptr && w_.up_mx != nullptr &&
       q4x_hc_fused_mx_supported(cfg_.hc, cfg_.hidden, cfg_.lowrank) != 0 &&
       (w_.inject == nullptr || w_.inject->layout == Layout::kBf16)) {
+    if (w_.down_mx->layout == Layout::kW8a16) {
+      Check(q4x_hc_prep_gemm1_rows_i8(n_in, w_.down_mx->w8_wq.data(), w_.down_mx->w8_ws.data(),
+                                      w_.inject != nullptr ? w_.inject->bf16_w.data() : nullptr, mid, inj_out, cfg_.hc,
+                                      cfg_.hidden, cfg_.lowrank, static_cast<int>(rows), 1.0f / static_cast<float>(cfg_.hc),
+                                      stream),
+            "hc fused down / inject (int8)");
+      Check(q4x_hc_prep_up_mix_rows_i8(mid, w_.up_mx->w8_wq.data(), w_.up_mx->w8_ws.data(), n_in, x_out, cfg_.hc,
+                                       cfg_.hidden, cfg_.lowrank, static_cast<int>(rows), stream),
+            "hc fused up / mix (int8)");
+      return;
+    }
     Check(q4x_hc_prep_gemm1_rows_mxfp8(n_in, w_.down_mx->mx_wq.data(), w_.down_mx->mx_ws.data(),
                                        w_.inject != nullptr ? w_.inject->bf16_w.data() : nullptr, mid, inj_out, cfg_.hc,
                                        cfg_.hidden, cfg_.lowrank, static_cast<int>(rows), 1.0f / static_cast<float>(cfg_.hc),

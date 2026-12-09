@@ -332,6 +332,42 @@ A GDN layer's decode graph is 26 kernels. Several of them run on one workgroup: 
 
 `R4DX_Q4_PREFILL_CHUNK` of 1024, 2048 or 4096 changes 32k prefill by less than 2%.
 
+### Decode optimization round (2026-12-09)
+
+HC was not overhead. Its down / up weights are bf16, [256, 8192] + [8192, 256] = 8 MB per block. Over 80 blocks that is ~670 MB read per token, about a quarter of all decode bytes.
+
+**Kept: int8 HC for decode / verify** (`R4DX_Q4_HC_I8`, default on; `=0` restores bf16).
+- Load-time copies in the MXFP8 tile packing with int8 codes and an f16 scale per 32 weights (`q4x_hc_pack_i8_bf16`). They are read by the fused MX HC kernels templated on `kI8`.
+- Prefill keeps bf16.
+- Extra VRAM: ~0.66 GiB.
+
+Gate on the full corpus, every row through the decode kernels (`R4DX_Q4_PREFILL_CHUNK=64`; the HC small-row path is used below 128 rows):
+
+| vs fp32 | Chat KL / top-1 | Raw KL / top-1 |
+|---|---|---|
+| bf16 HC | 0.0340 / 93.84% | 0.0411 / 91.94% |
+| **int8 HC** | **0.0329 / 93.84%** (pass) | 0.0434 / 91.28% |
+| MXFP8 HC (`R4DX_Q4_HC_FP8=1`) | 0.0351 / 93.54% (fails 0.0345) | 0.0450 / 90.69% |
+
+Decode-path tails (`tools\qwen4moe\deckl35.ps1`, 256 rows per segment through DecodeStep), int8 HC vs the bf16-HC decode run: chat KL 0.0181, raw 0.0258. MXFP8: 0.0194 / 0.0276.
+
+Speed on the 1k code answer (tok/s, before -> after):
+
+| | Plain | MTP 2 |
+|---|---|---|
+| One card | 113 -> ~120 | 185 -> 187 |
+| TP2 | 137 -> 147 | 222 -> 233 |
+
+MTP acceptance is unchanged (84-86%).
+
+Also kept (bit-identical, ~+0.5%): the decode `[qkv | z]` w8a16 stack in `Qwen4MoeGdn`. It is used when both tunings split K alike, which is SK 8 here.
+
+Tried and dropped:
+- **Parallel graph branches.** The shared expert ran on a side stream forked and joined inside the captured decode graph. Output was bit-identical, but decode was 2x slower (57 tok/s): on ROCm / Windows, a multi-branch graph launch costs far more than the overlap saves.
+- **Decode GEMV re-tunes** (`R4DX_TUNE_OVERRIDE`, an experiment aid in `linear.cpp`). Router WV 1/2 and SK 8/16, shared gate/up SK 16, shared down WV 1/2, GDN out WV 1/2 all landed within +-0.5% of baseline. One-card decode is bound by bytes, not by idle CUs or launch counts.
+
+What is left: the routed experts run at ~65% of bandwidth (the trellis kernel), and there is ~1.2 ms per token of embedding / PLE / host time.
+
 Two-stage prefill (`tools\qwen4moe\prefill35.ps1`, cold, one process per run, then a 64-token decode):
 
 | Prompt | TP1 TTFT / tok/s | TP2 TTFT / tok/s | Decode TP1 / TP2 |

@@ -41,4 +41,13 @@ int q4x_hc_prep_gemm1_rows_mxfp8(const void* n, const void* down_wq, const void*
 int q4x_hc_prep_up_mix_rows_mxfp8(const void* mid, const void* up_wq, const void* up_ws, const void* n, void* x, int hc,
                                   int hidden, int lowrank, int rows, void* stream);
 
+// int8 down / up weights (R4DX_Q4_HC_I8=1, docs/qwen4moe-trellis425.md): the mxfp8 tile packing with biased int8 codes
+// and an f16 scale per (row, 32-K group). q4x_hc_pack_i8_bf16 packs a bf16 [N, K] (N % 16, K % 32): wq N * K bytes,
+// ws N * K / 32 f16. Same shapes as the mxfp8 entry points; not bit-exact with the bf16 kernels.
+int q4x_hc_pack_i8_bf16(const void* src, void* wq, void* ws, int N, int K, void* stream);
+int q4x_hc_prep_gemm1_rows_i8(const void* n, const void* down_wq, const void* down_ws, const void* w_inject, void* mid,
+                              void* inj, int hc, int hidden, int lowrank, int rows, float silu_scale, void* stream);
+int q4x_hc_prep_up_mix_rows_i8(const void* mid, const void* up_wq, const void* up_ws, const void* n, void* x, int hc,
+                               int hidden, int lowrank, int rows, void* stream);
+
 }  // extern "C"

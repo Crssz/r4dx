@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 .SYNOPSIS
   Quality gate of a Qwen4-35B-A3B r4dx container against the bf16 goldens capture35.py fused into the Hessian pass
@@ -19,7 +19,8 @@ param(
     [string]$Out = "",
     [int]$Tp = 1,
     [string]$Device = "1",
-    [string]$Stages = ""   # "0,1": two-stage layer split over both cards (R4DX_Q4_DEVICES), for a container larger than one card
+    [string]$Stages = "",  # "0,1": two-stage layer split over both cards (R4DX_Q4_DEVICES), for a container larger than one card
+    [int]$TailRows = 0     # > 0: decode-path KL, the last N rows of every segment fed one token at a time through DecodeStep
 )
 $ErrorActionPreference = "Stop"
 $Repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -46,6 +47,7 @@ try {
     foreach ($tk in @($chat, $raw)) {
         $targs = @("--model", $Container, "--layout", $Layout, "--tokens", $tk, "--out-dir", $Out, "--max-ctx", "8192", "--vision", "off", "--quiet")
         if ($Tp -eq 2) { $targs += @("--tp", "2") }
+        if ($TailRows -gt 0) { $targs += @("--tail-rows", "$TailRows", "--tail-path", "decode") }
         Write-Host "[gate35] $Tool $($targs -join ' ')"
         $ErrorActionPreference = "Continue"
         & $Tool @targs 2>&1 | ForEach-Object { "$_" } | Select-Object -Last 4

@@ -353,8 +353,49 @@ int EffectiveW4a16Group(int w4a16_group) {
 // PickTuning cache miss (see below). `tp2`: the TP table first (docs/tp.md 2.7), then the main one,
 // then (kTrellis only) the TP = 2 trellis rows (on a TP thread) and the TP = 1 trellis rows.
 // `variant`: the effective group for kW4a16, the rate for kTrellis, 0 for every other layout.
+// R4DX_TUNE_OVERRIDE (an experiment aid, not a feature): "L:N:K=WV,SK,MB,NPW,NT;..." replaces the pick of layout enum
+// value L at [N, K] for every chunk of up to kRowTile rows (the decode / verify band). An unparsable entry is ignored.
+static const LinearTuning* TuneOverride(Layout layout, int64_t N, int64_t K) {
+  struct Entry { int layout; int64_t N, K; LinearTuning t; };
+  static const std::vector<Entry> entries = [] {
+    std::vector<Entry> v;
+    const char* e = std::getenv("R4DX_TUNE_OVERRIDE");
+    if (e == nullptr) return v;
+    std::string s(e);
+    size_t pos = 0;
+    while (pos < s.size()) {
+      size_t end = s.find(';', pos);
+      if (end == std::string::npos) end = s.size();
+      Entry x{};
+      x.t = LinearTuning{1, 1, 1, 1, 1};
+      long long n = 0, k = 0;
+      int l = 0, wv = 0, sk = 0, mb = 0, npw = 0, nt = 0;
+      if (std::sscanf(s.substr(pos, end - pos).c_str(), "%d:%lld:%lld=%d,%d,%d,%d,%d", &l, &n, &k, &wv, &sk, &mb, &npw, &nt) == 8) {
+        x.layout = l;
+        x.N = n;
+        x.K = k;
+        x.t.WV = wv;
+        x.t.SK = sk;
+        x.t.MB = mb;
+        x.t.NPW = npw;
+        x.t.NT = nt;
+        v.push_back(x);
+      }
+      pos = end + 1;
+    }
+    return v;
+  }();
+  for (const Entry& x : entries) {
+    if (x.layout == static_cast<int>(layout) && x.N == N && x.K == K) return &x.t;
+  }
+  return nullptr;
+}
+
 static LinearTuning ResolveTuning(Layout layout, int64_t N, int64_t K, int64_t M, bool tp2,
                                   int variant) {
+  if (M <= kRowTile) {
+    if (const LinearTuning* o = TuneOverride(layout, N, K)) return *o;
+  }
   // Any chunk that fits in one row tile resolves through the M=1 band (kRowTile's comment): a
   // verify window's rows then sum in exactly the order a single-row decode's do. Trellis keeps the
   // M=1 band's NT as well (docs/trellis-kernel.md 10.1: its measured M <= 16 pick is NT 1).

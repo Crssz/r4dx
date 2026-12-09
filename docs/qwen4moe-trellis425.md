@@ -186,7 +186,42 @@ Gate (chat / assistant tokens vs bf16):
 
 The name `trellis425` is kept for the branch and doc. The output container is `qwen4-35b-a3b-abl-trellis45.r4dx`.
 
-## 6. Status
+## 6. Execution: both GPUs, all CPU (user request 2026-12-09)
+
+Hardware: Ryzen 9 9950X (16C/32T), 64 GB RAM, 2x R9700 32 GB, NVMe on C:/D:/E:.
+Venv: `D:\venvs\r4dx-rocm10`, torch 2.15.0+rocm10.2.0. MAGMA cholesky works on both GPUs, so a single venv covers every stage.
+
+### What runs where
+
+| Work | Old (Flash-Next driver) | New |
+|---|---|---|
+| Hessian capture, layer L | one process on dev 1, all segments | **data-parallel**: segments split in two halves, rank 0 on dev 0 and rank 1 on dev 1. Each reads its half of `b{L}` and writes its half of `b{L+1}`. The CPU merges H = (r0 H0 + r1 H1) / (r0 + r1), sums the routing counts, and merges the probe reservoirs deterministically (seeded per rank). |
+| bf16 golden + `_p1` noise floor (P1) | its own streamed pass | **fused into the capture stream**: the eval segments ride along as extra segments with no taps. Final norm and head go on the last layer, giving logprobs in `kl_report` format. This saves a full 57B bf16 pass. |
+| Oracle K4 / K5 | layer-major, one GPU, K3 then K4 | **job queue over (layer, K, chunk of 32 experts + `p`)**, pulled by one worker per GPU. About 40 x 2 x 9 = 720 jobs, so both cards stay balanced to the last minute. |
+| Verify (sha, shapes, reconstruction) + delete H | after both Ks of a layer | CPU thread pool, as soon as a layer's chunks for both Ks are done |
+| Allocation (alloc_q4) | after everything | CPU, seconds |
+| n-gram sidecar rebuild | in convert | **during the oracle phase**: a CPU/disk job writing to D:. No r4dx load is running then, so the DirectStorage overlap crash cannot happen. |
+| Convert | `--threads 32` | `--threads 32` (unchanged; CPU bound) |
+| KB5 grouped kernels + tests | — | built while the GPUs run (CPU compile). Only the GPU unit tests wait. |
+
+### Scheduler
+
+`tools/quant2/qwen4moe/sched.py` is one Python driver that owns both GPUs.
+- It runs a DAG: `capture(L)` (2 half-jobs + merge) -> `oracle(L, K, chunk)` -> `verify(L)`.
+- Two GPU workers. Each is one long-lived process per device, so the weights cache and encoder stay warm.
+- Priority is capture first, because it is the critical chain. The oracle fills in after it. With the oracle about 2x the capture work, both GPUs are busy from start to end.
+- Every job writes its output atomically (the existing chunk + sha discipline). A crash or a power loss costs at most one job, and re-running resumes. The PC has a history of dual-GPU power-offs (quant2 memory), so this matters.
+- `with_lock.ps1` is replaced by per-device locks. The 840 s slicing is dropped, since nothing else shares the GPUs during this run.
+- CPU side: `torch.set_num_threads(16)` per process for the merges and the Cholesky fallbacks, and safetensors prefetch (next layer's experts read while the current layer runs). The other ~16 threads go to the sidecar, verify, and the KB5 build.
+
+### Time estimate (wall clock)
+
+- Capture: ~4 GPU-min per layer x 40 = ~2.7 GPU-h -> **~1.4 h** on two cards (plus the merges, overlapped).
+- Oracle K4 + K5: ~4.6 GPU-h -> **~2.3 h** on two cards. It starts as soon as L0 is captured, so it overlaps the capture tail.
+- Total GPU phase: **~3.5-4 h**, versus ~8 h for the old single-GPU layer-major driver.
+- Disk: boundaries 2 x 16 GB (1M tokens x HC width 8192 x bf16), Hessians ~2.3 GB per layer (deleted after verify), oracle outputs ~45 GB. E: has ~590 GB free.
+
+## 7. Status
 
 - 2026-12-09: all old Qwen4 model files deleted. The download of the abliterated bf16 checkpoint has started
   (`E:\models\r4dx\q4moe\abl_download.log`).

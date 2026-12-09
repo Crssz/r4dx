@@ -338,7 +338,7 @@ HF reference work runs on device 1 only (`$env:HIP_VISIBLE_DEVICES = '1'`).
 | Task | State | Evidence |
 |---|---|---|
 | M0-1 | done | 69 files, 165.14 GiB, every size equal to the HF API at rev 598afc96 |
-| M0-2 | done | `D:\venvs\r4dx-qwen4-ref`: torch 2.9.1+rocmsdk20260116, transformers 5.18.0, compressed-tensors 0.15.0.1 (newest that accepts torch 2.9.1; the checkpoint was written by 0.18.1a); `tools/reference/qwen4moe/requirements-qwen4-ref.txt` |
+| M0-2 | done | `D:\venvs\r4dx-qwen4-ref`: torch 2.9.1+rocmsdk20260116, transformers 5.18.0, compressed-tensors 0.15.0.1 (newest that accepts torch 2.9.1; the checkpoint was written by 0.18.1a); `tools/reference/requirements-rocm10.txt` |
 | M0-3 | done | `E:\models\r4dx\swift15-flash-next.r4dx-ngram`, 320,001,536 rows, sha256 `f90a8563...434d`; `verify` compared 1256 rows OK. HF shards kept (not deleted). |
 | M0-4 | Python half done | `awq_dequant.py`: bit-equal to compressed-tensors on synthetic tensors and on 4 real tensors (expert gate/down, attention q, GDN qkv). C++ half moves to M1-2. |
 | M0-5 | done | `Qwen4MoeStreamingReference` (+ layer-major resumable real runner `real_ref.py`): bit-equal to HF on tiny; real model 4 x 1k-token canon segments in 257 s on device 1. |

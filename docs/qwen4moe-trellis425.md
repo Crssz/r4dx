@@ -158,7 +158,35 @@ The builders agree on four points:
 - Gate (replaces section 2's proposal): KL vs bf16 below Mia's 4.00 bpw number on a comparable mixed set, so <= 0.0156
   (target ~0.012), top-1 >= 96.5%.
 
-## 5. Status
+## 5. Decision (2026-12-09): routed-expert average 4.5 bpw
+
+The user chose 4.5 over ~4.1 and 4.25, after a comparison of estimated KL / top-1 / decode / context:
+
+| Expert avg | GPU weights | Est. KL | Est. top-1 | Decode vs 4.0 | Context, device 1, fp8 KV |
+|---|---|---|---|---|---|
+| ~4.1 | ~17.7 GiB | ~0.015 | ~96.7% | ~-2% | ~750k |
+| 4.25 | ~18.6 GiB | ~0.013 | ~97.0% | ~-4% | ~690k |
+| **4.5** | **~19.6 GiB** | **~0.0105** | **~97.4%** | **~-8%** | **~600k** |
+
+How the table was estimated:
+- KL and top-1 are Mia's measured 4.00 bpw result (0.0156 / 96.5%) scaled by the 27B trellis ratios (K4m -> mix4.25m -> mix4.5m).
+- KV is 13 KiB per token: 10 QSA layers of fp8 K/V plus the bf16 indexer keys. TP2 reaches the full 1M context.
+
+Layout:
+- Experts: K4 floor. Half the expert bytes go to K5. L0 and L39 are pinned to K5. The allocator picks the rest, with down_proj and mid/late layers as the survey prior.
+- Dense (GDN, QSA q/o, shared expert, HC, indexer): 8-bit.
+- attn k/v, beta/alpha, router: bf16.
+- lm_head: 8-bit.
+- MTP: K4 experts, 8-bit dense.
+
+Gate (chat / assistant tokens vs bf16):
+- KL <= 0.012 and top-1 >= 97%.
+- WikiText KL < 0.042 (komeijishiki 4.22).
+- The refusal probe must not refuse.
+
+The name `trellis425` is kept for the branch and doc. The output container is `qwen4-35b-a3b-abl-trellis45.r4dx`.
+
+## 6. Status
 
 - 2026-12-09: all old Qwen4 model files deleted. The download of the abliterated bf16 checkpoint has started
   (`E:\models\r4dx\q4moe\abl_download.log`).

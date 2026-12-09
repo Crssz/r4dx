@@ -394,7 +394,20 @@ class TrellisSource {
     }
     if (!man_.is_object()) throw std::runtime_error(Who() + ": not a JSON object");
     CheckTopLevel(Sha256Hex(config_text));
+    // An experts-only manifest (docs/qwen4moe-trellis425.md: routed experts trellis, everything else 8-bit): every record is a
+    // routed expert linear. Then only the expert bases are trellis body linears; the projections follow --layouts.
+    if (man_.contains("tensors") && man_["tensors"].is_object() && !man_["tensors"].empty()) {
+      experts_only_ = true;
+      for (auto it = man_["tensors"].begin(); it != man_["tensors"].end(); ++it)
+        if (it.key().find(".mlp.experts.") == std::string::npos) {
+          experts_only_ = false;
+          break;
+        }
+    }
   }
+
+  // Every manifest record is a routed-expert linear (see the constructor).
+  bool ExpertsOnly() const { return experts_only_; }
 
   bool Enabled() const { return enabled_; }
   const std::string& ManifestPath() const { return manifest_path_; }
@@ -1149,6 +1162,7 @@ class TrellisSource {
 
   TrellisOptions opt_;
   bool enabled_ = false;
+  bool experts_only_ = false;
   bool mix_ = false;
   std::string manifest_path_, manifest_dir_, manifest_sha256_, basis_;
   nlohmann::json man_;

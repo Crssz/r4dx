@@ -206,7 +206,21 @@ hipError_t GroupedTrellisGemvGateUpQ35Tp2Rows(int kb, const uint16_t* in_a0, con
 hipError_t GroupedSiluMulTrellisInputDownQ35Tp2Rows(const uint16_t* gu, const int32_t* plan, const float* all_suh_down, uint16_t* out_a0, int n_pairs,
                                                     void* stream);
 hipError_t GroupedTrellisGemvDownQ35Tp2Rows(int kb, const uint16_t* in_a0, const int32_t* plan, const uint32_t* all_w_down, const float* all_svh_down,
-                                            uint16_t* out_yp, float* ws, unsigned* all_tickets_down, int max_groups, int skg, void* stream);// out[t, d] = bf16( sum_j yp[posOfSrc[t * top_k + j], d] * weights[t * top_k + j] (j in router order, fp32)
+                                            uint16_t* out_yp, float* ws, unsigned* all_tickets_down, int max_groups, int skg, void* stream);
+// ---- qwen4_moe geometry, M ROWS, any row count (docs/qwen4moe-trellis425.md): hidden 2048, expert width `inter` 512 (TP1) or 256 (a TP2
+// rank), trellis bits 3 / 4 / 5, skg 1 or 4. The plan is GroupedMoePlanRows / GroupedMoePlanLarge's. ws floats >= max_groups * skg * 16 * N
+// and tickets u32 >= max_groups * N / 128 (zeroed once) when skg > 1 (N = 2 * inter for gate_up, 2048 for down); skg 1 uses neither.
+// x [rows, 2048] bf16 -> A0 / A1 [pairs, 2048] fp16 (all_suh [experts, 2 * 2048]).
+hipError_t GroupedTrellisInputGateUpQ4MoeRows(const uint16_t* x, const int32_t* plan, const float* all_suh, uint16_t* out_a0,
+                                              uint16_t* out_a1, int n_pairs, void* stream);
+// gate_up: A0 / A1 [pairs, 2048] -> out [pairs, 2 * inter] bf16; down: A0 [pairs, inter] -> out [pairs, 2048] bf16.
+hipError_t GroupedTrellisGemmQ4MoeRows(int inter, int kb, bool gate_up, const uint16_t* in_a0, const uint16_t* in_a1,
+                                       const int32_t* plan, const uint32_t* all_w, const float* all_svh, uint16_t* out, float* ws,
+                                       unsigned* all_tickets, int max_groups, int skg, void* stream);
+// gu [pairs, 2 * inter] bf16 -> out_a0 [pairs, inter] fp16 (silu rounded to bf16 first, like HF).
+hipError_t GroupedSiluMulTrellisInputDownQ4MoeRows(int inter, const uint16_t* gu, const int32_t* plan, const float* all_suh_down,
+                                                   uint16_t* out_a0, int n_pairs, void* stream);
+// out[t, d] = bf16( sum_j yp[posOfSrc[t * top_k + j], d] * weights[t * top_k + j] (j in router order, fp32)
 //                   + Rb(Rb(sigmoid(shared_gate_logit[t])) * shared_y[t, d]) ): the M = 1 router-order combine, per token.
 hipError_t GroupedMoeCombineRowsRouterOrder(const uint16_t* yp, const float* weights, const int32_t* plan, const uint16_t* shared_y,
                                             const uint16_t* shared_gate_logit, uint16_t* out, int rows, int top_k, int hidden,

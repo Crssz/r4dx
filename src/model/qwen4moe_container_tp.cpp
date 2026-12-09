@@ -742,7 +742,9 @@ Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qw
   meta.trellis = ParseTrellisMetadata(c.info_.metadata, path);
   CheckTrellisChoice(meta.trellis, /*rotated=*/false, c.info_.body_layout, path);
   meta.w4a16 = CheckQuantGroups(c.info_.metadata, path, c.info_.body_layout, c.info_.head_layout, Layout::kBf16);
-  meta.mxfp8 = CheckMxfp8Choice(c.info_.metadata, path, c.info_.body_layout, c.info_.head_layout);
+  meta.mxfp8 = CheckMxfp8Choice(c.info_.metadata, path,
+                                Qwen4MoeMixedMx(c.info_.metadata, c.info_.body_layout) ? Layout::kMxfp8 : c.info_.body_layout,
+                                c.info_.head_layout);
   if (c.info_.iqr) {
     // docs/qwen4moe-iqr.md: ShardLoader slices w8a16 by whole tiles / 128-K groups; v1's TP=1-only rule is LFM2's
     meta.w8a16 = CheckW8a16Choice(c.info_.metadata, path, Layout::kW8a16, Layout::kW8a16, Layout::kBf16, /*tp_world=*/1);
@@ -756,7 +758,7 @@ Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qw
   ShardLoader L(reader, gm, o.tp_world, o.tp_rank, meta);
   int fallbacks = 0;
   const auto lin = [&](const std::string& base, Layout lay, int64_t N, int64_t K) {
-    QuantLinear q = L.Linear(base, lay, N, K, &fallbacks);
+    QuantLinear q = L.Linear(base, Qwen4MoeBodyLayoutFor(reader, meta, base, lay), N, K, &fallbacks);
     q.rot128 = std::binary_search(c.info_.rot128.begin(), c.info_.rot128.end(), base);
     return q;
   };

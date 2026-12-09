@@ -203,9 +203,33 @@ class CheckpointReader:
                     raise EOFError(f"{path}: {name} row {row_ids[k]}: short read")
         return out
 
+    def fused_expert(self, base: str) -> torch.Tensor | None:
+        """Checkpoints that store the experts FUSED (Qwen4-35B-A3B bf16: `mlp.experts.gate_up_proj` [E, 2I, H], gate rows
+        first, and `mlp.experts.down_proj` [E, H, I]): the virtual per-expert linear `...mlp.experts.{e}.{proj}` (the names
+        r4dx-convert's fused_experts source gives them) as [N, K] bf16 on the CPU. None for any other name."""
+        import re
+
+        m = re.fullmatch(r"(.*\.mlp\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)", base)
+        if m is None or base + ".weight" in self.weight_map:
+            return None
+        pre, e, proj = m.group(1), int(m.group(2)), m.group(3)
+        if proj == "down_proj":
+            if pre + ".down_proj" not in self.weight_map:
+                return None
+            return self.get(pre + ".down_proj", rows=(e, e + 1))[0]
+        if pre + ".gate_up_proj" not in self.weight_map:
+            return None
+        gu = self.get(pre + ".gate_up_proj", rows=(e, e + 1))[0]
+        half = gu.shape[0] // 2
+        return (gu[:half] if proj == "gate_proj" else gu[half:]).contiguous()
+
     def linear_weight(self, base: str, device: torch.device) -> torch.Tensor:
         """[N, K] weight on `device` of the linear `base`: plain `.weight`, or dequantized pack-quantized int4. bf16 (default):
         the dequant rounded to bf16 as compressed-tensors does. float32: widened (`exact_dequant` False) or the unrounded fp32 dequant."""
+        fused = self.fused_expert(base)
+        if fused is not None:
+            w = fused.to(device)
+            return w if self.weight_dtype == torch.bfloat16 else w.to(self.weight_dtype)
         if not self.is_packed(base):
             w = self.get(base + ".weight").to(device)
             return w if self.weight_dtype == torch.bfloat16 else w.to(self.weight_dtype)

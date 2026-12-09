@@ -2424,6 +2424,9 @@ int RunConvert(const AppArgs& args) {
     // wins; a kept linear's "would have been" bytes are then priced at the trellis layout it
     // replaced.
     bool imported = false;
+    // an experts-only manifest (qwen4_moe): the non-expert body linears are not trellis bodies; --layouts governs them
+    if (trellis.Enabled() && trellis.ExpertsOnly() && container_base.find(".moe.experts.") == std::string::npos)
+      trellis_eligible = false;
     if (trellis.Enabled() && trellis_eligible && r4dx_convert::trellis::IsBodyLinearBase(container_base)) {
       LayoutSet tls;
       imported = trellis.Resolve(container_base, hf_names, kept, &tls, std::cout);

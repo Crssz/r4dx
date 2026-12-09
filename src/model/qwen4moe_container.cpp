@@ -53,6 +53,7 @@ struct Tier {
 
 Tier ResolveTier(const SafetensorsReader& r, const LinearLoadMeta& meta, const std::string& base, Layout requested) {
   Tier t;
+  requested = Qwen4MoeBodyLayoutFor(r, meta, base, requested);
   if (HasLayout(r, meta, base, requested)) {
     t.kind = Tier::kLayout;
     t.layout = requested;
@@ -130,7 +131,8 @@ LinearLoadMeta MakeMeta(const SafetensorsReader& reader, const nlohmann::json& m
   meta.trellis = ParseTrellisMetadata(metadata, path);
   CheckTrellisChoice(meta.trellis, /*rotated=*/false, body, path);
   meta.w4a16 = CheckQuantGroups(metadata, path, body, head, Layout::kBf16);
-  meta.mxfp8 = CheckMxfp8Choice(metadata, path, body, head);
+  // a mixed body (trellis experts + MXFP8 projections, Qwen4MoeBodyLayoutFor): the MXFP8 block is checked too
+  meta.mxfp8 = CheckMxfp8Choice(metadata, path, Qwen4MoeMixedMx(metadata, body) ? Layout::kMxfp8 : body, head);
   if (body == Layout::kW8a16 || head == Layout::kW8a16) {
     meta.w8a16 = CheckW8a16Choice(metadata, path, body, head, Layout::kBf16);
   }
@@ -1045,7 +1047,8 @@ Qwen4MoeContainer Qwen4MoeContainer::Load(const std::string& path, const Qwen4Mo
     return q;
   };
   const auto linear = [&](const std::string& base, int64_t N, int64_t K) {
-    return rot(LoadQuantLinearWithFallback(reader, meta, base, body, N, K, &fallbacks), base);
+    return rot(LoadQuantLinearWithFallback(reader, meta, base, Qwen4MoeBodyLayoutFor(reader, meta, base, body), N, K, &fallbacks),
+               base);
   };
   const auto raw_u16 = [&](const std::string& name) { return UploadRawU16(reader, name); };
   const auto load_hc = [&](const std::string& b, bool inject) {

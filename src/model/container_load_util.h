@@ -175,6 +175,19 @@ QuantLinear LoadQuantLinear(const SafetensorsReader& r, const LinearLoadMeta& me
 // True iff `r` carries every tensor LoadQuantLinear(r, meta, base, layout, ...) would read.
 bool HasLayout(const SafetensorsReader& r, const LinearLoadMeta& meta, const std::string& base,
                Layout layout);
+// A mixed body (docs/qwen4moe-trellis425.md: trellis routed experts, MXFP8 projections): a linear the requested trellis
+// layout does not cover but MXFP8 does is loaded as MXFP8; everything else keeps `requested`.
+// Whether a trellis-body container carries an MXFP8 block too (`__metadata__.quant.mxfp8`): the mixed body above.
+inline bool Qwen4MoeMixedMx(const nlohmann::json& metadata, Layout body) {
+  return body == Layout::kTrellis && metadata.is_object() && metadata.contains("quant") && metadata["quant"].is_object() &&
+         metadata["quant"].contains("mxfp8");
+}
+inline Layout Qwen4MoeBodyLayoutFor(const SafetensorsReader& r, const LinearLoadMeta& meta, const std::string& base,
+                                    Layout requested) {
+  if (requested == Layout::kTrellis && !HasLayout(r, meta, base, Layout::kTrellis) && HasLayout(r, meta, base, Layout::kMxfp8))
+    return Layout::kMxfp8;
+  return requested;
+}
 // The three-tier fallback chain (requested layout -> bf16 -> bare tensor).
 QuantLinear LoadQuantLinearWithFallback(const SafetensorsReader& r, const LinearLoadMeta& meta,
                                         const std::string& base, Layout requested, int64_t N,

@@ -81,7 +81,7 @@ __global__ __launch_bounds__(dev::kBlock) void StatsKernel(const unsigned short*
 #define HC_G1_MT 4  // 16-row tiles per GEMM1 block
 #endif
 #ifndef HC_UM_RI
-#define HC_UM_RI 1  // block-row iterations per up/mix block (the LDS-staged W tile is reused)
+#define HC_UM_RI 2  // block-row iterations per up/mix block (the LDS-staged W tile is reused); 2: hc.up -27% (same bits)
 #endif
 #ifndef HC_UM_WAVES
 #define HC_UM_WAVES 8  // waves per up/mix block, 32 rows each, sharing one W tile: 225 -> 175 us at 1024 rows (same bits)
@@ -342,7 +342,10 @@ __global__ __launch_bounds__(kWaves * 32) void UpMixKernel(const unsigned short*
       v8f tot[4];
 #pragma unroll
       for (int g = 0; g < 4; ++g) tot[g] = (v8f)(0.f);
-#pragma unroll
+#ifndef HC_UM_SPU
+#define HC_UM_SPU 1  // unroll of the k-split loop; 4 (the old full unroll) hoisted fragments that spilled 80 VGPRs at hidden 2048
+#endif
+#pragma unroll HC_UM_SPU
       for (int sp = 0; sp < 4; ++sp) {
         v8f acc[4];
 #pragma unroll

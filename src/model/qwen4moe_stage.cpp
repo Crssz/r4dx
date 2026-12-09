@@ -1,3 +1,4 @@
+#include "lt_gemm.h"
 #include "qwen4moe_stage.h"
 
 #include <hip/hip_runtime.h>
@@ -294,6 +295,21 @@ struct Qwen4MoeStage::Impl {
   int64_t submit_layers = 0;
 
   core::Stream stream;
+  // A hipBLASLt kernel (lt_gemm.h) on a queue makes every later decode dispatch on that queue slower (~4% decode; cause
+  // unknown, not scratch). So prefill-sized steps (LtEnabled(rows)) run on a second stream: UseStreamFor swaps the two at a
+  // step's first call, with one event join, and everything else keeps reading `stream` at call time.
+  core::Stream stream_other;
+  bool on_lt_stream = false;
+  hipEvent_t swap_ev = nullptr;
+  void UseStreamFor(int64_t rows) {
+    const bool want = LtEnabled(rows);
+    if (want == on_lt_stream) return;
+    if (swap_ev == nullptr) R4DX_HIP_CHECK(hipEventCreateWithFlags(&swap_ev, hipEventDisableTiming));
+    R4DX_HIP_CHECK(hipEventRecord(swap_ev, stream.get()));
+    std::swap(stream, stream_other);
+    R4DX_HIP_CHECK(hipStreamWaitEvent(stream.get(), swap_ev, 0));
+    on_lt_stream = want;
+  }
   core::Arena arena;          // per-block scratch (reset between blocks)
   core::Arena expert_arena;   // ApplyLinear scratch of ONE expert GEMM (reset before each, see RunMoe)
 
@@ -613,7 +629,7 @@ struct Qwen4MoeStage::Impl {
 
   ~Impl() {
     if (mtp_tail_graph_exec) static_cast<void>(hipGraphExecDestroy(mtp_tail_graph_exec));
-    for (hipEvent_t e : {ev_begin, ev_end, hev_begin, hev_end, ov_done[0], ov_done[1], ov_ar[0], ov_ar[1], ev_pre, tail[0], tail[1], mtp_staging_ev}) {
+    for (hipEvent_t e : {ev_begin, ev_end, hev_begin, hev_end, ov_done[0], ov_done[1], ov_ar[0], ov_ar[1], ev_pre, tail[0], tail[1], mtp_staging_ev, swap_ev}) {
       if (e != nullptr) static_cast<void>(hipEventDestroy(e));
     }
     for (hipEvent_t e : pf_pool) static_cast<void>(hipEventDestroy(e));
@@ -896,6 +912,27 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
   // R4DX_Q4_HC_I8 (default on; =0 = bf16 HC on every path; docs/qwen4moe-trellis425.md): load-time int8 copies
   // (q4x_hc_pack_i8_bf16, f16 scale per 32 weights) of the same two for the decode / verify rows, same reader; takes precedence
   // over R4DX_Q4_HC_FP8. Not bit-exact: +7% one-card decode, passes the fp32-anchored gate (MXFP8 HC does not).
+  // hipBLASLt for the wide w8a16 / bf16 prefill linears (lt_gemm.h; R4DX_LT=0 off): load the library now, not in the first prefill
+  {
+    std::vector<std::pair<int64_t, int64_t>> shapes;
+    size_t w8_bytes = 0;
+    const auto add = [&](const QuantLinear* q) {
+      if (q == nullptr || (q->layout != Layout::kW8a16 && q->layout != Layout::kBf16) || q->N < 64) return;
+      if (std::find(shapes.begin(), shapes.end(), std::make_pair(q->N, q->K)) == shapes.end()) shapes.emplace_back(q->N, q->K);
+      if (q->layout == Layout::kW8a16) w8_bytes += ((static_cast<size_t>(q->N * q->K) * 2 + 255) & ~size_t{255});
+    };
+    for (const auto& r : m.layer_refs) {
+      if (r.qsa) {
+        for (const QuantLinear* q : {r.attn.qg, r.attn.k, r.attn.v, r.attn.o}) add(q);
+      } else {
+        for (const QuantLinear* q : {r.gdn.in_proj_qkv, r.gdn.in_proj_z, r.gdn.out_proj}) add(q);
+      }
+      for (const QuantLinear* q : {r.moe.shared_gate_proj, r.moe.shared_up_proj, r.moe.shared_down_proj}) add(q);
+    }
+    // bf16 linears built from raw pointers (router [experts, hidden], PLE key / value, indexer): shapes only
+    shapes.emplace_back(cfg.num_experts, m.hidden);
+    LtWarmup(m.stream.get(), shapes, w8_bytes, m.opt.max_rows);
+  }
   const bool hc_i8 = [] {
     const char* e = std::getenv("R4DX_Q4_HC_I8");
     return !(e != nullptr && e[0] == '0');
@@ -1547,6 +1584,7 @@ void Qwen4MoeStage::LoadEmbedding(const uint16_t* host_rows, int64_t rows) {
   Impl& m = *impl_;
   Qwen4MoeDeviceScope dev(m.device);
   if (rows < 1 || rows > m.opt.max_rows) Fail("LoadEmbedding: rows out of range");
+  m.UseStreamFor(rows);
   if (m.ev_pre != nullptr) {
     R4DX_HIP_CHECK(hipEventRecord(m.ev_pre, m.stream.get()));
     m.pre_recorded = true;
@@ -1562,6 +1600,7 @@ void Qwen4MoeStage::LoadResidual(const uint16_t* host_rows, int64_t rows) {
   Impl& m = *impl_;
   Qwen4MoeDeviceScope dev(m.device);
   if (rows < 1 || rows > m.opt.max_rows) Fail("LoadResidual: rows out of range");
+  m.UseStreamFor(rows);
   R4DX_HIP_CHECK(hipMemcpyAsync(m.h.data(), host_rows, static_cast<size_t>(rows * m.wide) * 2,
                                 hipMemcpyHostToDevice, m.stream.get()));
 }
@@ -2552,6 +2591,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
   m.last_ple_wait_ms = 0;
   m.last_first_pos = c.first_pos;
   if (c.rows < 1 || c.rows > m.opt.max_rows) Fail("RunLayers: rows out of range");
+  m.UseStreamFor(c.rows);
   if (c.first_pos < 0 || c.first_pos + c.rows > m.opt.max_ctx) {
     Fail("RunLayers: positions [" + std::to_string(c.first_pos) + ", " + std::to_string(c.first_pos + c.rows) +
          ") exceed max_ctx " + std::to_string(m.opt.max_ctx));

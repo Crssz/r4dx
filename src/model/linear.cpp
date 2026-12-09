@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "debug_probe.h"
+#include "lt_gemm.h"
 #include "fake_quant_w.h"  // R4DX_FAKEQ_W (docs/int8-prefill.md)
 #include "kernels/model_kernels.h"
 #include "prefill_int8.h"  // R4DX_PREFILL_INT8_FUSEDQ's parser
@@ -1129,6 +1130,12 @@ static void ApplyLinearUnrotated(hipStream_t stream, core::Arena& arena, const Q
         "trellis input transform (caller bug -- a trellis A is only valid for the linear whose suh "
         "made it)");
   }
+  // A wide w8a16 call (prefill): hipBLASLt over a cached bf16 copy of the weight (lt_gemm.h). The 64-row kernel below
+  // re-reads the whole weight once per 64 rows, ~28 TFLOP/s at M = 1024.
+  if (w.layout == Layout::kW8a16 && LtEnabled(M)) {
+    if (const uint16_t* wb = LtBf16FromW8(w, s); wb != nullptr && LtGemmBf16(s, x, wb, y, M, N, K)) return;
+  }
+  if (w.layout == Layout::kBf16 && N >= 64 && !have_pre && LtEnabled(M) && LtGemmBf16(s, x, w.bf16_w.data(), y, M, N, K)) return;
   if (w.layout == Layout::kMxfp8) {
     // docs/inkling2-plan.md 4.1: one r4dx_gemm_mxfp8_nt launch per <= 4096-row chunk, A read as bf16 straight from x
     // (converted to f16 in registers), no scratch, no tickets. EpilogueForLayout is none, so `pre` never reaches here.

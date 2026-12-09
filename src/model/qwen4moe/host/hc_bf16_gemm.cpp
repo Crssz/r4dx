@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "lt_gemm.h"
 #include "r4dx/core/r4d.hpp"
 
 namespace r4dx::model::qwen4moe {
@@ -27,6 +28,7 @@ void ApplyBf16Linear(hipStream_t stream, core::Arena& arena, const QuantLinear& 
     throw std::runtime_error("qwen4moe::ApplyBf16Linear: bf16 linear [" + std::to_string(w.N) + ", " +
                              std::to_string(w.K) + "] needs K % 64 == 0 (SK 4 x 16)");
   }
+  if (w.N >= 64 && LtEnabled(M) && LtGemmBf16(stream, x, w.bf16_w.data(), y, M, w.N, w.K)) return;
   const bool narrow = w.N <= 16;
   const int wv = narrow ? 1 : 4;
   const int sk = (narrow && w.K % 256 == 0) ? 16 : 4;

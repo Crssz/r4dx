@@ -49,6 +49,24 @@ __global__ void KvWriteBf16Kernel(const uint16_t* __restrict__ k_new, const uint
     cache[base + head_dim + d] = v_new[src + d];
   }
 }
+// One thread per packed dword (docs/w8a16.md 3.2): four codes of one row -> four bf16 of the row-major copy.
+__global__ void W8a16DequantBf16Kernel(const uint32_t* __restrict__ wq, const uint16_t* __restrict__ ws,
+                                       uint16_t* __restrict__ out, int64_t N, int64_t K, int group) {
+  const int64_t d = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (d >= N * K / 4) return;
+  const int j = static_cast<int>(d & 3);
+  const int l = static_cast<int>((d >> 2) & 31);
+  const int64_t blk = d >> 7;  // t * (K/32) + kb
+  const int64_t kbs = K / 32;
+  const int64_t t = blk / kbs, kb = blk % kbs;
+  const int64_t row = 16 * t + (l & 15);
+  const int64_t k = 32 * kb + 16 * (j >> 1) + 8 * (j & 1) + 4 * (l >> 4);
+  const float sc = r4dx::core::F16ToFloat(ws[(t * (K / group) + k / group) * 16 + (l & 15)]) * (1.0f / 4096.0f);
+  const uint32_t v = wq[d];
+  uint16_t* o = out + row * K + k;
+  for (int i = 0; i < 4; ++i) o[i] = r4dx::core::FloatToBf16(static_cast<float>(static_cast<int>((v >> (8 * i)) & 255u) - 128) * sc);
+}
+
 __global__ void WallStampKernel(unsigned long long* out) { r4dx_wall_stamp_device(out); }
 
 __global__ void ClockProbeKernel(unsigned long long* out, int iters) {
@@ -93,6 +111,15 @@ extern "C" void r4dx_model_kv_write_paged_bf16_hnd(int64_t k_new, int64_t v_new,
                      reinterpret_cast<const int*>(slot_mapping), reinterpret_cast<uint16_t*>(kv_cache),
                      kv_heads, head_dim, block_size, kv_block_stride, kv_head_stride);
 }
+extern "C" void r4dx_model_w8a16_dequant_bf16(int64_t wq, int64_t ws, int64_t out, int64_t N, int64_t K, int group,
+                                              int64_t stream) {
+  const int64_t n = N * K / 4;
+  if (n <= 0) return;
+  hipLaunchKernelGGL(W8a16DequantBf16Kernel, dim3(static_cast<unsigned int>((n + kBlock - 1) / kBlock)), dim3(kBlock), 0,
+                     reinterpret_cast<hipStream_t>(stream), reinterpret_cast<const uint32_t*>(wq),
+                     reinterpret_cast<const uint16_t*>(ws), reinterpret_cast<uint16_t*>(out), N, K, group);
+}
+
 extern "C" void r4dx_model_wall_stamp(int64_t out, int64_t stream) {
   hipLaunchKernelGGL(WallStampKernel, dim3(1), dim3(1), 0, reinterpret_cast<hipStream_t>(stream),
                       reinterpret_cast<unsigned long long*>(out));

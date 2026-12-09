@@ -63,6 +63,7 @@ target_link_libraries(r4dx_model_kernels PUBLIC r4dx_hip_runtime)
 add_library(r4dx_model_linear STATIC
   quant_linear.cpp
   linear.cpp
+  lt_gemm.cpp  # hipBLASLt bf16 GEMM for wide w8a16 / bf16 linears (prefill)
   # R4DX_CLOCK_PROBE / R4DX_PROFILE_LINEARS (debug_probe.h): here because ApplyLinear and
   # profile_span.h's ProfiledCall (every layer's linears) call into it.
   debug_probe.cpp
@@ -77,6 +78,7 @@ target_link_libraries(r4dx_model_linear PUBLIC
   # w8a16 (docs/w8a16.md 6.1): quant_linear.h's w8a16_meta.h reads the format constants of
   # r4dx_convert/w8a16_format.hpp (header-only INTERFACE target, also brings nlohmann/json).
   r4dx_convert
+  "${R4D_ROCM_ROOT}/lib/libhipblaslt.dll.a"  # lt_gemm.cpp; libhipblaslt.dll from ${R4D_ROCM_ROOT}/bin
 )
 
 # ---- r4dx_tp_shard: tensor-parallel sharding rules and byte plans (docs/tp.md 5.2) ---------------

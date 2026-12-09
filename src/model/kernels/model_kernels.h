@@ -49,6 +49,10 @@ void r4dx_model_kv_write_paged_bf16_hnd(int64_t k_new, int64_t v_new, int64_t sl
 // r4dx_model_wall_stamp: one thread writes wall_clock64() to out[0] (a GPU timer stamp).
 // r4dx_model_clock_probe: one wave writes clock64 / wall_clock64 before and after 8 * iters
 // dependent v_add to out[0..3] (and the chain's value to out[4]).
+// A w8a16 weight (docs/w8a16.md 3.2 packing, f16 scales biased 2^12) dequantized to row-major bf16 [N, K]:
+// out[n][k] = bf16((code - 128) * scale * 2^-12). For the hipBLASLt prefill path (src/model/lt_gemm.h).
+void r4dx_model_w8a16_dequant_bf16(int64_t wq, int64_t ws, int64_t out, int64_t N, int64_t K, int group,
+                                   int64_t stream);
 void r4dx_model_wall_stamp(int64_t out, int64_t stream);
 void r4dx_model_clock_probe(int64_t out, int iters, int64_t stream);
 

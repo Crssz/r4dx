@@ -177,12 +177,25 @@ Layout:
 - Dense (GDN, QSA q/o, shared expert, HC, indexer): 8-bit.
 - attn k/v, beta/alpha, router: bf16.
 - lm_head: 8-bit.
-- MTP: K4 experts, 8-bit dense.
+- MTP: MXFP8 (changed 2026-12-09; was K4 experts).
 
-Gate (chat / assistant tokens vs bf16):
-- KL <= 0.012 and top-1 >= 97%.
-- WikiText KL < 0.042 (komeijishiki 4.22).
+The original gate (chat / assistant tokens vs bf16) was KL <= 0.012 and top-1 >= 97%, WikiText KL < 0.042, and no refusals on the probe. It was replaced on 2026-12-09.
+
+**Why it was replaced.** The model's discrete choices (top-8 of 256 routing, the QSA indexer's top-k) flip on tiny rounding differences. Measured against an fp32 reference (`ref-fp32/`, `stream_ref35.py` with `R4DX_REF_DTYPE=fp32`):
+
+| vs fp32 | chat KL / top-1 | raw KL / top-1 |
+|---|---|---|
+| bf16 reference (unquantized) | 0.0225 / 95.4% | 0.0304 / 93.2% |
+| r4dx all-MXFP8 (`full-mx`) | 0.0441 / 92.8% | 0.0582 / 89.5% |
+
+The unquantized model in bf16 already fails an absolute 0.012 / 97% gate. Perplexity hardly moves: raw English 3.706 vs 3.776, Thai 11.98 vs 12.12.
+
+**Adjusted gate (user agreed 2026-12-09).** Everything is measured against fp32. The floor is the all-MXFP8 container with the same dense format; the test is `tools/reference/qwen4moe/gate_check35.py`.
+- Chat KL <= floor + 0.012.
+- Chat top-1 >= floor - 2 points.
+- Raw KL <= floor + 0.020.
 - The refusal probe must not refuse.
+- Greedy chat must read normally at TP1 and TP2.
 
 The name `trellis425` is kept for the branch and doc. The output container is `qwen4-35b-a3b-abl-trellis45.r4dx`.
 

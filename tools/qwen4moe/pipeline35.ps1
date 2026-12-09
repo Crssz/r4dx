@@ -87,6 +87,13 @@ try {
         Run "kl bf16 golden vs fp32 (reference noise)" {
             & $Py -I tools\reference\kl_report.py --ref-dir $fp32 --test-dir (Join-Path $Root "cap\golden") --tokens $chat --use-score-mask --out (Join-Path $Root "ref-fp32\kl_bf16_chat.json")
         }
+        # 7. the adjusted gate: relative to the 8-bit floor of the same dense format
+        $floor = Join-Path $Root "gate\full-mx-stages"
+        $ErrorActionPreference = "Continue"
+        & $Py -I tools\reference\qwen4moe\gate_check35.py --test (Join-Path $Root "gate\$stem-tp1") --floor $floor 2>&1 |
+            ForEach-Object { "$_" } | Add-Content -LiteralPath $Log -Encoding utf8
+        $verdict = $LASTEXITCODE; $ErrorActionPreference = "Stop"
+        Say ("GATE {0}" -f $(if ($verdict -eq 0) { "PASS" } elseif ($verdict -eq 1) { "FAIL" } else { "INCOMPLETE" }))
     } else { Say "fp32 reference not ready; skipped the fp32 KL reports" }
     Say "pipeline35 finished"
 } catch {

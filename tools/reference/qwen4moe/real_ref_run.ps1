@@ -24,7 +24,7 @@ param(
     [double]$CacheGib = 10,
     [int]$MaxSteps = 400,
     [string]$Root = "E:\models\r4dx\q4moe\ref",
-    [string]$Python = "D:\venvs\r4dx-qwen4-ref\Scripts\python.exe"
+    [string]$Python = "D:\venvs\r4dx-rocm10\Scripts\python.exe"
 )
 $ErrorActionPreference = "Stop"
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path

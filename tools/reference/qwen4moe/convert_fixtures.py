@@ -2,8 +2,8 @@
 
 CPU only (torch's CPU device; torch.cuda is never touched). Run with the reference venv:
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools/reference/qwen4moe/convert_fixtures.py awq-mini
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools/reference/qwen4moe/convert_fixtures.py tiny-trellis
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools/reference/qwen4moe/convert_fixtures.py awq-mini
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools/reference/qwen4moe/convert_fixtures.py tiny-trellis
 
 Output (override with --out-dir): E:\\models\\r4dx\\q4moe-fixtures\\ConvertQ4\\
 

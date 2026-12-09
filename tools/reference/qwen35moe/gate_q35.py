@@ -1,7 +1,7 @@
 """Rung 4 KL gate of the Ornith-1.5-122B (qwen3_5_moe) trellis container: held-out text, gate A + noise-relative gate B, per position.
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen35moe\\gate_q35.py prep --out E:\\models\\r4dx\\q35moe\\kl\\tokens_gate.json
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen35moe\\gate_q35.py eval --tokens ...\\tokens_gate.json \\
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen35moe\\gate_q35.py prep --out E:\\models\\r4dx\\q35moe\\kl\\tokens_gate.json
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen35moe\\gate_q35.py eval --tokens ...\\tokens_gate.json \\
         --stock <HF bf16 dumps> --truth <HF fp32 dumps> --test placeholder-kv=<r4dx dumps> --test calibrated-kv=<r4dx dumps> --out report
 
 * `prep` merges the held-out corpora of tools/reference/kl_corpus (chat_q35moe.json: twelve thinking / tool conversations scored on

@@ -1,6 +1,6 @@
 """Qwen3.8-Flash-Next (qwen4_moe) reference tooling for r4dx (docs/qwen4moe-plan.md section 4.10).
 
-Interpreter: D:\\venvs\\r4dx-qwen4-ref (requirements-qwen4-ref.txt). The Qwen and Gemma tools next to
+Interpreter: D:\\venvs\\r4dx-rocm10 (../requirements-rocm10.txt). The Qwen and Gemma tools next to
 this directory stay frozen.
 
 Import it from a script with

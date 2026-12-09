@@ -1,6 +1,6 @@
 """CPU tests of `ref_run.py` on tiny-q35moe (`tools/reference/qwen35moe/tiny.py build` first).
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen35moe\\test_ref_run.py
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen35moe\\test_ref_run.py
 
 * logprobs: the layer-major multi-segment run, resumed after every layer (exit 75), writes the same log-probs as
   `Qwen35MoeStreamingReference.forward_logits` (bf16 and fp32), in the Rung 4 file format (f16 [T-1, V] + meta.json).

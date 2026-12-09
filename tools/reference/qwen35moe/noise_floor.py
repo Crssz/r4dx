@@ -1,7 +1,7 @@
 """The bf16 noise floor of the tiny-q35moe goldens: HF's own bf16 run against its fp32 run (same fp8-rounded KV), per capture
 point, as max|err| / rms(ref) and mean|err| / rms(ref) -- the numbers an r4dx comparison against the bf16 golden cannot beat.
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen35moe\\noise_floor.py [--t 70]
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen35moe\\noise_floor.py [--t 70]
 
 Compares E:\\models\\r4dx\\tiny-q35moe\\golden_fp8\\T{t}.safetensors (bf16 run) with golden_f32_fp8 (fp32 run, rounded to bf16 on
 store); both written by tiny_golden.py (--kv-fp8, and --fp32 --kv-fp8).

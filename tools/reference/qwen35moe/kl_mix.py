@@ -1,6 +1,6 @@
 """`kl_mix.py`: KL of a trellis mix against the bf16 checkpoint through the HF reference (docs/qwen35moe-plan.md M4/M5).
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen35moe\\kl_mix.py --mix E:\\models\\r4dx\\q35moe-tiny\\mix
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen35moe\\kl_mix.py --mix E:\\models\\r4dx\\q35moe-tiny\\mix
         [--model-dir E:\\models\\r4dx\\tiny-q35moe\\hf] [--tokens tokens.json | --golden-prompts] [--max-tokens 300] [--device cpu|cuda]
 
 Runs `Qwen35MoeStreamingReference` twice over the same token sequences, once on the checkpoint and once with every trellis linear

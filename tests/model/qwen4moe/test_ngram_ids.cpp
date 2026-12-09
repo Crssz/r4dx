@@ -7,7 +7,7 @@
 //   * tokens that would overflow int64 are refused and leave the state untouched;
 //   * the header parser refuses a bad magic, version, geometry, padding and a truncated header.
 // Fixtures: <R4DX_Q4MOE_FIXTURES or <models root>\r4dx\q4moe-fixtures>\NgramReader\{header.bin,ids.bin}, made by
-//   D:\venvs\r4dx-qwen4-ref\Scripts\python.exe tools\reference\qwen4moe\ngram_fixtures.py
+//   D:\venvs\r4dx-rocm10\Scripts\python.exe tools\reference\qwen4moe\ngram_fixtures.py
 // Exit code 77 = skipped (fixture missing).
 #include <cstdint>
 #include <cstdio>

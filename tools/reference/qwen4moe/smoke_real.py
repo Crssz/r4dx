@@ -1,6 +1,6 @@
 """Smoke of the streaming reference on the REAL Swift-1.5-Qwen3.8-Flash-Next-W4A16-AWQ checkpoint (plan M0-5).
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen4moe\\smoke_real.py [--layers 4] [--tokens 16] [--device cpu]
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen4moe\\smoke_real.py [--layers 4] [--tokens 16] [--device cpu]
 
 Loads the first N layers (one at a time, AWQ int4 dequantized per linear / per routed expert), runs a short prompt
 (the first tokens of the canon english_prose segment) and checks that every layer's residual is finite, then applies the

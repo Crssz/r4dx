@@ -17,7 +17,7 @@ Binary layouts (little-endian):
                 i32 tokens[T], i64 ids[T * 16], i64 final_ctx[2]
     rows.bin  "NGRW0001", u32 n, then n x (i64 row id, u8 row[320])
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe ngram_fixtures.py [--sidecar PATH] [--config PATH] [--out DIR]
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe ngram_fixtures.py [--sidecar PATH] [--config PATH] [--out DIR]
 """
 from __future__ import annotations
 

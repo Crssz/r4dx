@@ -1,6 +1,6 @@
 """`hessian_q4.py`: per-layer Hessian capture for qwen4_moe (plan 4.4 / Q12 / Q16, M1-11).
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen4moe\\hessian_q4.py capture --layer 3
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen4moe\\hessian_q4.py capture --layer 3
         [--tokens E:\\models\\r4dx\\q4moe\\tokens_calib.json] [--root E:\\models\\r4dx\\q4moe] [--budget-seconds 840]
     ... hessian_q4.py status [--root ...]
     ... hessian_q4.py check --layer 3 [--eig-sample 4]      (symmetry / finite / PSD / fallback gates of a written layer)

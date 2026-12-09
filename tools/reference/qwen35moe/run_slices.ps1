@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   Runs tools\reference\qwen35moe\ref_run.py in GPU-lock slices until it finishes (exit 0), re-taking the lock after every exit 75.
 
@@ -21,7 +21,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
-$py = 'D:\venvs\r4dx-qwen4-ref\Scripts\python.exe'
+$py = 'D:\venvs\r4dx-rocm10\Scripts\python.exe'
 $tool = Join-Path $PSScriptRoot 'ref_run.py'
 $wl = Join-Path $repo 'tools\with_lock.ps1'
 for ($n = 1; $n -le $MaxSlices; $n++) {

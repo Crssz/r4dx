@@ -1,7 +1,7 @@
 """A layer prefix of the REAL Ornith-1.5-122B, in the tiny-q35moe layout, so the tiny tests and goldens run on real weights.
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen35moe\\real_prefix.py subset [--layers 4] [--out E:\\models\\r4dx\\q35moe-real4]
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen35moe\\real_prefix.py golden [--out ...]   (bf16 HF + fp8 KV)
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen35moe\\real_prefix.py subset [--layers 4] [--out E:\\models\\r4dx\\q35moe-real4]
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen35moe\\real_prefix.py golden [--out ...]   (bf16 HF + fp8 KV)
 
 `subset` copies embed_tokens, layers [0, N), the final norm and lm_head of the real checkpoint (E:\\models\\r4dx\\Ornith-1.5-122B)
 into `<out>/hf/model-00001-of-00001.safetensors` (+ config.json with num_hidden_layers N and layer_types[:N]), exactly the file

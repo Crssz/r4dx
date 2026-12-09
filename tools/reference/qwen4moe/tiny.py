@@ -1,6 +1,6 @@
 """Random-weight `tiny-q4moe`: the real qwen4_moe geometry at 4 layers, in the real checkpoint format (plan 4.11 item 2).
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen4moe\\tiny.py build [--out E:\\models\\r4dx\\tiny-q4moe]
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen4moe\\tiny.py build [--out E:\\models\\r4dx\\tiny-q4moe]
 
 Config: the real `text_config` of Swift-1.5-Qwen3.8-Flash-Next with num_hidden_layers 4 (GDN, GDN, GDN, QSA),
 num_experts 16 (top-10), vocab_size 4096, ngram_vocab_size_base 2003, split_ngram_parts 4, indexer_budget 64

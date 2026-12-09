@@ -1,7 +1,7 @@
 """Random-weight `tiny-q35moe`: the real Ornith-1.5-122B (`qwen3_5_moe`) geometry at 4 layers, in the real checkpoint format
 (docs/qwen35moe-plan.md M2).
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen35moe\\tiny.py build [--out E:\\models\\r4dx\\tiny-q35moe]
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen35moe\\tiny.py build [--out E:\\models\\r4dx\\tiny-q35moe]
 
 Config: the real `text_config` with num_hidden_layers 4 (GDN, GDN, GDN, full attention), num_experts 16 (top-8),
 vocab_size 4096, eos_token_id 4095. Everything else (hidden 3072, GDN 16/64 x 128, attention 32/2 x 256, expert width

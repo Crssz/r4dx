@@ -1,4 +1,4 @@
-﻿# tests/reference/test_lanes.ps1 -- the two-lane mode of tools\quant2\qwen35moe\pipeline.ps1
+# tests/reference/test_lanes.ps1 -- the two-lane mode of tools\quant2\qwen35moe\pipeline.ps1
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\reference\test_lanes.ps1            # CPU only, ~1 min
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\reference\test_lanes.ps1 -Gpu       # + the tiny model through both lanes
@@ -119,7 +119,7 @@ if ($Gpu -or $GpuWorkers) {
   $root = $Scratch
   Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force $root | Out-Null
-  $py = 'D:\venvs\r4dx-qwen4-ref\Scripts\python.exe'
+  $py = 'D:\venvs\r4dx-rocm10\Scripts\python.exe'
   $env:HIP_VISIBLE_DEVICES = '-1'
   & $py (Join-Path $repo 'tools\quant2\qwen35moe\corpus_q35.py') random --tokens 12000 --vocab 4095 --out (Join-Path $root 'tokens_calib.json') | Out-Null
   Remove-Item Env:\HIP_VISIBLE_DEVICES

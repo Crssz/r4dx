@@ -5,7 +5,7 @@ the counterpart of tools/quant2/qwen4moe/oracle_q4.py).
     ... oracle_q35.py manifest --out-dir E:\\models\\r4dx\\q35moe\\oracle-k3
     ... oracle_q35.py verify --layer 3 --out-dir ...oracle-k3@3 --out-dir ...oracle-k4@4 [--delete-hessians]
 
-`<python>` is the reference venv (D:\\venvs\\r4dx-qwen4-ref, torch 2.9.1+rocm): `trellis_quant.block_ldl` factors the K x K
+`<python>` is the reference venv (D:\\venvs\\r4dx-rocm10, torch 2.9.1+rocm): `trellis_quant.block_ldl` factors the K x K
 Hessian on the CPU when the tensor lives on the GPU (torch 2.9.1 has no MAGMA), so no other venv is needed. GPU runs only
 through `tools\\with_lock.ps1 -Name gpu` (HIP device 1, or 0 with R4DX_ALLOW_GPU0=1).
 

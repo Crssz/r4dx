@@ -56,7 +56,7 @@ param(
 $ErrorActionPreference = "Stop"
 $Repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Set-Location $Repo
-$Py = if (Test-Path "D:\venvs\r4dx-qwen4-ref\Scripts\python.exe") { "D:\venvs\r4dx-qwen4-ref\Scripts\python.exe" } else { "python" }
+$Py = if (Test-Path "D:\venvs\r4dx-rocm10\Scripts\python.exe") { "D:\venvs\r4dx-rocm10\Scripts\python.exe" } else { "python" }
 $GateEval = "tools\reference\qwen4moe\gate_eval.py"
 $Tool = "build\win-hip\tests\model\tool_teacher_forced_logprobs.exe"
 $RefRoot = "E:\models\r4dx\q4moe\ref"

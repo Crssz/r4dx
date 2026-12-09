@@ -1,6 +1,6 @@
 """CPU test of `gate_q35.py eval` on tiny-q35moe dumps (`tools/reference/qwen35moe/tiny.py build` first).
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen35moe\\test_gate_q35.py
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen35moe\\test_gate_q35.py
 
 HF bf16 / fp32 dumps of three tiny segments (a chat one with a score_mask, two raw ones) come from ref_run.py; the "test" dumps are the
 bf16 dump itself (KL 0, passes both gates) and a copy with Gaussian noise on the logits (an independent numpy KL must equal the

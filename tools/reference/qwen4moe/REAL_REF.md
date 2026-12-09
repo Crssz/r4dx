@@ -74,7 +74,7 @@ Reading: against the truth the gate is 0.012 nats above the stock noise on canon
 is the stock noise minus one point, instead of a 93% floor that a noise-only run sits 2.2 points above (canon ALL). `truth-fp32-w16` gives ALL 0.02710 / 94.23%.
 Not covered: probe_32k has no truth dump (not run), so the 32k probe stays against the bf16 reference with the noise term of section 2 (report only). Using the gate needs no rerun of the references:
 
-    D:\venvs\r4dx-qwen4-ref\Scripts\python.exe tools\reference\kl_report.py --ref-dir E:\models\r4dx\q4moe\ref\truth-fp32 `
+    D:\venvs\r4dx-rocm10\Scripts\python.exe tools\reference\kl_report.py --ref-dir E:\models\r4dx\q4moe\ref\truth-fp32 `
         --test-dir <r4dx dump dir> --tokens tools\reference\kl_corpus\tokens_canon.json --out kl_truth.json          # compare to the table
     (probe_8k: --ref-dir ...\truth-fp32 --tokens ...\probes\tokens_probes.json --segment probe_8k)
 
@@ -133,13 +133,13 @@ Commands (all from the repo root; the lock is taken inside):
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\reference\qwen4moe\real_ref_run.ps1 -JobSet all        # goldens canon canon_p1 probe8k probe8k_p1 probe32k kvcalib
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\reference\qwen4moe\real_ref_run.ps1 -JobSet probe32k   # one jobset
-D:\venvs\r4dx-qwen4-ref\Scripts\python.exe tools\reference\qwen4moe\noise_floor.py `
+D:\venvs\r4dx-rocm10\Scripts\python.exe tools\reference\qwen4moe\noise_floor.py `
     --hf-dir E:\models\r4dx\q4moe\ref\ref-hf --recent-dir E:\models\r4dx\q4moe\ref\canon --out E:\models\r4dx\q4moe\ref\noise_floor\canon
-D:\venvs\r4dx-qwen4-ref\Scripts\python.exe tools\reference\kl_report.py --ref-dir E:\models\r4dx\q4moe\ref\canon `
+D:\venvs\r4dx-rocm10\Scripts\python.exe tools\reference\kl_report.py --ref-dir E:\models\r4dx\q4moe\ref\canon `
     --test-dir <r4dx dump> --tokens tools\reference\kl_corpus\tokens_canon.json --out kl.json                 # the gate
-D:\venvs\r4dx-qwen4-ref\Scripts\python.exe tools\reference\kl_report.py --ref-dir E:\models\r4dx\q4moe\ref\probes\recent `
+D:\venvs\r4dx-rocm10\Scripts\python.exe tools\reference\kl_report.py --ref-dir E:\models\r4dx\q4moe\ref\probes\recent `
     --test-dir <r4dx dump> --tokens E:\models\r4dx\q4moe\ref\probes\tokens_probes.json --segment probe_8k       # probes
-D:\venvs\r4dx-qwen4-ref\Scripts\python.exe -m pytest tools\reference\qwen4moe\test_real_ref.py -q
+D:\venvs\r4dx-rocm10\Scripts\python.exe -m pytest tools\reference\qwen4moe\test_real_ref.py -q
 ```
 
 ### Resumability

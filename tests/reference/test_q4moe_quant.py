@@ -5,7 +5,7 @@ tools/reference/qwen4moe/{hessian_q4,alloc_q4}.py, pipeline.ps1.
 
     <venv>\\Scripts\\python.exe tests\\reference\\test_q4moe_quant.py [--e2e] [--e2e-device cpu|cuda]
 
-CPU only by default (the reference venv D:\\venvs\\r4dx-qwen4-ref or any with torch + numpy):
+CPU only by default (the reference venv D:\\venvs\\r4dx-rocm10 or any with torch + numpy):
 
     (a) alloc_q4: the byte model reproduces the loader test's documented numbers (uniform KB 3 gate/up + KB 4 down = 51.24 GiB,
         ChooseSplit k = 24, 25.46 / 25.78 GiB), `choose_split` equals ChooseSplit on the C++ test's synthetic cases, the greedy

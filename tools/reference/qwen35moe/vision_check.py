@@ -2,7 +2,7 @@
 reference model would say, token by token?
 
     $env:HIP_VISIBLE_DEVICES='1'
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen35moe\\vision_check.py --tokens <cli --dump-token-ids file> `
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen35moe\\vision_check.py --tokens <cli --dump-token-ids file> `
         --prompt-len <the CLI's "prefill: N tok"> --image <path> [--image <path2>] [--max-pixels 1000000] --out report.json
 
 The 122B does not fit anywhere in bf16, so the reference is the layer-streaming one (tools/reference/qwen35moe/ref.py: each layer's

@@ -1,6 +1,6 @@
 """Both qwen4_moe quality gates over one r4dx teacher-forced dump directory (plan 4.10 / Q10, REAL_REF.md "Proposed gate").
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen4moe\\gate_eval.py --test-dir <dump dir> [--scopes canon,probe8k,probe32k]
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen4moe\\gate_eval.py --test-dir <dump dir> [--scopes canon,probe8k,probe32k]
     ... gate_eval.py --self-test                       # CPU, no GPU: the reference dumps against themselves
 
 Gate A (the ORIGINAL gate): KL(bf16 reference || r4dx), pooled over the scope's rows, mean KL <= 0.02 and top-1 >= 93 %.

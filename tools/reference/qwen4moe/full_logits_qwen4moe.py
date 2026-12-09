@@ -20,7 +20,7 @@ floor of the rule: run the script twice into two directories and `kl_report.py -
 
 GPU (hand to the user / take the gpu lock; device 1 only):
 
-    $env:HIP_VISIBLE_DEVICES='1'; D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe `
+    $env:HIP_VISIBLE_DEVICES='1'; D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe `
         tools\\reference\\qwen4moe\\full_logits_qwen4moe.py --out-dir E:\\models\\r4dx\\qwen4moe\\kl\\ref-recent
 
 `--tiny` runs the same code on the tiny-q4moe checkpoint on CPU (its own random segments, vocabulary 4096).

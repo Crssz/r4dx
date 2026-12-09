@@ -1,6 +1,6 @@
 """CPU tests of the qwen4_moe streaming reference (arch.py, ref.py, ngram_rows.py) on the tiny-q4moe checkpoint:
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe -m pytest tools\\reference\\qwen4moe\\test_ref.py -q
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe -m pytest tools\\reference\\qwen4moe\\test_ref.py -q
 
 Needs `E:\\models\\r4dx\\tiny-q4moe` (tiny.py build) and, for the golden test, its `golden/` (tiny_golden.py); a missing
 fixture skips. No GPU.

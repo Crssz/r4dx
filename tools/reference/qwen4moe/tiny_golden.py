@@ -1,6 +1,6 @@
 """HF goldens of the tiny-q4moe (plan 4.11 item 2): per-layer activations for fixed prompts, on CPU in bf16.
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen4moe\\tiny_golden.py [--model E:\\models\\r4dx\\tiny-q4moe\\hf]
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen4moe\\tiny_golden.py [--model E:\\models\\r4dx\\tiny-q4moe\\hf]
                                                                                     [--out E:\\models\\r4dx\\tiny-q4moe\\golden]
 
 One file per prompt and QSA tie rule: `<out>/T{T}.{rule}.safetensors`, with T in PROMPT_LENGTHS (1, 7, 70, 300).

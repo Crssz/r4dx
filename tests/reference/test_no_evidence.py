@@ -1,7 +1,7 @@
 """tests/reference/test_no_evidence.py -- experts without calibration evidence (hessian_q35.py) and null groups (oracle_q35.py).
 CPU only, ~1 min:
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tests\\reference\\test_no_evidence.py
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tests\\reference\\test_no_evidence.py
 
 Ornith-1.5-122B has pruned experts whose gate / up / down weights are all 1e-26 .. 1e-35 but which the router still feeds with tens
 of thousands of rows (layer 3: experts 72, 166, 180, 252): silu(gate) * up is exactly 0, so their down_proj Hessian is exactly 0.

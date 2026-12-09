@@ -6,7 +6,7 @@ writes, for chunked runs of it, the stage inputs (the q/k/v/index projection out
 (the `o_proj` input) and the selected token sets.
 
 Run (no GPU needed):
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools/reference/qwen4moe/qsa_fixtures.py [--out DIR] [--only NAME ...]
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools/reference/qwen4moe/qsa_fixtures.py [--out DIR] [--only NAME ...]
 
 Output dir (override with --out): E:\\models\\r4dx\\q4moe-fixtures\\QsaCore
     index.txt   one line per tensor: `<key> <bf16|f32|i32> <rank> <d0> .. <dn-1>`; data = raw little-endian `<key>.bin`

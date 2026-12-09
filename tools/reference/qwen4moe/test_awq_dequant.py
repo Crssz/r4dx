@@ -1,8 +1,8 @@
 """CPU tests of the pack-quantized int4 dequant (plan M0-4, Python half). No GPU, no real weights.
 
-    $env:HIP_VISIBLE_DEVICES=''; D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe -m pytest tools\\reference\\qwen4moe\\test_awq_dequant.py -q
+    $env:HIP_VISIBLE_DEVICES=''; D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe -m pytest tools\\reference\\qwen4moe\\test_awq_dequant.py -q
 
-Needs compressed-tensors (only installed in r4dx-qwen4-ref).
+Needs compressed-tensors (only installed in r4dx-rocm10).
 """
 from __future__ import annotations
 

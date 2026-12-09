@@ -1,6 +1,6 @@
 """`ref_run.py`: layer-major runs of the qwen3_5_moe streaming reference over MANY token segments, resumable in GPU slices.
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen35moe\\ref_run.py logprobs --tokens T.json --out-dir D --work W
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen35moe\\ref_run.py logprobs --tokens T.json --out-dir D --work W
         [--dtype bf16|fp32] [--record-kv kv_amax.json] [--budget-seconds 840] [--device cuda]
     ... ref_run.py kvcalib --tokens T.json --out kvcalib.json --work W [--budget-seconds 840]
 

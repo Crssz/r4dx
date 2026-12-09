@@ -1,6 +1,6 @@
 """Paired comparison of two r4dx dumps against one reference dump: per-row KL difference (A - B), mean and a block-bootstrap interval.
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen35moe\\paired_kl.py --tokens tokens_gate.json --ref <truth dir> --a <dir> --b <dir>
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen35moe\\paired_kl.py --tokens tokens_gate.json --ref <truth dir> --a <dir> --b <dir>
 
 The rows of one sequence are correlated, so the interval resamples whole segments (and, for the long segment, 512-row blocks), not
 single rows. Used to say whether the calibrated-KV container differs from the placeholder-KV one beyond the sampling noise.

@@ -1,6 +1,6 @@
 """CPU tests of the real-model reference driver (real_ref.py, noise_floor.py) on the tiny-q4moe checkpoint:
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe -m pytest tools\\reference\\qwen4moe\\test_real_ref.py -q
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe -m pytest tools\\reference\\qwen4moe\\test_real_ref.py -q
 
 Needs `E:\\models\\r4dx\\tiny-q4moe` (tiny.py build; the golden test also its `golden/`); a missing fixture skips. No GPU.
 

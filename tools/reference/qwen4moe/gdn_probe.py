@@ -24,7 +24,7 @@ What it prints, per layer
      form agrees with the golden at bf16 noise (0.077 / 0.0033).
 With --dump <npz> the intermediates (x, mixed_qkv after the conv, q, k, v, g, beta, the HF outputs) are saved for a C++ harness.
 
-Python: D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen4moe\\gdn_probe.py --layers 0 1 2
+Python: D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen4moe\\gdn_probe.py --layers 0 1 2
 """
 import argparse
 import json

@@ -1,6 +1,6 @@
 """Noise-relative gate numbers of qwen4_moe against the fp32 truth (plan 4.10 / Q10; the Gemma lane's vocabulary, docs/gemma4-plan.md 9.9-9.11).
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen4moe\\truth_gate.py [--root E:\\models\\r4dx\\q4moe\\ref] [--truth truth-fp32]
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen4moe\\truth_gate.py [--root E:\\models\\r4dx\\q4moe\\ref] [--truth truth-fp32]
 
 Inputs (real_ref.py dumps under --root): `truth-fp32` (ref.py dtype=float32, recent rule), `canon` / `ref-hf` (stock bf16 reference, recent / hf rule),
 `canon_p1` (the same bf16 stack, every segment with ONE more token: a second, independent bf16 rounding path), `probes\\{recent,hf}`

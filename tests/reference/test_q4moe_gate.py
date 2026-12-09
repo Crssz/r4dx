@@ -1,6 +1,6 @@
 """CPU tests of tools/reference/qwen4moe/gate_eval.py (the two qwen4_moe quality gates, plan 4.10 / Q10).
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe -m pytest tests\\reference\\test_q4moe_gate.py -q
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe -m pytest tests\\reference\\test_q4moe_gate.py -q
 
 Synthetic log-probabilities in a tiny vocabulary (numpy only; no GPU, no model): gate A / gate B arithmetic, the pass and fail sides of
 both thresholds, the end-to-end `evaluate` (fake reference root + noise cache) with its JSON / markdown report, and a missing dump.

@@ -1,7 +1,7 @@
 """`hessian_q35.py`: per-layer Hessian capture for qwen3_5_moe (Ornith-1.5-122B; the counterpart of
 tools/reference/qwen4moe/hessian_q4.py, docs/qwen35moe-plan.md M4).
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen35moe\\hessian_q35.py capture --layer 3
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen35moe\\hessian_q35.py capture --layer 3
         [--tokens E:\\models\\r4dx\\q35moe\\tokens_calib.json] [--root E:\\models\\r4dx\\q35moe] [--budget-seconds 840]
     ... hessian_q35.py status [--root ...]
     ... hessian_q35.py check --layer 3 [--eig-sample 4]      (symmetry / finite / PSD / fallback gates of a written layer)

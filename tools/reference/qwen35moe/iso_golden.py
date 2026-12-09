@@ -1,6 +1,6 @@
 """Layer-isolated fp32 goldens: each decoder layer alone, in float32, over the bf16 golden's own `layer{L}.residual_in`.
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen35moe\\iso_golden.py --dir E:\\models\\r4dx\\q35moe-real4 [--golden golden_fp8] [--out golden_iso_f32]
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen35moe\\iso_golden.py --dir E:\\models\\r4dx\\q35moe-real4 [--golden golden_fp8] [--out golden_iso_f32]
 
 Why: a bf16 HF run is itself a noisy reference (MoE outputs accumulate 8 routed experts plus the shared expert in bf16, one rounding
 per add; r4dx combines in fp32 and rounds once), and the whole-model goldens carry the noise of the layers before. This builds

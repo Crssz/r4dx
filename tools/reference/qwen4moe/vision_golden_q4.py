@@ -1,7 +1,7 @@
 """HF goldens for the Qwen4-35B vision path (docs/qwen4moe-vision.md): tower, video preprocessing and mrope positions.
 
     $env:HIP_VISIBLE_DEVICES='1'
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe -I tools\\reference\\qwen4moe\\vision_golden_q4.py --out E:\\models\\r4dx\\q4moe\\vision\\golden
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe -I tools\\reference\\qwen4moe\\vision_golden_q4.py --out E:\\models\\r4dx\\q4moe\\vision\\golden
 
 Writes into --out:
   image.png, video.mp4         the synthetic inputs (shapes + text; a red ball crossing a white frame left to right)

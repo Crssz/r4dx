@@ -1,7 +1,7 @@
 """Shared helpers of the qwen4_moe reference package: the model-agnostic ones of tools/reference/common.py,
 re-exported (not forked) the way gemma/common_gemma.py does, plus this track's default paths.
 
-Run the scripts with the reference venv (D:\\venvs\\r4dx-qwen4-ref). The device rule (CLAUDE.md "use GPU device 1")
+Run the scripts with the reference venv (D:\\venvs\\r4dx-rocm10). The device rule (CLAUDE.md "use GPU device 1")
 is `common.resolve_device`: cuda needs HIP_VISIBLE_DEVICES='1' (or R4DX_ALLOW_GPU0=1 for '0'), set before the
 process starts.
 """

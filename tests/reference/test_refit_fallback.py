@@ -1,7 +1,7 @@
 """tests/reference/test_refit_fallback.py -- the oracle's scale-refit solver fallback (tools/quant2/qwen35moe/refit_fallback.py) and
 the line-ending-tolerant job match of oracle_q35.py. CPU only, ~1 min:
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tests\\reference\\test_refit_fallback.py
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tests\\reference\\test_refit_fallback.py
 
   * numerics: with the fallback installed, a refit whose solves succeed returns exactly (bit for bit) what the original function
     returns, and its record has no `fallback` key (so layers quantized before the fallback existed stay reproducible);

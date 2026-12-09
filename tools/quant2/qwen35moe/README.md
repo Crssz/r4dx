@@ -23,7 +23,7 @@ eager experts loop, `ReferenceHooks` = the callback API the Hessian capture uses
 and goldens, not mine), `test_ref.py` (CPU test).
 
 Paths are under `E:\models\r4dx\q35moe\` (`-Root`); the checkpoint is `E:\models\r4dx\Ornith-1.5-122B`. One interpreter for everything:
-`D:\venvs\r4dx-qwen4-ref` (transformers 5.18, torch 2.9.1+rocm). The old oracle needed a MAGMA venv; `trellis_quant.block_ldl` now factors
+`D:\venvs\r4dx-rocm10` (transformers 5.18, torch 2.9.1+rocm). The old oracle needed a MAGMA venv; `trellis_quant.block_ldl` now factors
 on the CPU for GPU tensors, so it does not.
 
 ## Run it

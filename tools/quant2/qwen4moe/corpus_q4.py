@@ -1,6 +1,6 @@
 """tools/quant2/qwen4moe/corpus_q4.py -- the qwen4_moe calibration corpus (plan Q16, M1-11).
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\quant2\\qwen4moe\\corpus_q4.py build [--out ...]
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\quant2\\qwen4moe\\corpus_q4.py build [--out ...]
     ... corpus_q4.py slice --src tokens_calib.json --tokens 100000 --out tokens_calib_100k.json
     ... corpus_q4.py random --tokens 20000 --vocab 4095 --out tiny_tokens.json      (tiny-model tests)
 

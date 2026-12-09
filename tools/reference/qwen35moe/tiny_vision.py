@@ -1,7 +1,7 @@
 """tiny-q35moe WITH the real vision tower (docs/qwen35moe-vision.md): a fixture for the image path of Qwen35MoeModel.
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen35moe\\tiny_vision.py attach [--out E:\\models\\r4dx\\tiny-q35moe-vision]
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen35moe\\tiny_vision.py golden [--out ...] [--image PATH ...]
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen35moe\\tiny_vision.py attach [--out E:\\models\\r4dx\\tiny-q35moe-vision]
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen35moe\\tiny_vision.py golden [--out ...] [--image PATH ...]
 
 `attach` writes `<out>/hf`: the tiny text checkpoint (hard-linked, 4 layers, 16 experts, vocab 4096) plus a second shard with the 333 REAL
 `model.visual.*` tensors of Ornith-1.5-122B (bf16, 0.9 GB) and a config with the real vision_config and tiny special-token ids

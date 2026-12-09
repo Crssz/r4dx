@@ -26,7 +26,7 @@
 # Everything is resumable: re-run the same command.
 #
 # Python: -Python (the reference venv: transformers with qwen4_moe) for corpus / hessian / alloc; -OraclePython (torch with MAGMA
-# cholesky on the GPU) for the oracle and verify, <models-root>\r4dx\huihui\venv-rocm10 as for the 27B oracle.
+# cholesky on the GPU) for the oracle and verify, D:\venvs\r4dx-rocm10 (the same venv as -Python since torch 2.15+rocm10.2).
 param(
   [Parameter(Mandatory = $true)]
   [ValidateSet('corpus', 'hessian', 'oracle', 'verify', 'alloc', 'convert', 'all')]
@@ -47,7 +47,7 @@ param(
   [string]$Tokens = '',
   [string]$KvCalib = '',
   [string]$Output = "$(if ($env:R4DX_MODELS_ROOT) { $env:R4DX_MODELS_ROOT } else { 'E:\models' })\r4dx\swift15-flash-next-trellis-mix.r4dx",
-  [string]$Python = 'D:\venvs\r4dx-qwen4-ref\Scripts\python.exe',
+  [string]$Python = 'D:\venvs\r4dx-rocm10\Scripts\python.exe',
   [string]$OraclePython = '',
   [string]$Exe = '',
   [string]$Device = '1',
@@ -63,7 +63,7 @@ $env:PYTHONIOENCODING = 'utf-8'
 $qdir = $PSScriptRoot
 if (-not $Tokens) { $Tokens = Join-Path $Root 'tokens_calib.json' }
 if (-not $KvCalib) { $KvCalib = Join-Path $Root 'kvcalib.json' }
-$venvRocm10 = "$(if ($env:R4DX_MODELS_ROOT) { $env:R4DX_MODELS_ROOT } else { 'E:\models' })\r4dx\huihui\venv-rocm10\Scripts\python.exe"
+$venvRocm10 = 'D:\venvs\r4dx-rocm10\Scripts\python.exe'
 if (-not $OraclePython) { $OraclePython = if (Test-Path $venvRocm10) { $venvRocm10 } else { $Python } }
 if (-not $Exe) {
   foreach ($c in 'build\win-hip\src\convert\r4dx-convert.exe', 'build\win-hip-dry\src\convert\r4dx-convert.exe') {

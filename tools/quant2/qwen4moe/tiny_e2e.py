@@ -1,6 +1,6 @@
 """tools/quant2/qwen4moe/tiny_e2e.py -- the quantization chain end to end on the random-weight tiny-q4moe (plan 4.11 item 2, M1-10..14).
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\quant2\\qwen4moe\\tiny_e2e.py [--device cpu|cuda] [--root E:\\models\\r4dx\\q4moe-tiny]
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\quant2\\qwen4moe\\tiny_e2e.py [--device cpu|cuda] [--root E:\\models\\r4dx\\q4moe-tiny]
         [--ks 3,4,5] [--tokens 20000] [--skip-existing]
 
 (also driven by `tests\\reference\\test_q4moe_quant.py --e2e`). The steps, each a separate process like the real pipeline's steps:
@@ -32,7 +32,7 @@ sys.path.insert(0, str(REPO / "tools" / "reference"))
 
 MODELS = Path(r"E:\models")
 TINY = MODELS / "r4dx" / "tiny-q4moe"
-REF_PY = Path(r"D:\venvs\r4dx-qwen4-ref\Scripts\python.exe")
+REF_PY = Path(r"D:\venvs\r4dx-rocm10\Scripts\python.exe")
 ORACLE_PY = MODELS / "r4dx" / "huihui" / "venv-rocm10" / "Scripts" / "python.exe"
 LOCK = REPO / "tools" / "with_lock.ps1"
 HESS = REPO / "tools" / "reference" / "qwen4moe" / "hessian_q4.py"

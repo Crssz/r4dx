@@ -1,6 +1,6 @@
 """HF goldens of the tiny-q35moe (docs/qwen35moe-plan.md M2): per-layer activations for fixed prompts, CPU, bf16.
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen35moe\\tiny_golden.py [--model E:\\models\\r4dx\\tiny-q35moe\\hf]
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen35moe\\tiny_golden.py [--model E:\\models\\r4dx\\tiny-q35moe\\hf]
                                                                                        [--out E:\\models\\r4dx\\tiny-q35moe\\golden]
 
 One file per prompt: `<out>/T{T}.safetensors`, T in PROMPT_LENGTHS (1, 7, 70, 300), plus `<out>/free_T{T}.json` with a

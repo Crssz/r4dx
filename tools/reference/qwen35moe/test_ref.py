@@ -1,7 +1,7 @@
 """CPU tests of the qwen3_5_moe streaming reference and the quantization tooling's pure parts (tiny-q35moe, needs
 `tools/reference/qwen35moe/tiny.py build`; the byte-model tests need only the real config.json).
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen35moe\\test_ref.py
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen35moe\\test_ref.py
 
 * arch: the tiny checkpoint's index matches the tensor table; a missing / extra tensor is reported.
 * reader: a virtual expert linear equals the slice of the fused tensor (gate = rows [0, I), up = [I, 2I) of gate_up_proj).

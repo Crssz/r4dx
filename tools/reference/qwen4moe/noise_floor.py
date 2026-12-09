@@ -2,7 +2,7 @@
 
     KL(P_hf || P_recent) and top-1 agreement per segment, `kl_report.py`'s own functions (fp64 over the full vocab):
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\reference\\qwen4moe\\noise_floor.py `
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\reference\\qwen4moe\\noise_floor.py `
         --hf-dir E:\\models\\r4dx\\q4moe\\ref\\ref-hf --recent-dir E:\\models\\r4dx\\q4moe\\ref\\canon `
         --out E:\\models\\r4dx\\q4moe\\ref\\noise_floor
 

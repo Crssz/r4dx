@@ -1,4 +1,4 @@
-﻿"""tools/reference/kl_corpus/build_chat_q35.py
+"""tools/reference/kl_corpus/build_chat_q35.py
 
 Builds the held-out KL corpus of the Ornith-1.5-122B (qwen3_5_moe) trellis gate, tokenized with the checkpoint's own tokenizer
 (E:\\models\\r4dx\\Ornith-1.5-122B, `tokenizers` canonical mode):
@@ -21,7 +21,7 @@ Verification (asserted): the ids equal `AutoTokenizer.apply_chat_template(..., t
 per-piece tokenization (unscored / scored pieces) equals the joint tokenization; the first assistant turn's prompt equals the
 template's generation prompt; every segment ends with `<|im_end|>` (+ the template's trailing "\\n", not scored).
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe -I tools\\reference\\kl_corpus\\build_chat_q35.py
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe -I tools\\reference\\kl_corpus\\build_chat_q35.py
 """
 
 from __future__ import annotations

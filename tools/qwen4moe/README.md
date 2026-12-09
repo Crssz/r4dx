@@ -25,7 +25,7 @@ Build first: `tools\with_lock.ps1 -Name build -Run "cmake --build --preset win-h
   **Resumable:** a segment whose marker matches the container (path, size, mtime), layout, devices and split is skipped.
   canon = 4 x 1023 rows (a few minutes to an hour per segment at the tool's per-token Prefill(1)/DecodeStep rate; each segment is its own lock slice);
   probe_32k is 32,767 rows and a 16 GB dump: expect more than one lock slice of time, run it alone.
-* Then `tools\reference\qwen4moe\gate_eval.py` (CPU, no lock; venv `D:\venvs\r4dx-qwen4-ref`) writes `gate_report.json` / `gate_report.md` into `-Out` and prints the tables:
+* Then `tools\reference\qwen4moe\gate_eval.py` (CPU, no lock; venv `D:\venvs\r4dx-rocm10`) writes `gate_report.json` / `gate_report.md` into `-Out` and prints the tables:
   * **Gate A, the original** (plan Q10): KL(bf16 reference `ref\canon` || r4dx), pooled over canon: mean KL <= 0.02 **and** top-1 >= 93 %.
     probe8k (`ref\probes\recent`) and probe32k are reported against the same thresholds, never counted.
   * **Gate B, noise-relative** (REAL_REF.md section 5, `truth_gate.py`'s arithmetic): KL(`truth-fp32` || r4dx) per group english / thai / code / ALL, mean KL <= 1.5 x N + 0.005 and
@@ -37,7 +37,7 @@ Build first: `tools\with_lock.ps1 -Name build -Run "cmake --build --preset win-h
 * Plumbing mode for the tiny container (vocab 4096, cannot be served through the tokenizer): `-Tokens <tokens.json> -RefDir <reference dump dir>` runs that tokens file instead of `-Segments` and evaluates gate A against that dump only.
 
 Unit test (CPU, synthetic + the real self-test when `E:\models\r4dx\q4moe\ref` exists):
-`D:\venvs\r4dx-qwen4-ref\Scripts\python.exe -m pytest tests\reference\test_q4moe_gate.py -q`
+`D:\venvs\r4dx-rocm10\Scripts\python.exe -m pytest tests\reference\test_q4moe_gate.py -q`
 
 ## smoke.ps1
 

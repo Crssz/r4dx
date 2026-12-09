@@ -1,6 +1,6 @@
 """tools/quant2/qwen35moe/corpus_q35.py -- the qwen3_5_moe (Ornith-1.5-122B) calibration corpus (docs/qwen35moe-plan.md M4).
 
-    D:\\venvs\\r4dx-qwen4-ref\\Scripts\\python.exe tools\\quant2\\qwen35moe\\corpus_q35.py build [--out ...]
+    D:\\venvs\\r4dx-rocm10\\Scripts\\python.exe tools\\quant2\\qwen35moe\\corpus_q35.py build [--out ...]
     ... corpus_q35.py slice --src tokens_calib.json --tokens 100000 --out tokens_calib_100k.json
     ... corpus_q35.py random --tokens 20000 --vocab 4095 --out tiny_tokens.json      (tiny-model tests)
 

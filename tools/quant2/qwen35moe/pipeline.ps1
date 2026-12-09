@@ -1,4 +1,4 @@
-﻿# qwen3_5_moe (Ornith-1.5-122B) trellis pipeline: calibration corpus -> per-layer Hessians -> oracles at KB 3 and KB 4 ->
+# qwen3_5_moe (Ornith-1.5-122B) trellis pipeline: calibration corpus -> per-layer Hessians -> oracles at KB 3 and KB 4 ->
 # allocation under the per-card budget -> container (docs/qwen35moe-plan.md M4; the counterpart of
 # tools\quant2\qwen4moe\pipeline.ps1). Without -Run NOTHING executes: every stage prints the exact commands it would run, and
 # `-Stage budget` (also printed by every plan) gives the disk and GPU-time budget.
@@ -63,7 +63,7 @@ param(
   [string]$Tokens = '',
   [string]$KvCalib = '',
   [string]$Output = "$(if ($env:R4DX_MODELS_ROOT) { $env:R4DX_MODELS_ROOT } else { 'E:\models' })\r4dx\ornith-1.5-122b-trellis-mix.r4dx",
-  [string]$Python = 'D:\venvs\r4dx-qwen4-ref\Scripts\python.exe',
+  [string]$Python = 'D:\venvs\r4dx-rocm10\Scripts\python.exe',
   [string]$OraclePython = '',
   [string]$Exe = '',
   [string]$Device = '0',

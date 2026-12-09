@@ -15,8 +15,8 @@ pipeline.ps1          the driver              -Stage corpus|hessian|oracle|verif
 tiny_e2e.py           the chain on tiny-q4moe
 ```
 
-Paths are under `E:\models\r4dx\q4moe\` (`-Root`). Interpreters: `D:\venvs\r4dx-qwen4-ref` (corpus, Hessians, allocation) and
-`E:\models\r4dx\huihui\venv-rocm10` (oracle: `torch.linalg.cholesky_ex` on the GPU needs MAGMA, which torch 2.9.1 lacks).
+Paths are under `E:\models\r4dx\q4moe\` (`-Root`). Interpreters: `D:\venvs\r4dx-rocm10` (corpus, Hessians, allocation) and
+the same venv for the oracle (torch 2.15+rocm10.2 has MAGMA `cholesky_ex` on the GPU).
 
 ## Run it
 

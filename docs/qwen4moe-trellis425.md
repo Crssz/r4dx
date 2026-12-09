@@ -94,7 +94,55 @@ reaches 4.25, which puts about a quarter of the counted weights at K5.
 GPTQ / GSQ int4 g128 asym (exactly 4.25 bpw with scales; the gsq branch's `gsq.py` w4). It needs a g128 grouped w4a16 expert
 path and gives worse quality per byte than trellis.
 
-## 4. Status
+## 4. What other people's quants raise (2026-12-09 survey)
+
+I read the per-tensor types from remote GGUF headers by HTTP range request, and the per-tensor trellis K from EXL3
+`quantization_config.json`. The scripts are in the session scratchpad (qscan\gguf_scan.py, analyze.py, exl3.py).
+
+| Build | Experts gate / up | Experts down | Dense (GDN, QSA q/o, shared, HC) | lm_head | bf16 kept |
+|---|---|---|---|---|---|
+| unsloth UD-Q4_K_XL (5.52 avg) | Q4_K L0-23, **Q5_K L24-39** | Q5_K L0-15, **Q6_K L16-39** | Q8_0 | Q6_K | indexer, PLE |
+| unsloth UD-IQ4_XS (4.56) | IQ4_XS | **Q4_K** (one step up) | Q8_0 (GDN qkv/z Q5_K, hc_up Q6_K) | Q6_K | indexer, PLE |
+| unsloth UD-Q3_K_XL (4.31) | IQ3_S L0-23, **IQ4_XS L24-39** | **Q4_K** | Q8_0 | Q6_K | indexer, PLE |
+| bartowski Q4_K_M (5.13, llama.cpp rules) | gate Q4_K; up **Q6_K L0-9** | Q4_K, **Q6_K L0-3, 7, 31, 35**, Q8 L39 | Q8_0 | Q8_0 | indexer |
+| bartowski IQ4_XS (4.56) | IQ4_XS | IQ4_XS | Q8_0 | Q8_0 | indexer |
+| ISTA GSQ-RCO IQ3_S (3.52, searched on KL) | **lowest in L0-4** (IQ1_M-IQ2_S), IQ3_S mid/late, dips L8-13, L18, L22, L37 | 3.42 avg (> gate/up 3.22), nearly flat | GDN qkv/z Q4-Q6 and out Q4-Q8: **higher in L9-25**; attn q/o Q5-Q8 in L11-23 | Q6_K | **attn k/v, beta/alpha, HC out**, indexer, PLE |
+| turboderp EXL3 4.17 (h5) | K4 uniform | K4 uniform | **K8** (shared, GDN, QSA, indexer) | K5 | router, norms |
+| turboderp EXL3 3.65 (h5) | K3 uniform | K3 uniform | K7 | K5 | |
+| heni86 EXL3 4.08 (h6) | K4 uniform | K4 uniform | K6 | K6 | |
+| Mia EXL3 24GB (4.00 routed) | K4 uniform | K4 uniform | K8 (incl. HC, lm_head) | K8 | vision, routers |
+
+Mia's series on 128k held-out assistant tokens vs bf16: routed 4.00 bpw, KL 0.0156 / top-1 96.5%; 3.5 bpw 0.0199; 3.0
+bpw 0.0274. That gives a calibrated reference point for our gate.
+
+The builders agree on four points:
+1. **Every builder keeps the dense part at 6-8 bits.** GDN, QSA q/o, shared expert, HC, indexer: ~2.3 B params, ~7% of the
+   bytes. Only ISTA's search takes any dense tensor down to 4-5 bits, and only at 2.8-3.5 bpw overall.
+2. **Experts down_proj gets the first promotion.** Unsloth gives down one step more than gate/up at every size; ISTA's KL
+   search gives down +0.2 bpw; bartowski bumps down in scattered layers.
+3. **Experts gate/up in the early layers are cheapest to cut.** ISTA's search puts L0-4 lowest; unsloth promotes gate/up
+   only in L24-39. Bartowski's opposite rule (up Q6 in L0-9) is the generic llama.cpp heuristic, not a measurement.
+4. **lm_head stays at 5-8 bits.** attn k/v and the GDN beta/alpha stay in bf16 (ISTA) or 8-bit (the others).
+
+### Consequence for our 4.25 bpw allocation
+
+- With ISTA counting (all linears + head) and the dense part at 8 bits, 4.25 bpw leaves only ~3.98 bpw for the experts, so
+  no expert ever reaches K5. Mia and turboderp count the **routed-expert** bpw instead. **Use that: 4.25 = routed-expert
+  average**, with the dense part fixed at 8-bit.
+  - Dense goes on the existing w8a16 path. Trellis K8 on dense is an option, but it brings no gain over w8a16.
+  - lm_head at K6 or w8a16.
+  - attn k/v, beta/alpha, indexer stay bf16.
+- Experts: floor K4, plus +0.25 bpw of K5 promotions. Down is 1/3 of the expert weights, so K5 on down in 30 of 40 layers
+  gives exactly 4.25. The prior from the survey: down first, mid and late layers first, gate/up of L0-4 never promoted.
+- The Hessian-proxy allocator (alloc_q4.py, output-referred probe loss per byte) makes the actual choice. The survey prior
+  is the sanity check: if the allocator disagrees strongly, for example by promoting gate/up in L0-4, inspect it before
+  converting. The allocator may also choose a split that is not one K per class, for example K5 gate/up in late layers
+  instead of some down.
+- Size: experts 32.2 B x 4.25 = 17.1 GB + dense 8-bit ~2.3 GB + head ~0.5 GB -> ~20 GB GPU. TP1 still fits.
+- Gate (replaces section 2's proposal): KL vs bf16 below Mia's 4.00 bpw number on a comparable mixed set, so <= 0.0156
+  (target ~0.012), top-1 >= 96.5%.
+
+## 5. Status
 
 - 2026-12-09: all old Qwen4 model files deleted. The download of the abliterated bf16 checkpoint has started
   (`E:\models\r4dx\q4moe\abl_download.log`).

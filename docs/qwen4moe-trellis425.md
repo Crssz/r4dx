@@ -306,6 +306,17 @@ Decode speed, 1k-token answer, think on:
 | TP1 | 90 tok/s | 156 tok/s (84% acceptance) |
 | TP2 | 137 tok/s | 222 tok/s (86% acceptance) |
 
+Prefill (`tools\qwen4moe\prefill35.ps1`, cold, one process per run, then a 64-token decode):
+
+| Prompt | TP1 TTFT / tok/s | TP2 TTFT / tok/s | Decode TP1 / TP2 |
+|---|---|---|---|
+| 2k | 0.45 s / 4,573 | 0.49 s / 4,208 | 90 / 114 |
+| 8k | 1.30 s / 6,334 | 1.40 s / 5,891 | 88 / 136 |
+| 32k | 4.44 s / 7,385 | 5.36 s / 6,121 | 89 / 136 |
+| 128k | 17.9 s / 7,319 | 22.7 s / 5,787 | 88 / 132 |
+
+TP1 prefill is faster than TP2 at every length, because the TP2 all-reduce goes through host memory with no P2P. TP2 wins on decode.
+
 The desktop launchers `run-r4dx-server.ps1` (TP2 + MTP2) and `run-r4dx-server-batch8.ps1` point at this container. Both were started and answered a chat request.
 
 Still open:

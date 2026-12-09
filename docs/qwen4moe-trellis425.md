@@ -225,3 +225,19 @@ Venv: `D:\venvs\r4dx-rocm10`, torch 2.15.0+rocm10.2.0. MAGMA cholesky works on b
 
 - 2026-12-09: all old Qwen4 model files deleted. The download of the abliterated bf16 checkpoint has started
   (`E:\models\r4dx\q4moe\abl_download.log`).
+- 2026-12-09 (run in `E:\models\r4dx\q4abl\`):
+  - n-gram sidecar `D:\models\r4dx\qwen4-35b-a3b-abl.r4dx-ngram`, 160M rows.
+  - `capture35.py` runs rank 0 on GPU 0 (`R4DX_ALLOW_GPU0=1`) and rank 1 on GPU 1, over 423k calib tokens.
+    - SDPA is forced to the math backend: the torch 2.15 flash kernels have no gfx1201 image.
+    - ~50 s per layer per rank.
+    - The fallback Hessian is used for 10-17 of 256 experts per layer (gate_up).
+  - `merge35.py` merges the ranks on the CPU.
+  - `oracle_queue.py` runs one worker per GPU, ~6.5 min per (layer, K).
+  - `alloc35.py` builds the 4.5 average-K mix.
+- Runtime and converter changes, tested on a 1-layer prefix:
+  - **Kernels.** KB5 in the grouped trellis kernels. Trellis experts at hidden 2048 run through `RunMoeExpertsTrellis` (the M-row kernels) for every row count, at TP1 and on a TP2 rank.
+    - Bit-identical to the host-routed trellis MoE.
+    - Prefill vs decode: KL 3.7e-4, top-1 100%.
+  - **Converter.** An experts-only trellis manifest is accepted; the projections follow `--layouts mxfp8`.
+  - **Loader.** A trellis body falls back to MXFP8 for the projections.
+- Gate script: `tools\qwen4moe\gate35.ps1`. It compares against the bf16 goldens fused into the capture (`cap\golden`).

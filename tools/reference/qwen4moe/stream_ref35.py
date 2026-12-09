@@ -1,4 +1,4 @@
-"""tools/reference/qwen4moe/stream_ref35.py  (docs/qwen4moe-gsq-rco.md, G0)
+﻿"""tools/reference/qwen4moe/stream_ref35.py  (docs/qwen4moe-gsq-rco.md, G0)
 
 Layer-major bf16 reference of Qwen4-35B-A3B (the OpenUncensored bf16 checkpoint), built from HF transformers 5.26's own
 qwen4_moe modules. Its outputs are the golden logprobs and the calibration statistics of the GSQ+RCO track.
@@ -220,7 +220,7 @@ class Ref:
         ids_np = input_ids.reshape(-1).cpu().numpy()
         gids, _ = self.ngram_hash.ngram_ids(ids_np)
         rows = self.ngram.rows(gids)  # [T, heads, head_dim] bf16
-        return rows.flatten(-2).unsqueeze(0).to(self.device, torch.bfloat16)
+        return rows.flatten(-2).unsqueeze(0).to(self.device, DT)
 
     def experts_forward(self, experts):
         ref = self
@@ -253,7 +253,7 @@ class Ref:
         from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextDecoderLayer
 
         old = torch.get_default_dtype()
-        torch.set_default_dtype(torch.bfloat16)
+        torch.set_default_dtype(DT)
         try:
             with torch.device("meta"):
                 layer = Qwen4MoeTextDecoderLayer(self.tc, i)
@@ -300,7 +300,7 @@ class Ref:
     def run_segment_layer(self, layer: nn.Module, ids: list[int], resid_cpu: torch.Tensor) -> torch.Tensor:
         from transformers.masking_utils import create_compression_mask
 
-        x = resid_cpu.to(self.device).unsqueeze(0)  # [1, T, hc*hidden]
+        x = resid_cpu.to(self.device, DT).unsqueeze(0)  # [1, T, hc*hidden]
         T = x.shape[1]
         emb_like = x[..., : self.hidden]
         pos = torch.arange(T, device=self.device).view(1, 1, -1).expand(3, 1, -1)
@@ -308,7 +308,7 @@ class Ref:
         cmask = create_compression_mask(config=self.tc, inputs_embeds=emb_like, attention_mask=None, cache=None)
         ple_ids = torch.tensor([ids], dtype=torch.long, device=self.device)
         y = layer(x, position_embeddings=pe, attention_mask=cmask, conv_mask=None, cache=None, ple_input_ids=ple_ids)
-        return y[0].to("cpu", torch.bfloat16)
+        return y[0].to("cpu", DT)
 
 
 def save_H(H: dict, path: Path) -> dict:
@@ -327,6 +327,10 @@ def save_H(H: dict, path: Path) -> dict:
     stats["experts_median_rows"] = int(H["n_gu"].median())
     stats["experts_zero_rows"] = int((H["n_gu"] == 0).sum())
     return stats
+
+
+# R4DX_REF_DTYPE=fp32: the whole forward in fp32 (the noise-floor control of the bf16 goldens)
+DT = torch.float32 if os.environ.get("R4DX_REF_DTYPE", "bf16") == "fp32" else torch.bfloat16
 
 
 def write_logprobs(ref: Ref, seg: dict, hidden: torch.Tensor, head_w: torch.Tensor, gold: Path, run_meta: dict) -> dict:
@@ -349,7 +353,7 @@ def write_logprobs(ref: Ref, seg: dict, hidden: torch.Tensor, head_w: torch.Tens
         raise RuntimeError(f"{bin_path}: {bin_path.stat().st_size} bytes, expected {expect}")
     from qwen4moe.ref import token_ids_sha256
 
-    meta = {"T": T, "V": V, "dtype": "float16", "rows": T - 1, "source": "reference", "torch_dtype": "bfloat16",
+    meta = {"T": T, "V": V, "dtype": "float16", "rows": T - 1, "source": "reference", "torch_dtype": str(DT).replace("torch.", ""),
             "sha256_of_token_ids_json": token_ids_sha256(ids), "segment": seg["name"], "group": seg.get("group"),
             "model_dir": str(ref.args.model_dir), "impl": "qwen4moe-35b-stream-hf526-sdpa",
             "logits_mode": "fp32", "logprob_clamp": LOGPROB_CLAMP,
@@ -452,7 +456,7 @@ def main(argv=None) -> int:
     from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextGatedResidual
 
     old = torch.get_default_dtype()
-    torch.set_default_dtype(torch.bfloat16)
+    torch.set_default_dtype(DT)
     with torch.device("meta"):
         mixer = Qwen4MoeTextGatedResidual(ref.tc, use_combine=False)
     torch.set_default_dtype(old)
@@ -463,7 +467,7 @@ def main(argv=None) -> int:
     n_head = 0
     run_meta = {"calib_tokens": n_cal, "transformers": __import__("transformers").__version__, "torch": torch.__version__}
     for k, s in enumerate(segs):
-        h = mixer(resid[k].to(device).unsqueeze(0))[0]
+        h = mixer(resid[k].to(device, DT).unsqueeze(0))[0]
         if s["kind"] in ("eval", "search"):
             gdir = out / ("golden" if s["kind"] == "eval" else "search")
             m = write_logprobs(ref, s, h, head_w, gdir, run_meta)

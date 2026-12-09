@@ -134,12 +134,14 @@ def later():
     gdir = R / "gate"
     if gdir.exists():
         for rep in sorted(gdir.glob("*/kl_*.json")):
+            if not rep.parent.name.startswith(args.container.stem):
+                continue  # baselines (e.g. the all-MXFP8 floor) are not this run's gate
             try:
                 d = json.loads(rep.read_text(encoding="utf-8"))
-                pooled = d.get("pooled") or d.get("summary") or {}
+                o = d.get("overall") or {}
+                kl, t1 = o.get("mean_kl"), o.get("top1_agreement_pct")
                 gate[f"{rep.parent.name}/{rep.stem}"] = {
-                    "kl": pooled.get("mean_kl", pooled.get("kl_mean")),
-                    "top1": pooled.get("top1", pooled.get("top1_agreement"))}
+                    "kl": None if kl is None else round(kl, 5), "top1": None if t1 is None else round(t1, 2)}
             except (OSError, ValueError):
                 gate[f"{rep.parent.name}/{rep.stem}"] = {}
     return {"alloc": alloc, "convert": conv, "gate": gate}
@@ -154,7 +156,9 @@ def status():
         eta += POST["convert"]
     if not lat["gate"]:
         eta += POST["gate"]
-    return {"now": time.time(), "capture": cap, "merge": mer, "oracle": orc, "later": lat, "eta_total_s": eta}
+    ref32 = [l for l in lines(R / "ref-fp32.log") if l.startswith("[stream35]")]
+    return {"now": time.time(), "capture": cap, "merge": mer, "oracle": orc, "later": lat, "eta_total_s": eta,
+            "pipeline": lines(R / "pipeline35.log")[-10:], "ref32": ref32[-1] if ref32 else None}
 
 
 PAGE = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Qwen4-35B trellis45 progress</title>
@@ -177,7 +181,7 @@ h2{font-size:14px;margin:0 0 10px;display:flex;justify-content:space-between}h2 
 </style></head><body><main>
 <h1>Qwen4-35B-A3B abliterated → trellis 4.5 bpw</h1><div class="sub" id="sub">loading…</div>
 <div class="top" id="kpis"></div>
-<section id="cap"></section><section id="mer"></section><section id="orc"></section><section id="post"></section>
+<section id="cap"></section><section id="mer"></section><section id="orc"></section><section id="post"></section><section id="pipe"></section>
 </main><script>
 const f=s=>{if(s==null)return"–";s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return h?`${h} h ${m} min`:m?`${m} min`:`${s} s`};
 const bar=(x,ok)=>`<div class="bar ${ok?'ok':''}"><i style="width:${(x*100).toFixed(1)}%"></i></div>`;
@@ -205,6 +209,10 @@ document.getElementById('post').innerHTML=`<h2>4 · Mix, convert, gates</h2>`+
 st(!!l.alloc,od&&!l.alloc,'4.5 bpw allocation',l.alloc?JSON.stringify(l.alloc):'~5 min after the search')+
 st(!!l.convert&&l.convert.idle_s>120,!!l.convert&&l.convert.idle_s<=120,'convert → qwen4-35b-a3b-abl-trellis45.r4dx',l.convert?`${l.convert.gib} GiB`:'~25 min')+
 st(g.length>0,false,'gates: KL ≤ 0.012, top-1 ≥ 97 %, raw KL < 0.042, refusal probe, TP1/TP2, bench',g.length?g.map(([k,v])=>`${k}: KL ${v.kl??'?'} top-1 ${v.top1??'?'}`).join(' · '):'~45 min');
+const esc=s=>s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+document.getElementById('pipe').innerHTML=`<h2>Background pipeline <small>pipeline35.log</small></h2>`+
+`<div class="lbl">fp32 reference (noise check): ${d.ref32?esc(d.ref32):'not started'}</div>`+
+`<pre style="font:12px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;margin:8px 0 0;color:var(--mute)">${esc((d.pipeline||[]).join('\n'))||'not started'}</pre>`;
 }tick();setInterval(tick,5000);
 </script></body></html>"""
 

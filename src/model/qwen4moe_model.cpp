@@ -794,6 +794,18 @@ Qwen4MoeModel::~Qwen4MoeModel() {
   }
   ReportDecodeProfile();
   ReportPrefillProfile();
+  if (dflash_stats_.rounds > 0) {
+    const char* e = std::getenv("R4DX_Q4_DFLASH_STATS");
+    if (e != nullptr && e[0] == '1') {
+      std::fprintf(stderr, "[r4dx::model::Qwen4MoeModel] %s\n", DflashStatsLine().c_str());
+      for (int t = 1; t < 16; ++t) {
+        if (dflash_stats_.win_rounds[t] == 0) continue;
+        std::fprintf(stderr, "[r4dx::model::Qwen4MoeModel] dflash verify window %d rows: %lld rounds, %.2f ms each\n", t,
+                     static_cast<long long>(dflash_stats_.win_rounds[t]),
+                     dflash_stats_.win_verify_ms[t] / static_cast<double>(dflash_stats_.win_rounds[t]));
+      }
+    }
+  }
 }
 
 void Qwen4MoeModel::ReportPrefillProfile() noexcept {
@@ -2001,6 +2013,10 @@ std::vector<int32_t> Qwen4MoeModel::DecodeStepDflashImpl(int32_t token_id, int64
   st.verify_ms += verify_ms;
   st.inject_ms += inject_ms;
   st.commit_ms += commit_ms;
+  if (T < 16) {
+    ++st.win_rounds[T];
+    st.win_verify_ms[T] += verify_ms;
+  }
   return result;
 }
 

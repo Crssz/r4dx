@@ -313,6 +313,9 @@ class Qwen4MoeModel {
   struct DflashStats {
     int64_t rounds = 0, tokens = 0, drafted = 0, accepted = 0;
     double total_ms = 0, draft_ms = 0, verify_ms = 0, inject_ms = 0, commit_ms = 0;
+    // Per verify-window size T (rows = 1 + drafts): rounds and summed verify ms (R4DX_Q4_DFLASH_STATS=1 prints them).
+    int64_t win_rounds[16] = {};
+    double win_verify_ms[16] = {};
   };
   const DflashStats& GetDflashStats() const { return dflash_stats_; }
   std::string DflashStatsLine() const;

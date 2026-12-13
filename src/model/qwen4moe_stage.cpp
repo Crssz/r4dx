@@ -258,11 +258,13 @@ struct LayerRt {
   struct VerifyGraphSlot {
     hipGraphExec_t exec = nullptr;
     uint32_t fuse_mask = 0;
+    const uint16_t* tap_dest_dev = nullptr;
   };
   static constexpr int kMaxVerifyGraphT = 8;
   hipGraphExec_t decode_graph_exec = nullptr;
   hipGraphExec_t moe_graph_exec = nullptr;
   uint32_t graph_fuse_mask = 0;  // qwen4moe::FuseMask() the two graphs were captured under
+  const uint16_t* graph_tap_dest_dev = nullptr;
   VerifyGraphSlot verify_decode_exec[kMaxVerifyGraphT + 1][2] = {};
   VerifyGraphSlot verify_moe_exec[kMaxVerifyGraphT + 1][2] = {};
 
@@ -1606,6 +1608,8 @@ void Qwen4MoeStage::LoadEmbedding(const uint16_t* host_rows, int64_t rows) {
     void* dp = nullptr;
     if (hipHostGetDevicePointer(&dp, const_cast<uint16_t*>(host_rows), 0) == hipSuccess && dp != nullptr) {
       src_dev = reinterpret_cast<const uint16_t*>(dp);
+    } else {
+      static_cast<void>(hipGetLastError());
     }
   }
   if (src_dev == nullptr) {
@@ -2545,7 +2549,7 @@ void Qwen4MoeStage::Impl::RunLayersOverlap(const Qwen4MoeChunk& c, bool bounded,
       submit.EndUnit(s);
       PfMark("submit");
     }
-    const int tap = tap_dest != nullptr ? TapIndex(L.index) : -1;
+    const int tap = (tap_dest != nullptr || tap_dest_dev != nullptr) ? TapIndex(L.index) : -1;
     if (tap >= 0 || L.ple) {  // both read every row of the residual: finish both halves first
       finish(0);
       finish(1);
@@ -2666,8 +2670,9 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
   }
 
   const bool inline_tap_dev = (m.tap_dest_dev != nullptr && m.tap_mode == Qwen4MoeTapMode::kAttn &&
-                               !c.is_prefill && c.tap_row_lo == 0 && c.only_layer < 0 && m.has_qsa &&
-                               T <= m.tap_ring);
+                               !c.is_prefill && c.batch == nullptr && c.tap_row_lo == 0 && c.only_layer < 0 &&
+                               m.has_qsa && T <= m.tap_ring);
+  const uint16_t* const active_tap_dev = inline_tap_dev ? m.tap_dest_dev : nullptr;
   const uint32_t fuse_mask = qwen4moe::FuseMask() | (inline_tap_dev ? (1u << 30) : 0u);
   bool synced_for_inval = false;
   auto destroy_exec = [&](hipGraphExec_t& e) {
@@ -2682,16 +2687,20 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
   };
   for (auto& lp : m.layers) {
     LayerRt& L = *lp;
-    if (L.graph_fuse_mask != fuse_mask) {
+    if (L.graph_fuse_mask != fuse_mask || L.graph_tap_dest_dev != active_tap_dev) {
       destroy_exec(L.decode_graph_exec);
       destroy_exec(L.moe_graph_exec);
       for (int vt = 0; vt <= LayerRt::kMaxVerifyGraphT; ++vt) {
         for (int vp = 0; vp < 2; ++vp) {
-          if (L.verify_decode_exec[vt][vp].fuse_mask != fuse_mask) destroy_exec(L.verify_decode_exec[vt][vp].exec);
+          if (L.verify_decode_exec[vt][vp].fuse_mask != fuse_mask ||
+              L.verify_decode_exec[vt][vp].tap_dest_dev != active_tap_dev) {
+            destroy_exec(L.verify_decode_exec[vt][vp].exec);
+          }
           if (L.verify_moe_exec[vt][vp].fuse_mask != fuse_mask) destroy_exec(L.verify_moe_exec[vt][vp].exec);
         }
       }
       L.graph_fuse_mask = fuse_mask;
+      L.graph_tap_dest_dev = active_tap_dev;
     }
   }
 
@@ -2728,7 +2737,8 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
       m.PfMark("submit");
     }
     m.CapBf16(L.index, "residual_in", m.h.data(), T, m.wide, c.first_pos);
-    if (!inline_tap_dev && (m.tap_dest != nullptr || m.tap_dest_dev != nullptr) && c.only_layer < 0) {
+    if ((!inline_tap_dev || L.ple) && (m.tap_dest != nullptr || m.tap_dest_dev != nullptr) && c.only_layer < 0 &&
+        c.batch == nullptr) {
       if (const int tap = m.TapIndex(L.index); tap >= 0) m.Tap(L, tap, c);
     }
 
@@ -2745,6 +2755,8 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
           r4dx_copy_bf16(reinterpret_cast<int64_t>(dp), reinterpret_cast<int64_t>(m.ple_emb.data()),
                          T * m.cfg.ple_embed_dim, reinterpret_cast<int64_t>(s));
           copied_ple = true;
+        } else {
+          static_cast<void>(hipGetLastError());
         }
       }
       if (!copied_ple) {
@@ -2802,7 +2814,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
           } else {
             GL.hc_attn->Prep(s, m.arena, m.h.data(), T, m.x.data(), m.inj.data());
           }
-          if (inline_tap_dev) {
+          if (inline_tap_dev && !GL.ple) {
             if (const int tap = m.TapIndex(GL.index); tap >= 0) {
               uint16_t* base = m.tap_dest_dev + static_cast<int64_t>(m.tap_slots[static_cast<size_t>(tap)]) * m.tap_ring * m.hidden;
               qwen4moe::Check(kCtx,
@@ -2838,7 +2850,10 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
       if (gexec == nullptr && can_cap_here) {
         if (CaptureDecodeGraph(s, &gexec, record_gdn_run)) {
           just_captured = true;
-          if (vslot != nullptr) vslot->fuse_mask = fuse_mask;
+          if (vslot != nullptr) {
+            vslot->fuse_mask = fuse_mask;
+            vslot->tap_dest_dev = active_tap_dev;
+          }
         }
       }
       if (gexec != nullptr) {
@@ -2871,7 +2886,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
     } else {
       L.hc_attn->Prep(s, m.arena, m.h.data(), T, m.x.data(), m.inj.data());
     }
-    if (inline_tap_dev) {
+    if (inline_tap_dev && !L.ple) {
       if (const int tap = m.TapIndex(L.index); tap >= 0) {
         uint16_t* base = m.tap_dest_dev + static_cast<int64_t>(m.tap_slots[static_cast<size_t>(tap)]) * m.tap_ring * m.hidden;
         qwen4moe::Check(kCtx,

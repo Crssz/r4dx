@@ -331,8 +331,10 @@ DflashDraft DflashDraft::Load(const DflashDraftOptions& opts) {
   d.iv_dev_ = core::DeviceBuffer<uint16_t>(R * static_cast<size_t>(heads_kv * head_dim));
   const unsigned int kMappedFlags = hipHostMallocPortable | hipHostMallocMapped;
   auto map_ptr = [](void* host) -> void* {
+    if (host == nullptr) return nullptr;
     void* dp = nullptr;
-    if (host != nullptr && hipHostGetDevicePointer(&dp, host, 0) == hipSuccess) return dp;
+    if (hipHostGetDevicePointer(&dp, host, 0) == hipSuccess) return dp;
+    static_cast<void>(hipGetLastError());
     return nullptr;
   };
   d.ipos_dev_ = core::DeviceBuffer<int32_t>(R);
@@ -664,35 +666,17 @@ DflashDraftResult DflashDraft::DraftRound(core::Stream& stream, core::Arena& are
     trace->x_post_ffn.assign(static_cast<size_t>(cfg_.block_count), {});
   }
 
-  auto run_body = [&](bool use_dev_meta) {
+  // Capture ONLY the DflashDraft-owned layers + output_norm + selector_hidden_ in a HIP graph;
+  // caller-supplied `lm_head` (and topk) stay outside the graph so arbitrary/temporary lambdas or
+  // swapped heads are never frozen into a cached graph. `selector_hidden_` reads `xf_` and writes
+  // `stage + sel_off_gate_`, completely disjoint from `lm_head` / `topk` outputs.
+  uint8_t* stage = sel_stage_dev_.data();
+  auto run_draft_layers = [&](bool use_dev_meta) {
     for (int64_t il = 0; il < cfg_.block_count; ++il) ForwardLayer(stream, arena, il, trace, use_dev_meta);
 
     r4dx_rmsnorm_plain_bf16(reinterpret_cast<int64_t>(x_.data()),
                             reinterpret_cast<int64_t>(output_norm_.data()),
                             reinterpret_cast<int64_t>(xf_.data()), B, hidden, eps, 0, s);
-    // The SAME x_final feeds both the lm_head (via the target's own head) and the selector gate.
-    lm_head(stream, arena, xf_.data(), logits_dev_.data(), B);
-
-    uint8_t* stage = sel_stage_dev_.data();
-    if (topk == 16) {
-      r4dx_topk16_f32(reinterpret_cast<int64_t>(logits_dev_.data()),
-                      reinterpret_cast<int64_t>(stage + sel_off_cand_),
-                      reinterpret_cast<int64_t>(stage + sel_off_unary_), static_cast<int>(B),
-                      lm_head_vocab_, s);
-    } else {
-      // Top-32: ranks 1..32 of the exact sorted top-64 (same total order as r4dx_topk16_f32, so the TP merge below and
-      // the walk see exactly what a top-32 kernel would give). The logsumexp output is a by-product, unused.
-      r4dx_topk_lse_f32_ws(reinterpret_cast<int64_t>(logits_dev_.data()),
-                           reinterpret_cast<int64_t>(top64_ids_dev_.data()),
-                           reinterpret_cast<int64_t>(top64_vals_dev_.data()),
-                           reinterpret_cast<int64_t>(top64_lse_dev_.data()), static_cast<int>(B), lm_head_vocab_,
-                           /*inv_temperature=*/1.0f, s, reinterpret_cast<int64_t>(top64_ws_dev_.data()));
-      const size_t row = static_cast<size_t>(topk) * 4;
-      R4DX_HIP_CHECK(hipMemcpy2DAsync(stage + sel_off_cand_, row, top64_ids_dev_.data(), R4DX_TOPK_LSE_K * 4, row,
-                                      static_cast<size_t>(B), hipMemcpyDeviceToDevice, stream.get()));
-      R4DX_HIP_CHECK(hipMemcpy2DAsync(stage + sel_off_unary_, row, top64_vals_dev_.data(), R4DX_TOPK_LSE_K * 4, row,
-                                      static_cast<size_t>(B), hipMemcpyDeviceToDevice, stream.get()));
-    }
     ApplyLinear(stream, arena, selector_hidden_, xf_.data(),
                 reinterpret_cast<uint16_t*>(stage + sel_off_gate_), B);
   };
@@ -709,34 +693,75 @@ DflashDraftResult DflashDraft::DraftRound(core::Stream& stream, core::Arena& are
     }
     if (draft_graph_.exec == nullptr && draft_rounds_seen_ >= 1) {
       const void* base_before = arena.base();
-      hipGraph_t g = nullptr;
       if (hipStreamBeginCapture(stream.get(), hipStreamCaptureModeThreadLocal) == hipSuccess) {
-        run_body(/*use_dev_meta=*/true);
-        if (hipStreamEndCapture(stream.get(), &g) == hipSuccess && g != nullptr) {
+        struct CaptureGuard {
+          hipStream_t st;
+          bool capturing = true;
+          hipGraph_t graph = nullptr;
+          ~CaptureGuard() {
+            if (capturing) {
+              static_cast<void>(hipStreamEndCapture(st, &graph));
+              static_cast<void>(hipGetLastError());
+            }
+            if (graph != nullptr) static_cast<void>(hipGraphDestroy(graph));
+          }
+        } guard{stream.get()};
+        run_draft_layers(/*use_dev_meta=*/true);
+        guard.capturing = false;
+        if (hipStreamEndCapture(stream.get(), &guard.graph) == hipSuccess && guard.graph != nullptr) {
           if (arena.base() == base_before) {
             hipGraphExec_t exec = nullptr;
-            if (hipGraphInstantiate(&exec, g, nullptr, nullptr, 0) == hipSuccess) {
+            if (hipGraphInstantiate(&exec, guard.graph, nullptr, nullptr, 0) == hipSuccess) {
               draft_graph_.exec = exec;
               draft_graph_arena_base_ = base_before;
+            } else {
+              static_cast<void>(hipGetLastError());
             }
           }
-          static_cast<void>(hipGraphDestroy(g));
+        } else {
+          static_cast<void>(hipGetLastError());
         }
+      } else {
+        static_cast<void>(hipGetLastError());
       }
       if (draft_graph_.exec != nullptr) {
         R4DX_HIP_CHECK(hipGraphLaunch(draft_graph_.exec, stream.get()));
       } else {
         arena.Reset();
-        run_body(/*use_dev_meta=*/true);
+        run_draft_layers(/*use_dev_meta=*/true);
       }
     } else if (draft_graph_.exec != nullptr) {
       R4DX_HIP_CHECK(hipGraphLaunch(draft_graph_.exec, stream.get()));
     } else {
-      run_body(/*use_dev_meta=*/true);
+      run_draft_layers(/*use_dev_meta=*/true);
     }
+    arena.Reset();
     ++draft_rounds_seen_;
   } else {
-    run_body(/*use_dev_meta=*/false);
+    run_draft_layers(/*use_dev_meta=*/false);
+  }
+
+  // The SAME x_final feeds both the lm_head (via the target's own head) and the selector gate.
+  lm_head(stream, arena, xf_.data(), logits_dev_.data(), B);
+
+  if (topk == 16) {
+    r4dx_topk16_f32(reinterpret_cast<int64_t>(logits_dev_.data()),
+                    reinterpret_cast<int64_t>(stage + sel_off_cand_),
+                    reinterpret_cast<int64_t>(stage + sel_off_unary_), static_cast<int>(B),
+                    lm_head_vocab_, s);
+  } else {
+    // Top-32: ranks 1..32 of the exact sorted top-64 (same total order as r4dx_topk16_f32, so the TP merge below and
+    // the walk see exactly what a top-32 kernel would give). The logsumexp output is a by-product, unused.
+    r4dx_topk_lse_f32_ws(reinterpret_cast<int64_t>(logits_dev_.data()),
+                         reinterpret_cast<int64_t>(top64_ids_dev_.data()),
+                         reinterpret_cast<int64_t>(top64_vals_dev_.data()),
+                         reinterpret_cast<int64_t>(top64_lse_dev_.data()), static_cast<int>(B), lm_head_vocab_,
+                         /*inv_temperature=*/1.0f, s, reinterpret_cast<int64_t>(top64_ws_dev_.data()));
+    const size_t row = static_cast<size_t>(topk) * 4;
+    R4DX_HIP_CHECK(hipMemcpy2DAsync(stage + sel_off_cand_, row, top64_ids_dev_.data(), R4DX_TOPK_LSE_K * 4, row,
+                                    static_cast<size_t>(B), hipMemcpyDeviceToDevice, stream.get()));
+    R4DX_HIP_CHECK(hipMemcpy2DAsync(stage + sel_off_unary_, row, top64_vals_dev_.data(), R4DX_TOPK_LSE_K * 4, row,
+                                    static_cast<size_t>(B), hipMemcpyDeviceToDevice, stream.get()));
   }
 
   // THE one device->host copy of the round, followed by THE one synchronize.

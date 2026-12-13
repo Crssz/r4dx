@@ -695,7 +695,11 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     m.dflash_embed_host_ = core::PinnedBuffer<uint16_t>(static_cast<size_t>(dc->block_size * hidden), kMappedHostFlags);
     {
       void* dp = nullptr;
-      if (hipHostGetDevicePointer(&dp, m.dflash_embed_host_.data(), 0) == hipSuccess) m.dflash_embed_host_dev_ = dp;
+      if (hipHostGetDevicePointer(&dp, m.dflash_embed_host_.data(), 0) == hipSuccess) {
+        m.dflash_embed_host_dev_ = dp;
+      } else {
+        static_cast<void>(hipGetLastError());
+      }
     }
     m.dflash_stream_ = std::make_unique<core::Stream>();
     m.dflash_arena_.Reserve(size_t{128} << 20);
@@ -807,15 +811,15 @@ Qwen4MoeModel::~Qwen4MoeModel() {
   DrainNgram();  // reads in flight write into the pinned buffers below
   ngram_next_ = nullptr;
   DropNgramPrefetch();
-  if (dflash_stream_ && dflash_inject_pending_) {
+  SyncDflashInject();
+  if (!stages_.empty() && (dflash_tap_ev_ != nullptr || dflash_ || dflash_stream_)) {
     Qwen4MoeDeviceScope dev(stages_.back()->Device());
-    dflash_stream_->Synchronize();
-    dflash_inject_pending_ = false;
-  }
-  if (dflash_tap_ev_ != nullptr && !stages_.empty()) {
-    Qwen4MoeDeviceScope dev(stages_.back()->Device());
-    static_cast<void>(hipEventDestroy(dflash_tap_ev_));
-    dflash_tap_ev_ = nullptr;
+    if (dflash_tap_ev_ != nullptr) {
+      static_cast<void>(hipEventDestroy(dflash_tap_ev_));
+      dflash_tap_ev_ = nullptr;
+    }
+    dflash_.reset();
+    dflash_stream_.reset();
   }
   if (ngram_reader_ && pf_profile_ && ngram_reader_->hits() + ngram_reader_->misses() > 0) {
     const double n = static_cast<double>(ngram_reader_->hits() + ngram_reader_->misses());
@@ -1012,6 +1016,9 @@ void Qwen4MoeModel::RunChunk(const int32_t* tokens, int64_t rows, bool is_prefil
   if (pos_ + rows > opt_.max_ctx) {
     Fail("position " + std::to_string(pos_ + rows) + " exceeds max_ctx " + std::to_string(opt_.max_ctx));
   }
+  // If a previous DFlash round left an async InjectCaptured reading tap_dev_/tap_host_, wait before RunLayers writes taps.
+  // On the hot DecodeStepDflashImpl loop DraftRound already cleared dflash_inject_pending_, so this is a single branch.
+  SyncDflashInject();
   const auto t_start = Clock::now();
   const int64_t hidden = cfg_.hidden_size;
   PrepChunkHost(tokens, rows, iso == nullptr ? embed_rows_host_[0].data() : nullptr);
@@ -1248,6 +1255,7 @@ std::vector<float> Qwen4MoeModel::Prefill(const std::vector<int32_t>& token_ids)
 // the jobs run in chunk order, so every stage sees exactly the calls RunChunk would make, in the same order: the bytes are
 // RunChunk's. Chunk k uses embed_rows_host_[k & 1] / handoff_host_[k & 1]; chunk k + 2 reuses them only after job k ended.
 std::vector<float> Qwen4MoeModel::PrefillPipelined(const std::vector<int32_t>& token_ids) {
+  SyncDflashInject();
   struct JobResult {
     double stage_ms = 0, handoff_ms = 0, head_ms = 0, load_ms = 0;
     std::vector<float> logits;
@@ -1442,6 +1450,7 @@ std::vector<float> Qwen4MoeModel::PrefillPipelined(const std::vector<int32_t>& t
 // the end ships it over. A warm call (pos > 0) first ships the other direction, so the complement continues from the
 // decoded state.
 std::vector<float> Qwen4MoeModel::PrefillHybrid(const std::vector<int32_t>& token_ids) {
+  SyncDflashInject();
   if (hybrid_ == nullptr) Fail("PrefillHybrid: the model was loaded without hybrid_split");
   if (token_ids.empty()) Fail("PrefillHybrid: token_ids is empty");
   if (capture_active_ || mrope_active_ || !mrope_block_images_.empty() || MtpEnabled() || stages_.size() != 1) {
@@ -1832,8 +1841,18 @@ int64_t Qwen4MoeModel::DflashInjectedCount() const {
   return dflash_->InjectedCount();
 }
 
+void Qwen4MoeModel::SyncDflashInject() {
+  if (!dflash_inject_pending_) return;
+  if (dflash_stream_ && !stages_.empty()) {
+    Qwen4MoeDeviceScope dev(stages_.back()->Device());
+    dflash_stream_->Synchronize();
+  }
+  dflash_inject_pending_ = false;
+}
+
 void Qwen4MoeModel::SetDflashInjectionEnabled(bool enabled) {
   if (enabled && !dflash_) Fail("SetDflashInjectionEnabled(true): no drafter is loaded");
+  SyncDflashInject();
   dflash_injection_ = enabled;
   // No drafter feeding: the stages stop tapping too (a few small D2H copies per step a plain decode step can do without).
   if (dflash_) {
@@ -1859,10 +1878,7 @@ void Qwen4MoeModel::InjectCaptured(int64_t rows, int64_t start_pos, int64_t min_
   const int64_t hidden = cfg_.hidden_size;
   Qwen4MoeDeviceScope dev(stages_.back()->Device());
   core::Stream& s = *dflash_stream_;
-  if (dflash_inject_pending_) {
-    s.Synchronize();
-    dflash_inject_pending_ = false;
-  }
+  SyncDflashInject();
   if (tap_on_device_) {
     if (!stage_synced && dflash_tap_ev_ != nullptr) {
       R4DX_HIP_CHECK(hipEventRecord(dflash_tap_ev_, stages_.front()->Stream()));
@@ -2255,11 +2271,7 @@ void Qwen4MoeModel::Reset() {  DrainNgram();
   mrope_block_images_.clear();
   mrope_block_base_ = 0;
   if (dflash_) {
-    if (dflash_stream_ && dflash_inject_pending_) {
-      Qwen4MoeDeviceScope dev(stages_.back()->Device());
-      dflash_stream_->Synchronize();
-      dflash_inject_pending_ = false;
-    }
+    SyncDflashInject();
     dflash_->Reset();  // host-only counters: the ring's bytes are overwritten before they are read again
     dflash_->SetRopeDelta(0);
   }
@@ -2277,6 +2289,7 @@ void Qwen4MoeModel::SaveCheckpoint() {
   }
   DrainNgram();
   DropNgramPrefetch();
+  SyncDflashInject();
   for (auto& st : stages_) st->SaveCheckpoint();
   if (ngram_ids_) ckpt_ngram_ = ngram_ids_->Snapshot();
   ckpt_pos_ = pos_;
@@ -2291,6 +2304,7 @@ void Qwen4MoeModel::RestoreCheckpoint() {
   if (ckpt_pos_ < 0) throw std::runtime_error("Qwen4MoeModel::RestoreCheckpoint: no checkpoint since Load()/Reset()");
   DrainNgram();
   DropNgramPrefetch();
+  SyncDflashInject();
   for (auto& st : stages_) st->RestoreCheckpoint(ckpt_pos_);
   if (ngram_ids_) ngram_ids_->Restore(ckpt_ngram_);
   pos_ = ckpt_pos_;

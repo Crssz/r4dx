@@ -481,7 +481,8 @@ __global__ __launch_bounds__(kThreads) void DflashRingWriteKernel(
   uint16_t* kd = k_store + slot * kv_row;
   uint16_t* vd = v_store + slot * kv_row;
   if ((kv_row % 8 == 0) && (reinterpret_cast<uintptr_t>(ks) % 16 == 0) &&
-      (reinterpret_cast<uintptr_t>(kd) % 16 == 0)) {
+      (reinterpret_cast<uintptr_t>(vs) % 16 == 0) && (reinterpret_cast<uintptr_t>(kd) % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(vd) % 16 == 0)) {
     const uint4* __restrict__ ks4 = reinterpret_cast<const uint4*>(ks);
     const uint4* __restrict__ vs4 = reinterpret_cast<const uint4*>(vs);
     uint4* __restrict__ kd4 = reinterpret_cast<uint4*>(kd);

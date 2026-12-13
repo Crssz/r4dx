@@ -433,6 +433,8 @@ class Qwen4MoeModel {
   // Feeds the first `rows` tapped rows (positions start_pos ...) from the tap ring to the drafter. Rows below `min_pos` are skipped.
   void InjectCaptured(int64_t rows, int64_t start_pos, int64_t min_pos = 0, bool sync_after = true,
                       bool stage_synced = false);
+  // Synchronizes `*dflash_stream_` if an async DFlash2 feature injection is still in flight (prevents races on tap_dev_/k_store_).
+  void SyncDflashInject();
   std::vector<int32_t> DecodeStepMtpImpl(int32_t token_id, int64_t k, const kernels::SampleParams* params,
                                          std::mt19937_64* rng);
   std::vector<int32_t> DecodeStepDflashImpl(int32_t token_id, int64_t k, float p_min, int64_t n_min, int64_t* walk_len_out,

@@ -64,4 +64,21 @@ int q4x_mtp_fuse_add_bf16(const void* h_proj, const void* e_proj, void* out, int
 // mode 0 = elementwise mean over the streams, 1 = sum, 2 = stream 0 only (fp32 accumulate, one bf16 rounding). h, out: bf16.
 int q4x_hc_reduce_bf16(const void* h, void* out, int64_t rows, int hc, int hidden, int mode, void* stream);
 
+// Compute-queue position/rope fill for text chunks (no SDMA H2D copy): fills dst[0..rows) = first_pos + t
+// and dst[rows + 3*t + a] = first_pos + t for a in {0, 1, 2}.
+int q4x_fill_pos_rope_i32(int32_t* dst, int64_t first_pos, int64_t rows, void* stream);
+
+// Compute-queue single int32 store (replaces 4-byte H2D hipMemcpyAsync).
+int q4x_write_i32(int32_t* dst, int32_t val, void* stream);
+
+// On-device DFlash2 tap ring write: src [rows, hidden] -> ring_base[((base_pos + r) % ring_slots) * hidden].
+// base_pos = pos_dev ? pos_dev[0] : pos_override (when pos_dev != nullptr, graph-capturable).
+int q4x_tap_ring_write_bf16(const void* src, void* ring_base, const int32_t* pos_dev, int64_t pos_override,
+                            int64_t rows, int64_t ring_slots, int hidden, void* stream);
+
+// On-device DFlash2 tap ring gather: tap_dev [n_taps, ring_slots, hidden] -> feat_out [rows, n_taps * hidden]
+// for positions [start_pos, start_pos + rows).
+int q4x_tap_ring_gather_bf16(const void* tap_dev, void* feat_out, int64_t n_taps, int64_t ring_slots,
+                             int hidden, int64_t start_pos, int64_t rows, void* stream);
+
 }  // extern "C"

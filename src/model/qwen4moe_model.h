@@ -430,8 +430,9 @@ class Qwen4MoeModel {
   };
   void RunChunk(const int32_t* tokens, int64_t rows, bool is_prefill, const Qwen4MoeHeadRequest* head, HeadOut* out,
                 const IsolatedLayer* iso = nullptr, bool verify = false);
-  // Feeds the first `rows` tapped rows (positions start_pos ...) from the host ring to the drafter. Rows below `min_pos` are skipped.
-  void InjectCaptured(int64_t rows, int64_t start_pos, int64_t min_pos = 0);
+  // Feeds the first `rows` tapped rows (positions start_pos ...) from the tap ring to the drafter. Rows below `min_pos` are skipped.
+  void InjectCaptured(int64_t rows, int64_t start_pos, int64_t min_pos = 0, bool sync_after = true,
+                      bool stage_synced = false);
   std::vector<int32_t> DecodeStepMtpImpl(int32_t token_id, int64_t k, const kernels::SampleParams* params,
                                          std::mt19937_64* rng);
   std::vector<int32_t> DecodeStepDflashImpl(int32_t token_id, int64_t k, float p_min, int64_t n_min, int64_t* walk_len_out,
@@ -521,9 +522,15 @@ class Qwen4MoeModel {
   std::optional<DflashDraft> dflash_;
   std::unique_ptr<core::Stream> dflash_stream_;
   core::Arena dflash_arena_;
-  core::DeviceBuffer<uint16_t> dflash_feat_dev_;  // [64, feat_cols_] injection staging
-  core::PinnedBuffer<uint16_t> feat_stage_host_;  // [64, feat_cols_]
-  core::PinnedBuffer<uint16_t> tap_host_;         // [n_taps][tap_ring_][hidden]: the stages' tap rows by position % tap_ring_
+  core::DeviceBuffer<uint16_t> dflash_feat_dev_;   // [64, feat_cols_] injection staging
+  core::PinnedBuffer<uint16_t> feat_stage_host_;   // [64, feat_cols_]
+  core::PinnedBuffer<uint16_t> tap_host_;          // [n_taps][tap_ring_][hidden]: host tap ring (multi-stage / hybrid)
+  core::DeviceBuffer<uint16_t> tap_dev_;           // [n_taps][tap_ring_][hidden]: on-device tap ring (single-stage)
+  bool tap_on_device_ = false;
+  core::PinnedBuffer<uint16_t> dflash_embed_host_; // [block_size, hidden] mapped pinned staging for DraftRound embed
+  void* dflash_embed_host_dev_ = nullptr;
+  hipEvent_t dflash_tap_ev_ = nullptr;
+  bool dflash_inject_pending_ = false;
   int64_t feat_cols_ = 0, n_taps_ = 0, tap_ring_ = 0;
   int64_t dflash_k_ = 0;
   bool dflash_injection_ = true;

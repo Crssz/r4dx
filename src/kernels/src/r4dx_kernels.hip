@@ -1,4 +1,4 @@
-﻿// r4dx_kernels.hip -- every r4dx-owned device kernel (docs/architecture.md "Own kernels"),
+// r4dx_kernels.hip -- every r4dx-owned device kernel (docs/architecture.md "Own kernels"),
 // compiled as one hipcc translation unit (mirrors third_party/CMakeLists.txt's per-unit recipe
 // for r4d_core; see docs/build-windows.md). One row per workgroup for the row-reduction kernels
 // (rmsnorm and its fused residual form).
@@ -402,6 +402,100 @@ __global__ __launch_bounds__(kThreads) void SiluMulKernel(
     ApplyEpilogueRow(outr, epilogue,
                      static_cast<uint8_t*>(epilogue_out) + static_cast<size_t>(row) * intermediate * 2,
                      intermediate);
+  }
+}
+
+__global__ __launch_bounds__(kThreads) void SiluMulSplitKernel(
+    const __hip_bfloat16* __restrict__ gate, const __hip_bfloat16* __restrict__ up,
+    __hip_bfloat16* __restrict__ out, int64_t intermediate) {
+  const int64_t row = blockIdx.x;
+  const __hip_bfloat16* gr = gate + row * intermediate;
+  const __hip_bfloat16* ur = up + row * intermediate;
+  __hip_bfloat16* outr = out + row * intermediate;
+  const bool vec_ok = (intermediate % 8 == 0) &&
+                       (reinterpret_cast<uintptr_t>(gr) % 16 == 0) &&
+                       (reinterpret_cast<uintptr_t>(ur) % 16 == 0) &&
+                       (reinterpret_cast<uintptr_t>(outr) % 16 == 0);
+  if (vec_ok) {
+    const uint4* __restrict__ g4 = reinterpret_cast<const uint4*>(gr);
+    const uint4* __restrict__ u4 = reinterpret_cast<const uint4*>(ur);
+    uint4* __restrict__ out4 = reinterpret_cast<uint4*>(outr);
+    const int64_t n4 = intermediate >> 3;
+    for (int64_t i = threadIdx.x; i < n4; i += kThreads) {
+      const uint4 gc = g4[i];
+      const uint4 uc = u4[i];
+      const unsigned gdw[4] = {gc.x, gc.y, gc.z, gc.w};
+      const unsigned udw[4] = {uc.x, uc.y, uc.z, uc.w};
+      unsigned odw[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        __hip_bfloat16 glo, ghi, ulo, uhi;
+        UnpackBf16x2(gdw[j], &glo, &ghi);
+        UnpackBf16x2(udw[j], &ulo, &uhi);
+        const float gl = __bfloat162float(glo), gh = __bfloat162float(ghi);
+        const float ul = __bfloat162float(ulo), uh = __bfloat162float(uhi);
+        odw[j] = PackBf16x2(__float2bfloat16(gl * Sigmoid(gl) * ul),
+                             __float2bfloat16(gh * Sigmoid(gh) * uh));
+      }
+      out4[i] = make_uint4(odw[0], odw[1], odw[2], odw[3]);
+    }
+  } else {
+    for (int64_t i = threadIdx.x; i < intermediate; i += kThreads) {
+      float g = __bfloat162float(gr[i]);
+      float u = __bfloat162float(ur[i]);
+      outr[i] = __float2bfloat16(g * Sigmoid(g) * u);
+    }
+  }
+}
+
+__global__ __launch_bounds__(kThreads) void CopyBf16Kernel(
+    const uint16_t* __restrict__ src, uint16_t* __restrict__ dst, int64_t n) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * kThreads;
+  if ((n % 8 == 0) && (reinterpret_cast<uintptr_t>(src) % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(dst) % 16 == 0)) {
+    const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(src);
+    uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst);
+    const int64_t n4 = n >> 3;
+    for (int64_t i = idx; i < n4; i += stride) d4[i] = s4[i];
+  } else {
+    for (int64_t i = idx; i < n; i += stride) dst[i] = src[i];
+  }
+}
+
+__global__ __launch_bounds__(kThreads) void CopyI32Kernel(
+    const int32_t* __restrict__ src, int32_t* __restrict__ dst, int64_t n) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * kThreads;
+  for (int64_t i = idx; i < n; i += stride) dst[i] = src[i];
+}
+
+__global__ __launch_bounds__(kThreads) void DflashRingWriteKernel(
+    const uint16_t* __restrict__ ik, const uint16_t* __restrict__ iv,
+    uint16_t* __restrict__ k_store, uint16_t* __restrict__ v_store,
+    int64_t kv_row, int64_t start_pos, int64_t slots) {
+  const int64_t r = blockIdx.x;
+  const int64_t slot = (start_pos + r) % slots;
+  const uint16_t* ks = ik + r * kv_row;
+  const uint16_t* vs = iv + r * kv_row;
+  uint16_t* kd = k_store + slot * kv_row;
+  uint16_t* vd = v_store + slot * kv_row;
+  if ((kv_row % 8 == 0) && (reinterpret_cast<uintptr_t>(ks) % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(kd) % 16 == 0)) {
+    const uint4* __restrict__ ks4 = reinterpret_cast<const uint4*>(ks);
+    const uint4* __restrict__ vs4 = reinterpret_cast<const uint4*>(vs);
+    uint4* __restrict__ kd4 = reinterpret_cast<uint4*>(kd);
+    uint4* __restrict__ vd4 = reinterpret_cast<uint4*>(vd);
+    const int64_t n4 = kv_row >> 3;
+    for (int64_t i = threadIdx.x; i < n4; i += kThreads) {
+      kd4[i] = ks4[i];
+      vd4[i] = vs4[i];
+    }
+  } else {
+    for (int64_t i = threadIdx.x; i < kv_row; i += kThreads) {
+      kd[i] = ks[i];
+      vd[i] = vs[i];
+    }
   }
 }
 
@@ -1411,8 +1505,13 @@ __global__ __launch_bounds__(kAttnThreads) void DflashAttnKernel(
     const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ k_block,
     const __hip_bfloat16* __restrict__ v_block, const __hip_bfloat16* __restrict__ k_store,
     const __hip_bfloat16* __restrict__ v_store, __hip_bfloat16* __restrict__ out, int T,
-    int heads_q, int heads_kv, int head_dim, int n_injected, int store_begin, int window, int slots,
+    int heads_q, int heads_kv, int head_dim, int n_injected, int store_begin,
+    const int32_t* __restrict__ dev_meta, int window, int slots,
     float scale, int causal_block) {
+  if (dev_meta != nullptr) {
+    n_injected = dev_meta[0];
+    store_begin = dev_meta[1];
+  }
   const int t = blockIdx.x;
   const int kvh = blockIdx.y;
   // GQA ratios above 4 (Nanbeige4.3's drafter: 28/4 = 7) split a kv-head's q-heads over blockIdx.z in groups of at most
@@ -1821,6 +1920,35 @@ void r4dx_silu_mul_wide_bf16(int64_t gate_up, int64_t out, int64_t rows, int64_t
   R4DX_HIP_CHECK(hipGetLastError());
 }
 
+void r4dx_silu_mul_split_bf16(int64_t gate, int64_t up, int64_t out, int64_t rows,
+                              int64_t intermediate, int64_t stream) {
+  if (rows <= 0 || intermediate <= 0) return;
+  CountLaunches(1);
+  hipLaunchKernelGGL(SiluMulSplitKernel, dim3(static_cast<unsigned>(rows)), dim3(kThreads), 0,
+                     (hipStream_t)stream, (const __hip_bfloat16*)gate, (const __hip_bfloat16*)up,
+                     (__hip_bfloat16*)out, intermediate);
+  R4DX_HIP_CHECK(hipGetLastError());
+}
+
+void r4dx_copy_bf16(int64_t src, int64_t dst, int64_t n, int64_t stream) {
+  if (n <= 0) return;
+  CountLaunches(1);
+  const int64_t work = (n % 8 == 0) ? (n >> 3) : n;
+  const unsigned blocks = static_cast<unsigned>(std::min<int64_t>(256, (work + kThreads - 1) / kThreads));
+  hipLaunchKernelGGL(CopyBf16Kernel, dim3(blocks), dim3(kThreads), 0, (hipStream_t)stream,
+                     (const uint16_t*)src, (uint16_t*)dst, n);
+  R4DX_HIP_CHECK(hipGetLastError());
+}
+
+void r4dx_copy_i32(int64_t src, int64_t dst, int64_t n, int64_t stream) {
+  if (n <= 0) return;
+  CountLaunches(1);
+  const unsigned blocks = static_cast<unsigned>(std::min<int64_t>(64, (n + kThreads - 1) / kThreads));
+  hipLaunchKernelGGL(CopyI32Kernel, dim3(blocks), dim3(kThreads), 0, (hipStream_t)stream,
+                     (const int32_t*)src, (int32_t*)dst, n);
+  R4DX_HIP_CHECK(hipGetLastError());
+}
+
 void r4dx_silu_mul_hadamard_bf16(int64_t gate_up, int64_t out, int64_t rows, int64_t intermediate,
                                   int64_t in_row_stride, int64_t stream, int epilogue,
                                   int64_t epilogue_out, int64_t signs, int block) {
@@ -2148,7 +2276,57 @@ void r4dx_dflash_attn_causal_bf16(int64_t q, int64_t k_block, int64_t v_block, i
                      (const __hip_bfloat16*)k_block, (const __hip_bfloat16*)v_block,
                      (const __hip_bfloat16*)k_store, (const __hip_bfloat16*)v_store,
                      (__hip_bfloat16*)out, T, heads_q, heads_kv, head_dim, n_injected, store_begin,
-                     window, slots, scale, causal_block ? 1 : 0);
+                     static_cast<const int32_t*>(nullptr), window, slots, scale, causal_block ? 1 : 0);
+  R4DX_HIP_CHECK(hipGetLastError());
+}
+
+void r4dx_dflash_attn_causal_bf16_devmeta(int64_t q, int64_t k_block, int64_t v_block,
+                                           int64_t k_store, int64_t v_store, int64_t out, int T,
+                                           int heads_q, int heads_kv, int head_dim,
+                                           int64_t meta_dev, int window, int slots, float scale,
+                                           int causal_block, int64_t stream) {
+  if (T <= 0 || heads_kv <= 0) return;
+  if (T > kAttnMaxT) {
+    throw std::runtime_error("r4dx_dflash_attn_bf16: T must be <= 16 (the DFlash block size), got " +
+                              std::to_string(T));
+  }
+  if (head_dim <= 0 || head_dim > kAttnMaxHeadDim || (head_dim % 32) != 0) {
+    throw std::runtime_error(
+        "r4dx_dflash_attn_bf16: head_dim must be a positive multiple of 32 and <= 128, got " +
+        std::to_string(head_dim));
+  }
+  if (heads_q <= 0 || (heads_q % heads_kv) != 0 || (heads_q / heads_kv) > 4 * kAttnMaxRatio) {
+    throw std::runtime_error(
+        "r4dx_dflash_attn_bf16: heads_q must be a multiple of heads_kv with ratio <= 16, got " +
+        std::to_string(heads_q) + "/" + std::to_string(heads_kv));
+  }
+  const unsigned groups = static_cast<unsigned>((heads_q / heads_kv + kAttnMaxRatio - 1) / kAttnMaxRatio);
+  if (window <= 0 || window > kAttnMaxKeys - kAttnMaxT) {
+    throw std::runtime_error("r4dx_dflash_attn_bf16: window must be in [1, 2048], got " +
+                              std::to_string(window));
+  }
+  if (slots < window) {
+    throw std::runtime_error("r4dx_dflash_attn_bf16: slots must be >= window");
+  }
+  CountLaunches(1);
+  hipLaunchKernelGGL(DflashAttnKernel,
+                     dim3(static_cast<unsigned>(T), static_cast<unsigned>(heads_kv), groups),
+                     dim3(kAttnThreads), 0, (hipStream_t)stream, (const __hip_bfloat16*)q,
+                     (const __hip_bfloat16*)k_block, (const __hip_bfloat16*)v_block,
+                     (const __hip_bfloat16*)k_store, (const __hip_bfloat16*)v_store,
+                     (__hip_bfloat16*)out, T, heads_q, heads_kv, head_dim, 0, 0,
+                     (const int32_t*)meta_dev, window, slots, scale, causal_block ? 1 : 0);
+  R4DX_HIP_CHECK(hipGetLastError());
+}
+
+void r4dx_dflash_ring_write_bf16(int64_t ik, int64_t iv, int64_t k_store, int64_t v_store,
+                                 int64_t rows, int64_t kv_row, int64_t start_pos, int64_t slots,
+                                 int64_t stream) {
+  if (rows <= 0 || kv_row <= 0) return;
+  CountLaunches(1);
+  hipLaunchKernelGGL(DflashRingWriteKernel, dim3(static_cast<unsigned>(rows)), dim3(kThreads), 0,
+                     (hipStream_t)stream, (const uint16_t*)ik, (const uint16_t*)iv,
+                     (uint16_t*)k_store, (uint16_t*)v_store, kv_row, start_pos, slots);
   R4DX_HIP_CHECK(hipGetLastError());
 }
 

@@ -23,7 +23,9 @@
 #include "position_ids.h"  // src/vision: BuildMropePositionIds
 #include "r4dx/core/device_buffer.hpp"
 #include "r4dx/core/error.hpp"
+#include "r4dx/kernels/kernels.h"
 #include "r4dx/kernels/summary_sampler.hpp"
+#include "r4dx/model/qwen4moe/hc_kernels.h"
 
 namespace r4dx::model {
 
@@ -626,8 +628,9 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
 
   // ---- host buffers -----------------------------------------------------------------------------------------------
   const size_t R = static_cast<size_t>(m.chunk_rows_);
+  const unsigned int kMappedHostFlags = hipHostMallocPortable | hipHostMallocMapped;
   for (int b = 0; b < 2; ++b) {
-    m.embed_rows_host_[b] = core::PinnedBuffer<uint16_t>(R * static_cast<size_t>(cfg.hidden_size));
+    m.embed_rows_host_[b] = core::PinnedBuffer<uint16_t>(R * static_cast<size_t>(cfg.hidden_size), kMappedHostFlags);
     if (m.stages_.size() > 1) {
       m.handoff_host_[b] = core::PinnedBuffer<uint16_t>(R * static_cast<size_t>(cfg.hc_count * cfg.hidden_size));
     }
@@ -670,12 +673,30 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     m.tap_layers_ = taps;
     m.feat_cols_ = m.n_taps_ * hidden;
     m.tap_ring_ = dc->attention.sliding_window;
-    m.tap_host_ = core::PinnedBuffer<uint16_t>(static_cast<size_t>(m.n_taps_ * m.tap_ring_ * hidden));
-    m.feat_stage_host_ = core::PinnedBuffer<uint16_t>(static_cast<size_t>(64 * m.feat_cols_));
-    for (auto& st : m.stages_) {
-      if (st->HasTaps()) st->SetTapDest(m.tap_host_.data());
-    }
+    const bool allow_tap_dev = [] {
+      const char* e = std::getenv("R4DX_Q4_TAP_DEV");
+      return e == nullptr || *e == '\0' || std::string(e) != "0";
+    }();
+    m.tap_on_device_ = allow_tap_dev && m.stages_.size() == 1 && !m.comp_container_;
     Qwen4MoeDeviceScope dev(m.stages_.back()->Device());
+    if (m.tap_on_device_) {
+      m.tap_dev_ = core::DeviceBuffer<uint16_t>(static_cast<size_t>(m.n_taps_ * m.tap_ring_ * hidden));
+      R4DX_HIP_CHECK(hipEventCreateWithFlags(&m.dflash_tap_ev_, hipEventDisableTiming));
+      for (auto& st : m.stages_) {
+        if (st->HasTaps()) st->SetTapDestDev(m.tap_dev_.data());
+      }
+    } else {
+      m.tap_host_ = core::PinnedBuffer<uint16_t>(static_cast<size_t>(m.n_taps_ * m.tap_ring_ * hidden));
+      m.feat_stage_host_ = core::PinnedBuffer<uint16_t>(static_cast<size_t>(64 * m.feat_cols_));
+      for (auto& st : m.stages_) {
+        if (st->HasTaps()) st->SetTapDest(m.tap_host_.data());
+      }
+    }
+    m.dflash_embed_host_ = core::PinnedBuffer<uint16_t>(static_cast<size_t>(dc->block_size * hidden), kMappedHostFlags);
+    {
+      void* dp = nullptr;
+      if (hipHostGetDevicePointer(&dp, m.dflash_embed_host_.data(), 0) == hipSuccess) m.dflash_embed_host_dev_ = dp;
+    }
     m.dflash_stream_ = std::make_unique<core::Stream>();
     m.dflash_arena_.Reserve(size_t{128} << 20);
     m.dflash_feat_dev_ = core::DeviceBuffer<uint16_t>(static_cast<size_t>(64 * m.feat_cols_));
@@ -766,7 +787,7 @@ std::unique_ptr<Qwen4MoeModel> Qwen4MoeModel::Load(const Qwen4MoeModelOptions& o
     }
     for (int b = 0; b < 2; ++b) {
       m.ngram_ids_host_[b] = core::PinnedBuffer<int64_t>(R * qwen4moe::NgramIds::kHeads);
-      m.ngram_rows_host_[b] = core::PinnedBuffer<uint16_t>(R * static_cast<size_t>(cfg.ple_embed_dim));
+      m.ngram_rows_host_[b] = core::PinnedBuffer<uint16_t>(R * static_cast<size_t>(cfg.ple_embed_dim), kMappedHostFlags);
     }
     if (const char* e = std::getenv("R4DX_Q4_NGRAM_PREFETCH"); e != nullptr && std::string(e) == "0") {
       m.ngram_prefetch_on_ = false;
@@ -786,6 +807,16 @@ Qwen4MoeModel::~Qwen4MoeModel() {
   DrainNgram();  // reads in flight write into the pinned buffers below
   ngram_next_ = nullptr;
   DropNgramPrefetch();
+  if (dflash_stream_ && dflash_inject_pending_) {
+    Qwen4MoeDeviceScope dev(stages_.back()->Device());
+    dflash_stream_->Synchronize();
+    dflash_inject_pending_ = false;
+  }
+  if (dflash_tap_ev_ != nullptr && !stages_.empty()) {
+    Qwen4MoeDeviceScope dev(stages_.back()->Device());
+    static_cast<void>(hipEventDestroy(dflash_tap_ev_));
+    dflash_tap_ev_ = nullptr;
+  }
   if (ngram_reader_ && pf_profile_ && ngram_reader_->hits() + ngram_reader_->misses() > 0) {
     const double n = static_cast<double>(ngram_reader_->hits() + ngram_reader_->misses());
     std::fprintf(stderr, "[r4dx::model::Qwen4MoeModel] n-gram row cache: %llu hits, %llu misses (hit rate %.1f%%), %zu rows capacity\n",
@@ -1807,23 +1838,55 @@ void Qwen4MoeModel::SetDflashInjectionEnabled(bool enabled) {
   // No drafter feeding: the stages stop tapping too (a few small D2H copies per step a plain decode step can do without).
   if (dflash_) {
     for (auto& st : stages_) {
-      if (st->HasTaps()) st->SetTapDest(enabled ? tap_host_.data() : nullptr);
+      if (!st->HasTaps()) continue;
+      if (tap_on_device_) {
+        st->SetTapDestDev(enabled ? tap_dev_.data() : nullptr);
+      } else {
+        st->SetTapDest(enabled ? tap_host_.data() : nullptr);
+      }
     }
   }
 }
 
-// The tapped rows of positions [start_pos + skip, start_pos + rows) are in the host ring (slot = position % tap_ring_), one
+// The tapped rows of positions [start_pos + skip, start_pos + rows) are in the tap ring (slot = position % tap_ring_), one
 // [hidden] vector per tap: gather them into drafter feature rows [tap 0 | tap 1 | ...] and inject, <= 64 rows per call
 // (DflashDraftOptions::max_inject_rows).
-void Qwen4MoeModel::InjectCaptured(int64_t rows, int64_t start_pos, int64_t min_pos) {
+void Qwen4MoeModel::InjectCaptured(int64_t rows, int64_t start_pos, int64_t min_pos, bool sync_after, bool stage_synced) {
   if (!dflash_ || !dflash_injection_ || rows <= 0) return;
   const int64_t skip = std::clamp<int64_t>(min_pos - start_pos, 0, rows);
   if (skip >= rows) return;
   if (rows - skip > tap_ring_) Fail("InjectCaptured: " + std::to_string(rows - skip) + " rows exceed the tap ring (" + std::to_string(tap_ring_) + ")");
-  for (auto& st : stages_) st->SyncStream();  // the taps'' D2H copies are enqueued on the stages'' streams
   const int64_t hidden = cfg_.hidden_size;
   Qwen4MoeDeviceScope dev(stages_.back()->Device());
   core::Stream& s = *dflash_stream_;
+  if (dflash_inject_pending_) {
+    s.Synchronize();
+    dflash_inject_pending_ = false;
+  }
+  if (tap_on_device_) {
+    if (!stage_synced && dflash_tap_ev_ != nullptr) {
+      R4DX_HIP_CHECK(hipEventRecord(dflash_tap_ev_, stages_.front()->Stream()));
+      R4DX_HIP_CHECK(hipStreamWaitEvent(s.get(), dflash_tap_ev_, 0));
+    }
+    for (int64_t r0 = skip; r0 < rows; r0 += 64) {
+      const int64_t n = std::min<int64_t>(64, rows - r0);
+      const int rc = q4x_tap_ring_gather_bf16(tap_dev_.data(), dflash_feat_dev_.data(), n_taps_, tap_ring_,
+                                              static_cast<int>(hidden), start_pos + r0, n, s.get());
+      if (rc != 0) Fail("InjectCaptured: q4x_tap_ring_gather_bf16 failed (" + std::to_string(rc) + ")");
+      dflash_->InjectFeatures(s, dflash_arena_, dflash_feat_dev_.data(), n, start_pos + r0);
+      if (r0 + 64 < rows || sync_after) {
+        s.Synchronize();
+        dflash_inject_pending_ = false;
+      } else {
+        dflash_inject_pending_ = true;
+      }
+    }
+    dflash_arena_.Reset();
+    return;
+  }
+  if (!stage_synced) {
+    for (auto& st : stages_) st->SyncStream();  // the taps' D2H copies are enqueued on the stages' streams
+  }
   for (int64_t r0 = skip; r0 < rows; r0 += 64) {
     const int64_t n = std::min<int64_t>(64, rows - r0);
     for (int64_t t = 0; t < n; ++t) {
@@ -1835,7 +1898,12 @@ void Qwen4MoeModel::InjectCaptured(int64_t rows, int64_t start_pos, int64_t min_
     R4DX_HIP_CHECK(hipMemcpyAsync(dflash_feat_dev_.data(), feat_stage_host_.data(), static_cast<size_t>(n * feat_cols_) * sizeof(uint16_t),
                                   hipMemcpyHostToDevice, s.get()));
     dflash_->InjectFeatures(s, dflash_arena_, dflash_feat_dev_.data(), n, start_pos + r0);
-    s.Synchronize();  // InjectFeatures stages its rope positions in ONE pinned array
+    if (r0 + 64 < rows || sync_after) {
+      s.Synchronize();  // InjectFeatures stages its rope positions in ONE pinned array
+      dflash_inject_pending_ = false;
+    } else {
+      dflash_inject_pending_ = true;
+    }
   }
   dflash_arena_.Reset();
 }
@@ -1890,19 +1958,27 @@ std::vector<int32_t> Qwen4MoeModel::DecodeStepDflashImpl(int32_t token_id, int64
     Qwen4MoeDeviceScope dev(stages_.back()->Device());
     const uint16_t* table = containers_.front()->EmbedTokensHost();
     const int64_t hidden = cfg_.hidden_size, vocab = cfg_.vocab_size;
-    auto staging = std::make_shared<std::vector<uint16_t>>();
-    const DflashEmbeddingProvider embed = [table, hidden, vocab, staging](core::Stream& stream, const int32_t* ids_host, const int32_t*,
-                                                                          int64_t n, uint16_t* out_dev) {
-      staging->resize(static_cast<size_t>(n * hidden));
+    uint16_t* staging_host = dflash_embed_host_.data();
+    void* staging_dev = dflash_embed_host_dev_;
+    const DflashEmbeddingProvider embed = [table, hidden, vocab, staging_host, staging_dev](
+                                              core::Stream& stream, const int32_t* ids_host, const int32_t*,
+                                              int64_t n, uint16_t* out_dev) {
       for (int64_t i = 0; i < n; ++i) {
         const int32_t id = ids_host[i];
         if (id < 0 || id >= vocab) throw std::out_of_range("Qwen4MoeModel: drafter token id " + std::to_string(id) + " is outside the vocabulary");
-        std::copy_n(table + static_cast<int64_t>(id) * hidden, hidden, staging->data() + i * hidden);
+        std::copy_n(table + static_cast<int64_t>(id) * hidden, hidden, staging_host + i * hidden);
       }
-      R4DX_HIP_CHECK(hipMemcpyAsync(out_dev, staging->data(), staging->size() * sizeof(uint16_t), hipMemcpyHostToDevice, stream.get()));
+      if (staging_dev != nullptr) {
+        r4dx_copy_bf16(reinterpret_cast<int64_t>(staging_dev), reinterpret_cast<int64_t>(out_dev), n * hidden,
+                       reinterpret_cast<int64_t>(stream.get()));
+      } else {
+        R4DX_HIP_CHECK(hipMemcpyAsync(out_dev, staging_host, static_cast<size_t>(n * hidden) * sizeof(uint16_t),
+                                      hipMemcpyHostToDevice, stream.get()));
+      }
     };
     const DflashLmHeadProvider lm_head = MakeLmHeadProviderFromLinear(&containers_.back()->LmHead());
     draft = dflash_->DraftRound(*dflash_stream_, dflash_arena_, token_id, k, p_min, n_min, embed, lm_head);
+    dflash_inject_pending_ = false;  // DraftRound synchronized *dflash_stream_
     dflash_arena_.Reset();
   }
   // R4DX_Q4_LOOKUP_MAX: the continuation of the latest earlier occurrence of the context's last tokens replaces the DFlash
@@ -1985,9 +2061,10 @@ std::vector<int32_t> Qwen4MoeModel::DecodeStepDflashImpl(int32_t token_id, int64
   const int64_t committed = accepted + 1;  // the anchor + the accepted drafts
 
   // The committed rows' own taps (rows 0 .. committed-1 of the window) go into the drafter's ring at its frontier, THEN the model
-  // commits. The rejected rows' taps are never injected.
+  // commits. HeadRows/HeadRowsSummary already synced stages_.back(), and CommitVerified's stream work overlaps with
+  // InjectFeatures + the next DraftRound on *dflash_stream_ (no redundant host syncs).
   const auto t_inj0 = Clock::now();
-  InjectCaptured(committed, pos_);
+  InjectCaptured(committed, pos_, /*min_pos=*/0, /*sync_after=*/false, /*stage_synced=*/stages_.size() == 1);
   const double inject_ms = MsSince(t_inj0);
   const auto t_commit0 = Clock::now();
   for (auto& st : stages_) st->CommitVerified(committed, pos_);
@@ -1996,7 +2073,6 @@ std::vector<int32_t> Qwen4MoeModel::DecodeStepDflashImpl(int32_t token_id, int64
     std::vector<int64_t> ngram_tmp(static_cast<size_t>(committed * qwen4moe::NgramIds::kHeads));
     ngram_ids_->Generate(cands.data(), static_cast<size_t>(committed), ngram_tmp.data());
   }
-  stages_.back()->SyncStream();
   const double commit_ms = MsSince(t_commit0);
   NoteTokens(cands.data(), committed, pos_);
   if (lookup_used) ++lookup_rounds_;
@@ -2179,6 +2255,11 @@ void Qwen4MoeModel::Reset() {  DrainNgram();
   mrope_block_images_.clear();
   mrope_block_base_ = 0;
   if (dflash_) {
+    if (dflash_stream_ && dflash_inject_pending_) {
+      Qwen4MoeDeviceScope dev(stages_.back()->Device());
+      dflash_stream_->Synchronize();
+      dflash_inject_pending_ = false;
+    }
     dflash_->Reset();  // host-only counters: the ring's bytes are overwritten before they are read again
     dflash_->SetRopeDelta(0);
   }

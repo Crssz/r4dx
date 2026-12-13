@@ -380,6 +380,9 @@ struct Qwen4MoeStage::Impl {
   core::DeviceBuffer<int32_t> summary_rows_ids_dev;   // [spec_window * R4DX_TOPK_LSE_K]
   core::DeviceBuffer<float> summary_rows_vals_dev;    // [spec_window * R4DX_TOPK_LSE_K]
   core::DeviceBuffer<float> summary_rows_lse_dev;     // [spec_window]
+  core::PinnedBuffer<int32_t> summary_rows_ids_host;
+  core::PinnedBuffer<float> summary_rows_vals_host;
+  core::PinnedBuffer<float> summary_rows_lse_host;
 
   // Optional MTP head (HasMtp())
   std::optional<Qwen4MoeMtpRefs> mtp_refs;
@@ -675,20 +678,15 @@ struct Qwen4MoeStage::Impl {
     book.Clear();
   }
   void WriteNumAccepted(int32_t n, bool plain_step = false) {
-    int32_t* src = num_accepted_host.data();
-    if (plain_step) {
-      src += 1;
-    } else {
-      src[0] = n;
-    }
-    R4DX_HIP_CHECK(hipMemcpyAsync(num_accepted_dev.data(), src, sizeof(int32_t), hipMemcpyHostToDevice, stream.get()));
+    qwen4moe::Check(kCtx, q4x_write_i32(num_accepted_dev.data(), plain_step ? 1 : n, stream.get()), "write num accepted");
   }
 
-  // ---- DFlash2 drafter taps (SetTapDest) ----
+  // ---- DFlash2 drafter taps (SetTapDest / SetTapDestDev) ----
   std::vector<int64_t> tap_layers, tap_slots;
   Qwen4MoeTapMode tap_mode = Qwen4MoeTapMode::kMix;
   int64_t tap_ring = 0;
-  uint16_t* tap_dest = nullptr;  // pinned host [n_slots][tap_ring][hidden]; null = capturing off
+  uint16_t* tap_dest = nullptr;      // pinned host [n_slots][tap_ring][hidden]; null = host capturing off
+  uint16_t* tap_dest_dev = nullptr;  // device [n_slots][tap_ring][hidden]; non-null = on-device ring (zero D2H)
   std::unique_ptr<qwen4moe::HyperConn> tap_mix;
   std::deque<QuantLinear> tap_views;
   core::DeviceBuffer<uint16_t> tap_out;  // [max_rows, hidden]: the reduced rows of the tap being captured
@@ -728,6 +726,13 @@ struct Qwen4MoeStage::Impl {
     }
     arena.Reset();
     const int64_t p0 = c.first_pos + lo;
+    if (tap_dest_dev != nullptr) {
+      uint16_t* base = tap_dest_dev + static_cast<int64_t>(tap_slots[static_cast<size_t>(tap)]) * tap_ring * hidden;
+      qwen4moe::Check(kCtx,
+                      q4x_tap_ring_write_bf16(out, base, nullptr, p0, n, tap_ring, static_cast<int>(hidden), s),
+                      "dflash tap ring write");
+      return;
+    }
     const int64_t slot0 = p0 % tap_ring;
     const int64_t n1 = std::min<int64_t>(n, tap_ring - slot0);
     uint16_t* base = tap_dest + static_cast<int64_t>(tap_slots[static_cast<size_t>(tap)]) * tap_ring * hidden;
@@ -1286,6 +1291,9 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
       m.summary_rows_ids_dev = core::DeviceBuffer<int32_t>(static_cast<size_t>(hr * R4DX_TOPK_LSE_K));
       m.summary_rows_vals_dev = core::DeviceBuffer<float>(static_cast<size_t>(hr * R4DX_TOPK_LSE_K));
       m.summary_rows_lse_dev = core::DeviceBuffer<float>(static_cast<size_t>(hr));
+      m.summary_rows_ids_host = core::PinnedBuffer<int32_t>(static_cast<size_t>(hr * R4DX_TOPK_LSE_K));
+      m.summary_rows_vals_host = core::PinnedBuffer<float>(static_cast<size_t>(hr * R4DX_TOPK_LSE_K));
+      m.summary_rows_lse_host = core::PinnedBuffer<float>(static_cast<size_t>(hr));
       bump(Padded(static_cast<size_t>(hr * m.vocab_local) * 2));
     }
     bump(m.hc_final->ArenaBytes(R));
@@ -1520,6 +1528,10 @@ void Qwen4MoeStage::SetTapDest(uint16_t* base) {
   if (base != nullptr && impl_->tap_layers.empty()) Fail("SetTapDest: this stage has no tapped layer");
   impl_->tap_dest = base;
 }
+void Qwen4MoeStage::SetTapDestDev(uint16_t* base_dev) {
+  if (base_dev != nullptr && impl_->tap_layers.empty()) Fail("SetTapDestDev: this stage has no tapped layer");
+  impl_->tap_dest_dev = base_dev;
+}
 bool Qwen4MoeStage::HasTaps() const { return !impl_->tap_layers.empty(); }
 double Qwen4MoeStage::LastRunMs() const { return impl_->last_run_ms; }
 double Qwen4MoeStage::LastHeadMs() const { return impl_->last_head_ms; }
@@ -1589,10 +1601,20 @@ void Qwen4MoeStage::LoadEmbedding(const uint16_t* host_rows, int64_t rows) {
     R4DX_HIP_CHECK(hipEventRecord(m.ev_pre, m.stream.get()));
     m.pre_recorded = true;
   }
-  R4DX_HIP_CHECK(hipMemcpyAsync(m.emb_in.data(), host_rows, static_cast<size_t>(rows * m.hidden) * 2,
-                                hipMemcpyHostToDevice, m.stream.get()));
+  const uint16_t* src_dev = nullptr;
+  if (rows <= 64) {
+    void* dp = nullptr;
+    if (hipHostGetDevicePointer(&dp, const_cast<uint16_t*>(host_rows), 0) == hipSuccess && dp != nullptr) {
+      src_dev = reinterpret_cast<const uint16_t*>(dp);
+    }
+  }
+  if (src_dev == nullptr) {
+    R4DX_HIP_CHECK(hipMemcpyAsync(m.emb_in.data(), host_rows, static_cast<size_t>(rows * m.hidden) * 2,
+                                  hipMemcpyHostToDevice, m.stream.get()));
+    src_dev = m.emb_in.data();
+  }
   // table = the staged rows themselves, ids = 0 .. rows - 1: the gather degenerates to the repeat
-  qwen4moe::EmbedRepeat(m.stream.get(), m.emb_in.data(), rows, m.iota.data(), rows, static_cast<int>(m.hidden),
+  qwen4moe::EmbedRepeat(m.stream.get(), src_dev, rows, m.iota.data(), rows, static_cast<int>(m.hidden),
                         static_cast<int>(m.hc), m.h.data());
 }
 
@@ -2633,13 +2655,20 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
   if (c.batch != nullptr) {
     m.UploadBatchMeta(*c.batch);
   } else if (m.has_qsa) {
-    Impl::FillPosRope(m.positions_host.data(), c.first_pos, T, c.rope_pos3);
     m.rope_dev = m.positions.data() + T;
-    R4DX_HIP_CHECK(hipMemcpyAsync(m.positions.data(), m.positions_host.data(), static_cast<size_t>(4 * T) * 4,
-                                  hipMemcpyHostToDevice, s));
+    if (c.rope_pos3 == nullptr && T <= 64) {
+      qwen4moe::Check(kCtx, q4x_fill_pos_rope_i32(m.positions.data(), c.first_pos, T, s), "fill pos rope");
+    } else {
+      Impl::FillPosRope(m.positions_host.data(), c.first_pos, T, c.rope_pos3);
+      R4DX_HIP_CHECK(hipMemcpyAsync(m.positions.data(), m.positions_host.data(), static_cast<size_t>(4 * T) * 4,
+                                    hipMemcpyHostToDevice, s));
+    }
   }
 
-  const uint32_t fuse_mask = qwen4moe::FuseMask();
+  const bool inline_tap_dev = (m.tap_dest_dev != nullptr && m.tap_mode == Qwen4MoeTapMode::kAttn &&
+                               !c.is_prefill && c.tap_row_lo == 0 && c.only_layer < 0 && m.has_qsa &&
+                               T <= m.tap_ring);
+  const uint32_t fuse_mask = qwen4moe::FuseMask() | (inline_tap_dev ? (1u << 30) : 0u);
   bool synced_for_inval = false;
   auto destroy_exec = [&](hipGraphExec_t& e) {
     if (e != nullptr) {
@@ -2699,7 +2728,7 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
       m.PfMark("submit");
     }
     m.CapBf16(L.index, "residual_in", m.h.data(), T, m.wide, c.first_pos);
-    if (m.tap_dest != nullptr && c.only_layer < 0) {
+    if (!inline_tap_dev && (m.tap_dest != nullptr || m.tap_dest_dev != nullptr) && c.only_layer < 0) {
       if (const int tap = m.TapIndex(L.index); tap >= 0) m.Tap(L, tap, c);
     }
 
@@ -2709,8 +2738,19 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
       const uint16_t* rows_host = c.ple_rows();
       m.last_ple_wait_ms += MsSince(tw);
       if (rows_host == nullptr) Fail("the n-gram rows callback returned null");
-      R4DX_HIP_CHECK(hipMemcpyAsync(m.ple_emb.data(), rows_host,
-                                    static_cast<size_t>(T * m.cfg.ple_embed_dim) * 2, hipMemcpyHostToDevice, s));
+      bool copied_ple = false;
+      if (T <= 64) {
+        void* dp = nullptr;
+        if (hipHostGetDevicePointer(&dp, const_cast<uint16_t*>(rows_host), 0) == hipSuccess && dp != nullptr) {
+          r4dx_copy_bf16(reinterpret_cast<int64_t>(dp), reinterpret_cast<int64_t>(m.ple_emb.data()),
+                         T * m.cfg.ple_embed_dim, reinterpret_cast<int64_t>(s));
+          copied_ple = true;
+        }
+      }
+      if (!copied_ple) {
+        R4DX_HIP_CHECK(hipMemcpyAsync(m.ple_emb.data(), rows_host,
+                                      static_cast<size_t>(T * m.cfg.ple_embed_dim) * 2, hipMemcpyHostToDevice, s));
+      }
       if (c.batch != nullptr) {
         // the n-gram rows are row-independent; the dilated conv steps each row on its own slot's conv state
         std::vector<uint16_t*> states(static_cast<size_t>(T));
@@ -2761,6 +2801,15 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
             GL.hc_attn->PrepFromNormed(s, m.arena, m.hc_norm_buf.data(), T, m.x.data(), m.inj.data());
           } else {
             GL.hc_attn->Prep(s, m.arena, m.h.data(), T, m.x.data(), m.inj.data());
+          }
+          if (inline_tap_dev) {
+            if (const int tap = m.TapIndex(GL.index); tap >= 0) {
+              uint16_t* base = m.tap_dest_dev + static_cast<int64_t>(m.tap_slots[static_cast<size_t>(tap)]) * m.tap_ring * m.hidden;
+              qwen4moe::Check(kCtx,
+                              q4x_tap_ring_write_bf16(m.x.data(), base, m.positions.data(), 0, T, m.tap_ring,
+                                                      static_cast<int>(m.hidden), s),
+                              "dflash inline tap write");
+            }
           }
           m.arena.Reset();
           {
@@ -2821,6 +2870,15 @@ void Qwen4MoeStage::RunLayers(const Qwen4MoeChunk& c) {  Impl& m = *impl_;
       L.hc_attn->PrepWithInv(s, m.arena, m.h.data(), m.hc_pf_inv.data(), T, m.x.data(), m.inj.data());
     } else {
       L.hc_attn->Prep(s, m.arena, m.h.data(), T, m.x.data(), m.inj.data());
+    }
+    if (inline_tap_dev) {
+      if (const int tap = m.TapIndex(L.index); tap >= 0) {
+        uint16_t* base = m.tap_dest_dev + static_cast<int64_t>(m.tap_slots[static_cast<size_t>(tap)]) * m.tap_ring * m.hidden;
+        qwen4moe::Check(kCtx,
+                        q4x_tap_ring_write_bf16(m.x.data(), base, m.positions.data(), 0, T, m.tap_ring,
+                                                static_cast<int>(m.hidden), s),
+                        "dflash inline tap write");
+      }
     }
     m.arena.Reset();
     m.PfMark("hc");
@@ -3170,20 +3228,31 @@ std::vector<kernels::RowSummary> Qwen4MoeStage::Impl::SummaryRows(int64_t rows, 
   Impl& m = *this;
   const hipStream_t s = m.stream.get();
   const auto inv_of = [&](int64_t r) { return inv_t != nullptr ? (inv_t[r] > 0.0f ? inv_t[r] : 1.0f) : uniform; };
-  for (int64_t r = 0; r < rows; ++r) {
-    r4dx_topk_lse_f32_ws(reinterpret_cast<int64_t>(m.logits_rows.data() + r * m.vocab_local),
-                         reinterpret_cast<int64_t>(m.summary_rows_ids_dev.data() + r * R4DX_TOPK_LSE_K),
-                         reinterpret_cast<int64_t>(m.summary_rows_vals_dev.data() + r * R4DX_TOPK_LSE_K),
-                         reinterpret_cast<int64_t>(m.summary_rows_lse_dev.data() + r), 1, m.vocab_local,
-                         inv_of(r), reinterpret_cast<int64_t>(s), reinterpret_cast<int64_t>(m.topk_ws.data()));
+  if (inv_t == nullptr && rows <= 8) {
+    r4dx_topk_lse_f32_ws(reinterpret_cast<int64_t>(m.logits_rows.data()),
+                         reinterpret_cast<int64_t>(m.summary_rows_ids_dev.data()),
+                         reinterpret_cast<int64_t>(m.summary_rows_vals_dev.data()),
+                         reinterpret_cast<int64_t>(m.summary_rows_lse_dev.data()), static_cast<int>(rows),
+                         m.vocab_local, uniform, reinterpret_cast<int64_t>(s), reinterpret_cast<int64_t>(m.topk_ws.data()));
+  } else {
+    for (int64_t r = 0; r < rows; ++r) {
+      r4dx_topk_lse_f32_ws(reinterpret_cast<int64_t>(m.logits_rows.data() + r * m.vocab_local),
+                           reinterpret_cast<int64_t>(m.summary_rows_ids_dev.data() + r * R4DX_TOPK_LSE_K),
+                           reinterpret_cast<int64_t>(m.summary_rows_vals_dev.data() + r * R4DX_TOPK_LSE_K),
+                           reinterpret_cast<int64_t>(m.summary_rows_lse_dev.data() + r), 1, m.vocab_local,
+                           inv_of(r), reinterpret_cast<int64_t>(s), reinterpret_cast<int64_t>(m.topk_ws.data()));
+    }
   }
+  R4DX_HIP_CHECK(hipMemcpyAsync(m.summary_rows_ids_host.data(), m.summary_rows_ids_dev.data(),
+                                static_cast<size_t>(rows) * R4DX_TOPK_LSE_K * sizeof(int32_t), hipMemcpyDeviceToHost, s));
+  R4DX_HIP_CHECK(hipMemcpyAsync(m.summary_rows_vals_host.data(), m.summary_rows_vals_dev.data(),
+                                static_cast<size_t>(rows) * R4DX_TOPK_LSE_K * sizeof(float), hipMemcpyDeviceToHost, s));
+  R4DX_HIP_CHECK(hipMemcpyAsync(m.summary_rows_lse_host.data(), m.summary_rows_lse_dev.data(),
+                                static_cast<size_t>(rows) * sizeof(float), hipMemcpyDeviceToHost, s));
   m.stream.Synchronize();
-  std::vector<int32_t> ids(static_cast<size_t>(rows) * R4DX_TOPK_LSE_K);
-  std::vector<float> vals(static_cast<size_t>(rows) * R4DX_TOPK_LSE_K);
-  std::vector<float> lse(static_cast<size_t>(rows));
-  m.summary_rows_ids_dev.CopyToHost(ids.data(), ids.size());
-  m.summary_rows_vals_dev.CopyToHost(vals.data(), vals.size());
-  m.summary_rows_lse_dev.CopyToHost(lse.data(), lse.size());
+  const int32_t* ids = m.summary_rows_ids_host.data();
+  const float* vals = m.summary_rows_vals_host.data();
+  const float* lse = m.summary_rows_lse_host.data();
   std::vector<kernels::RowSummary> out(static_cast<size_t>(rows));
   for (int64_t r = 0; r < rows; ++r) {
     kernels::RowSummary& sm = out[static_cast<size_t>(r)];

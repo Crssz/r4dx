@@ -90,6 +90,15 @@ void r4dx_silu_mul_bf16(int64_t gate_up, int64_t out, int64_t rows, int64_t inte
 void r4dx_silu_mul_wide_bf16(int64_t gate_up, int64_t out, int64_t rows, int64_t intermediate,
                               int64_t in_row_stride, int64_t stream);
 
+// Split-input silu_mul: gate [rows, intermediate] and up [rows, intermediate] as two separate
+// contiguous bf16 buffers, bit-identical to r4dx_silu_mul_bf16 (avoids 2D interleave copies in DFlash2).
+void r4dx_silu_mul_split_bf16(int64_t gate, int64_t up, int64_t out, int64_t rows,
+                              int64_t intermediate, int64_t stream);
+
+// Compute-queue copies (bf16 / i32): avoid SDMA/copy-engine transitions for tiny pinned/mapped transfers.
+void r4dx_copy_bf16(int64_t src, int64_t dst, int64_t n, int64_t stream);
+void r4dx_copy_i32(int64_t src, int64_t dst, int64_t n, int64_t stream);
+
 // ---- silu_mul + blockwise Hadamard (quant2 Q2b, docs/quant2.md section 4) --------------------
 // out[r, :] = (silu(gate[r, :]) * up[r, :]) Hb, where h Hb := (h * s) then FWHT / sqrt(block) on
 // each contiguous block of `block` (natural/Sylvester order; see rotate_residual.h). The silu*up
@@ -530,6 +539,16 @@ void r4dx_dflash_attn_causal_bf16(int64_t q, int64_t k_block, int64_t v_block, i
                                    int64_t v_store, int64_t out, int T, int heads_q, int heads_kv,
                                    int head_dim, int n_injected, int store_begin, int window,
                                    int slots, float scale, int causal_block, int64_t stream);
+// Same, reading {n_injected, store_begin} from a device int32[2] buffer `meta_dev` (HIP-graph capturable).
+void r4dx_dflash_attn_causal_bf16_devmeta(int64_t q, int64_t k_block, int64_t v_block,
+                                           int64_t k_store, int64_t v_store, int64_t out, int T,
+                                           int heads_q, int heads_kv, int head_dim,
+                                           int64_t meta_dev, int window, int slots, float scale,
+                                           int causal_block, int64_t stream);
+// Writes [rows, kv_row] bf16 K and V rows directly into the circular ring [slots, kv_row] starting at start_pos.
+void r4dx_dflash_ring_write_bf16(int64_t ik, int64_t iv, int64_t k_store, int64_t v_store,
+                                 int64_t rows, int64_t kv_row, int64_t start_pos, int64_t slots,
+                                 int64_t stream);
 
 // ---- DFlash2 grouped dynamic depthwise conv (thin wrapper over libr4d) -------------------------
 // out[t,c] = (base[side,0,c] + dyn[t, side*taps*NG + 0*NG + g]) * x[t,c]

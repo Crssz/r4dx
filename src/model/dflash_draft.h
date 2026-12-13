@@ -336,8 +336,9 @@ class DflashDraft {
 
   // One layer of the draft block forward. `x` is the running residual ([block_size, hidden] bf16,
   // updated in place).
+  // Runs one drafter layer (0..block_count-1) on x_ [B, hidden] in place.
   void ForwardLayer(core::Stream& stream, core::Arena& arena, int64_t il,
-                    DflashRoundTrace* trace);
+                    DflashRoundTrace* trace, bool use_dev_meta = false);
 
   // The host-side selector lattice (docs/dflash2.md section 4.3). `cand`/`unary`/`gate` are this
   // round's already-read-back staging values.
@@ -396,6 +397,7 @@ class DflashDraft {
   core::DeviceBuffer<uint16_t> ik_dev_, iv_dev_;  // [max_inject_rows, kv_heads*head_dim]
   core::DeviceBuffer<int32_t> ipos_dev_;        // [max_inject_rows]
   core::PinnedBuffer<int32_t> ipos_host_;
+  void* ipos_host_dev_ = nullptr;
 
   // ---- draft-block scratch (persistent: block_size rows, a few MB total) -------------------------
   core::DeviceBuffer<uint16_t> x_;        // [B, hidden] running residual
@@ -409,8 +411,36 @@ class DflashDraft {
   core::DeviceBuffer<float> logits_dev_;  // [B, lm_head_vocab]
   core::DeviceBuffer<int32_t> block_ids_dev_;
   core::PinnedBuffer<int32_t> block_ids_host_;
-  core::DeviceBuffer<int32_t> pos_dev_;
+  void* block_ids_host_dev_ = nullptr;
+  core::DeviceBuffer<int32_t> pos_dev_;   // [B + 2]: rope positions [0..B), {n_injected, valid_from} at [B..B+2)
   core::PinnedBuffer<int32_t> pos_host_;
+  void* pos_host_dev_ = nullptr;
+
+  struct GraphExecHandle {
+    hipGraphExec_t exec = nullptr;
+    GraphExecHandle() = default;
+    ~GraphExecHandle() { Destroy(); }
+    GraphExecHandle(const GraphExecHandle&) = delete;
+    GraphExecHandle& operator=(const GraphExecHandle&) = delete;
+    GraphExecHandle(GraphExecHandle&& o) noexcept : exec(o.exec) { o.exec = nullptr; }
+    GraphExecHandle& operator=(GraphExecHandle&& o) noexcept {
+      if (this != &o) {
+        Destroy();
+        exec = o.exec;
+        o.exec = nullptr;
+      }
+      return *this;
+    }
+    void Destroy() noexcept {
+      if (exec != nullptr) {
+        static_cast<void>(hipGraphExecDestroy(exec));
+        exec = nullptr;
+      }
+    }
+  };
+  GraphExecHandle draft_graph_;
+  const void* draft_graph_arena_base_ = nullptr;
+  int64_t draft_rounds_seen_ = 0;
   // The ONE staging blob the round reads back: [0,512) unary fp32[B*16], [512,1024) cand int32
   // [B*16], [1024,1024+B*rank*2) gate bf16[B*rank]. Laid out as slices of a single allocation so
   // the three producers (top-16's two outputs, the selector-gate GEMM's output) write straight into

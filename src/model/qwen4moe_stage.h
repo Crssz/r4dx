@@ -341,6 +341,9 @@ class Qwen4MoeStage {
   // position p (rows >= Qwen4MoeChunk::tap_row_lo) of slot s to base[(s * tap_ring + p % tap_ring) * hidden] (async D2H on the
   // stage's stream: valid once the stream is synchronized). nullptr switches capturing off.
   void SetTapDest(uint16_t* base);
+  // On-device DFlash2 tap ring [n_slots][tap_ring][hidden] bf16 on this stage's GPU (single-device fast path: avoids D2H/H2D
+  // round-trips and captures kAttn taps directly inside the GDN verify/decode graph). nullptr disables device tapping.
+  void SetTapDestDev(uint16_t* base_dev);
   bool HasTaps() const;
 
   // ---- sequence state -----------------------------------------------------------------------------------------------

@@ -96,6 +96,7 @@ class Arena {
 
   size_t used_bytes() const noexcept { return offset_; }
   size_t capacity_bytes() const noexcept { return storage_.bytes(); }
+  const void* base() const noexcept { return storage_.data(); }
 
  private:
   static size_t AlignUp(size_t v, size_t align) { return (v + align - 1) & ~(align - 1); }

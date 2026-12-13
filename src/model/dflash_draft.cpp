@@ -329,8 +329,15 @@ DflashDraft DflashDraft::Load(const DflashDraftOptions& opts) {
   d.g_dev_ = core::DeviceBuffer<uint16_t>(R * static_cast<size_t>(hidden));
   d.ik_dev_ = core::DeviceBuffer<uint16_t>(R * static_cast<size_t>(heads_kv * head_dim));
   d.iv_dev_ = core::DeviceBuffer<uint16_t>(R * static_cast<size_t>(heads_kv * head_dim));
+  const unsigned int kMappedFlags = hipHostMallocPortable | hipHostMallocMapped;
+  auto map_ptr = [](void* host) -> void* {
+    void* dp = nullptr;
+    if (host != nullptr && hipHostGetDevicePointer(&dp, host, 0) == hipSuccess) return dp;
+    return nullptr;
+  };
   d.ipos_dev_ = core::DeviceBuffer<int32_t>(R);
-  d.ipos_host_ = core::PinnedBuffer<int32_t>(R);
+  d.ipos_host_ = core::PinnedBuffer<int32_t>(R, kMappedFlags);
+  d.ipos_host_dev_ = map_ptr(d.ipos_host_.data());
 
   const size_t Bs = static_cast<size_t>(B);
   d.x_ = core::DeviceBuffer<uint16_t>(Bs * static_cast<size_t>(hidden));
@@ -349,9 +356,11 @@ DflashDraft DflashDraft::Load(const DflashDraftOptions& opts) {
   d.act_ = core::DeviceBuffer<uint16_t>(Bs * static_cast<size_t>(ffn));
   d.logits_dev_ = core::DeviceBuffer<float>(Bs * static_cast<size_t>(d.lm_head_vocab_));
   d.block_ids_dev_ = core::DeviceBuffer<int32_t>(Bs);
-  d.block_ids_host_ = core::PinnedBuffer<int32_t>(Bs);
-  d.pos_dev_ = core::DeviceBuffer<int32_t>(Bs);
-  d.pos_host_ = core::PinnedBuffer<int32_t>(Bs);
+  d.block_ids_host_ = core::PinnedBuffer<int32_t>(Bs, kMappedFlags);
+  d.block_ids_host_dev_ = map_ptr(d.block_ids_host_.data());
+  d.pos_dev_ = core::DeviceBuffer<int32_t>(Bs + 2);
+  d.pos_host_ = core::PinnedBuffer<int32_t>(Bs + 2, kMappedFlags);
+  d.pos_host_dev_ = map_ptr(d.pos_host_.data());
 
   // The single readback blob. Offsets are 16-byte aligned so each slice satisfies the alignment its
   // producing kernel's own vector stores want, and so the fp32/int32 slices stay naturally aligned.
@@ -431,7 +440,11 @@ void DflashDraft::InjectFeatures(core::Stream& stream, core::Arena& arena,
         rope_t_host != nullptr ? rope_t_host[t]
                                 : static_cast<int32_t>(start_pos + t + rope_delta_);
   }
-  ipos_dev_.CopyFromHostAsync(ipos_host_.data(), static_cast<size_t>(rows), stream);
+  if (ipos_host_dev_ != nullptr) {
+    r4dx_copy_i32(reinterpret_cast<int64_t>(ipos_host_dev_), reinterpret_cast<int64_t>(ipos_dev_.data()), rows, s);
+  } else {
+    ipos_dev_.CopyFromHostAsync(ipos_host_.data(), static_cast<size_t>(rows), stream);
+  }
 
   const int64_t n_layer = cfg_.block_count;
   for (int64_t il = 0; il < n_layer; ++il) {
@@ -449,27 +462,13 @@ void DflashDraft::InjectFeatures(core::Stream& stream, core::Arena& arena,
                         /*heads_q=*/0, static_cast<int>(heads_kv), static_cast<int>(head_dim),
                         static_cast<float>(cfg_.rope.freq_base), s);
 
-    // Ring write: positions are contiguous, so the destination slots are contiguous too except for
-    // at most one wrap -- one or two plain D2D copies per layer, no kernel.
+    // Ring write on the compute queue (single kernel for K+V, zero SDMA transitions).
     uint16_t* kdst = k_store_.data() + il * slots_ * kv_row;
     uint16_t* vdst = v_store_.data() + il * slots_ * kv_row;
-    const int64_t slot0 = start_pos % slots_;
-    const int64_t n1 = std::min(rows, slots_ - slot0);
-    const int64_t n2 = rows - n1;
-    R4DX_HIP_CHECK(hipMemcpyAsync(kdst + slot0 * kv_row, ik_dev_.data(),
-                                  static_cast<size_t>(n1 * kv_row) * sizeof(uint16_t),
-                                  hipMemcpyDeviceToDevice, stream.get()));
-    R4DX_HIP_CHECK(hipMemcpyAsync(vdst + slot0 * kv_row, iv_dev_.data(),
-                                  static_cast<size_t>(n1 * kv_row) * sizeof(uint16_t),
-                                  hipMemcpyDeviceToDevice, stream.get()));
-    if (n2 > 0) {
-      R4DX_HIP_CHECK(hipMemcpyAsync(kdst, ik_dev_.data() + n1 * kv_row,
-                                    static_cast<size_t>(n2 * kv_row) * sizeof(uint16_t),
-                                    hipMemcpyDeviceToDevice, stream.get()));
-      R4DX_HIP_CHECK(hipMemcpyAsync(vdst, iv_dev_.data() + n1 * kv_row,
-                                    static_cast<size_t>(n2 * kv_row) * sizeof(uint16_t),
-                                    hipMemcpyDeviceToDevice, stream.get()));
-    }
+    r4dx_dflash_ring_write_bf16(reinterpret_cast<int64_t>(ik_dev_.data()),
+                                reinterpret_cast<int64_t>(iv_dev_.data()),
+                                reinterpret_cast<int64_t>(kdst), reinterpret_cast<int64_t>(vdst),
+                                rows, kv_row, start_pos, slots_, s);
   }
 
   n_injected_ = start_pos + rows;
@@ -477,7 +476,7 @@ void DflashDraft::InjectFeatures(core::Stream& stream, core::Arena& arena,
 }
 
 void DflashDraft::ForwardLayer(core::Stream& stream, core::Arena& arena, int64_t il,
-                               DflashRoundTrace* trace) {
+                               DflashRoundTrace* trace, bool use_dev_meta) {
   const LayerWeights& lw = layers_[static_cast<size_t>(il)];
   const int64_t B = cfg_.block_size;
   const int64_t hidden = cfg_.hidden_size;
@@ -532,15 +531,28 @@ void DflashDraft::ForwardLayer(core::Stream& stream, core::Arena& arena, int64_t
                              static_cast<size_t>(il) < cfg_.attention.sliding_window_pattern.size() &&
                              cfg_.attention.sliding_window_pattern[static_cast<size_t>(il)]) ||
                             (cfg_.variant != "v1_identity" && cfg_.attention.block_causal);
-  r4dx_dflash_attn_causal_bf16(
-      reinterpret_cast<int64_t>(q_.data()), reinterpret_cast<int64_t>(k_.data()),
-      reinterpret_cast<int64_t>(v_.data()),
-      reinterpret_cast<int64_t>(k_store_.data() + il * slots_ * kv_row),
-      reinterpret_cast<int64_t>(v_store_.data() + il * slots_ * kv_row),
-      reinterpret_cast<int64_t>(attn_.data()), static_cast<int>(B), static_cast<int>(heads_q),
-      static_cast<int>(heads_kv), static_cast<int>(head_dim), static_cast<int>(n_injected_),
-      static_cast<int>(valid_from_), static_cast<int>(cfg_.attention.sliding_window),
-      static_cast<int>(slots_), scale, causal_block ? 1 : 0, s);
+  if (use_dev_meta) {
+    r4dx_dflash_attn_causal_bf16_devmeta(
+        reinterpret_cast<int64_t>(q_.data()), reinterpret_cast<int64_t>(k_.data()),
+        reinterpret_cast<int64_t>(v_.data()),
+        reinterpret_cast<int64_t>(k_store_.data() + il * slots_ * kv_row),
+        reinterpret_cast<int64_t>(v_store_.data() + il * slots_ * kv_row),
+        reinterpret_cast<int64_t>(attn_.data()), static_cast<int>(B), static_cast<int>(heads_q),
+        static_cast<int>(heads_kv), static_cast<int>(head_dim),
+        reinterpret_cast<int64_t>(pos_dev_.data() + B),
+        static_cast<int>(cfg_.attention.sliding_window),
+        static_cast<int>(slots_), scale, causal_block ? 1 : 0, s);
+  } else {
+    r4dx_dflash_attn_causal_bf16(
+        reinterpret_cast<int64_t>(q_.data()), reinterpret_cast<int64_t>(k_.data()),
+        reinterpret_cast<int64_t>(v_.data()),
+        reinterpret_cast<int64_t>(k_store_.data() + il * slots_ * kv_row),
+        reinterpret_cast<int64_t>(v_store_.data() + il * slots_ * kv_row),
+        reinterpret_cast<int64_t>(attn_.data()), static_cast<int>(B), static_cast<int>(heads_q),
+        static_cast<int>(heads_kv), static_cast<int>(head_dim), static_cast<int>(n_injected_),
+        static_cast<int>(valid_from_), static_cast<int>(cfg_.attention.sliding_window),
+        static_cast<int>(slots_), scale, causal_block ? 1 : 0, s);
+  }
 
   ApplyLinear(stream, arena, lw.o_proj, attn_.data(), proj_.data(), B);
   r4dx_dflash_conv_bf16(reinterpret_cast<int64_t>(proj_.data()),
@@ -568,22 +580,9 @@ void DflashDraft::ForwardLayer(core::Stream& stream, core::Arena& arena, int64_t
 
   ApplyLinear(stream, arena, lw.gate_proj, conv_.data(), gate_tmp_.data(), B);
   ApplyLinear(stream, arena, lw.up_proj, conv_.data(), up_tmp_.data(), B);
-  // r4dx_silu_mul_bf16 consumes the main container's FUSED [rows, 2*intermediate] gate_up layout,
-  // but a DFlash2 container keeps ffn_gate/ffn_up as two separate tensors (the GGUF source never
-  // fuses them -- docs/container-format.md). Interleave the two [B, ffn] results into that layout
-  // with two strided D2D copies (~280 KB each at B=8) rather than adding a second silu_mul entry
-  // point or repacking the weights at load time.
-  R4DX_HIP_CHECK(hipMemcpy2DAsync(gate_up_.data(), static_cast<size_t>(2 * ffn) * sizeof(uint16_t),
-                                  gate_tmp_.data(), static_cast<size_t>(ffn) * sizeof(uint16_t),
-                                  static_cast<size_t>(ffn) * sizeof(uint16_t),
-                                  static_cast<size_t>(B), hipMemcpyDeviceToDevice, stream.get()));
-  R4DX_HIP_CHECK(hipMemcpy2DAsync(gate_up_.data() + ffn,
-                                  static_cast<size_t>(2 * ffn) * sizeof(uint16_t), up_tmp_.data(),
-                                  static_cast<size_t>(ffn) * sizeof(uint16_t),
-                                  static_cast<size_t>(ffn) * sizeof(uint16_t),
-                                  static_cast<size_t>(B), hipMemcpyDeviceToDevice, stream.get()));
-  r4dx_silu_mul_bf16(reinterpret_cast<int64_t>(gate_up_.data()),
-                     reinterpret_cast<int64_t>(act_.data()), B, ffn, 2 * ffn, s);
+  r4dx_silu_mul_split_bf16(reinterpret_cast<int64_t>(gate_tmp_.data()),
+                           reinterpret_cast<int64_t>(up_tmp_.data()),
+                           reinterpret_cast<int64_t>(act_.data()), B, ffn, s);
   ApplyLinear(stream, arena, lw.down_proj, act_.data(), proj_.data(), B);
   r4dx_dflash_conv_bf16(reinterpret_cast<int64_t>(proj_.data()),
                         reinterpret_cast<int64_t>(dyn_.data()),
@@ -642,8 +641,20 @@ DflashDraftResult DflashDraft::DraftRound(core::Stream& stream, core::Arena& are
   // the conversation (docs/vision.md; 0 for every text-only run).
   for (int64_t t = 0; t < B; ++t) pos_host_[static_cast<size_t>(t)] =
       static_cast<int32_t>(n_injected_ + t + rope_delta_);
-  block_ids_dev_.CopyFromHostAsync(block_ids_host_.data(), static_cast<size_t>(B), stream);
-  pos_dev_.CopyFromHostAsync(pos_host_.data(), static_cast<size_t>(B), stream);
+  pos_host_[static_cast<size_t>(B)] = static_cast<int32_t>(n_injected_);
+  pos_host_[static_cast<size_t>(B + 1)] = static_cast<int32_t>(valid_from_);
+  if (block_ids_host_dev_ != nullptr) {
+    r4dx_copy_i32(reinterpret_cast<int64_t>(block_ids_host_dev_),
+                  reinterpret_cast<int64_t>(block_ids_dev_.data()), B, s);
+  } else {
+    block_ids_dev_.CopyFromHostAsync(block_ids_host_.data(), static_cast<size_t>(B), stream);
+  }
+  if (pos_host_dev_ != nullptr) {
+    r4dx_copy_i32(reinterpret_cast<int64_t>(pos_host_dev_),
+                  reinterpret_cast<int64_t>(pos_dev_.data()), B + 2, s);
+  } else {
+    pos_dev_.CopyFromHostAsync(pos_host_.data(), static_cast<size_t>(B + 2), stream);
+  }
 
   embed(stream, block_ids_host_.data(), block_ids_dev_.data(), B, x_.data());
 
@@ -652,36 +663,81 @@ DflashDraftResult DflashDraft::DraftRound(core::Stream& stream, core::Arena& are
     trace->x_post_attn.assign(static_cast<size_t>(cfg_.block_count), {});
     trace->x_post_ffn.assign(static_cast<size_t>(cfg_.block_count), {});
   }
-  for (int64_t il = 0; il < cfg_.block_count; ++il) ForwardLayer(stream, arena, il, trace);
 
-  r4dx_rmsnorm_plain_bf16(reinterpret_cast<int64_t>(x_.data()),
-                          reinterpret_cast<int64_t>(output_norm_.data()),
-                          reinterpret_cast<int64_t>(xf_.data()), B, hidden, eps, 0, s);
-  // The SAME x_final feeds both the lm_head (via the target's own head) and the selector gate.
-  lm_head(stream, arena, xf_.data(), logits_dev_.data(), B);
+  auto run_body = [&](bool use_dev_meta) {
+    for (int64_t il = 0; il < cfg_.block_count; ++il) ForwardLayer(stream, arena, il, trace, use_dev_meta);
 
-  uint8_t* stage = sel_stage_dev_.data();
-  if (topk == 16) {
-    r4dx_topk16_f32(reinterpret_cast<int64_t>(logits_dev_.data()),
-                    reinterpret_cast<int64_t>(stage + sel_off_cand_),
-                    reinterpret_cast<int64_t>(stage + sel_off_unary_), static_cast<int>(B),
-                    lm_head_vocab_, s);
+    r4dx_rmsnorm_plain_bf16(reinterpret_cast<int64_t>(x_.data()),
+                            reinterpret_cast<int64_t>(output_norm_.data()),
+                            reinterpret_cast<int64_t>(xf_.data()), B, hidden, eps, 0, s);
+    // The SAME x_final feeds both the lm_head (via the target's own head) and the selector gate.
+    lm_head(stream, arena, xf_.data(), logits_dev_.data(), B);
+
+    uint8_t* stage = sel_stage_dev_.data();
+    if (topk == 16) {
+      r4dx_topk16_f32(reinterpret_cast<int64_t>(logits_dev_.data()),
+                      reinterpret_cast<int64_t>(stage + sel_off_cand_),
+                      reinterpret_cast<int64_t>(stage + sel_off_unary_), static_cast<int>(B),
+                      lm_head_vocab_, s);
+    } else {
+      // Top-32: ranks 1..32 of the exact sorted top-64 (same total order as r4dx_topk16_f32, so the TP merge below and
+      // the walk see exactly what a top-32 kernel would give). The logsumexp output is a by-product, unused.
+      r4dx_topk_lse_f32_ws(reinterpret_cast<int64_t>(logits_dev_.data()),
+                           reinterpret_cast<int64_t>(top64_ids_dev_.data()),
+                           reinterpret_cast<int64_t>(top64_vals_dev_.data()),
+                           reinterpret_cast<int64_t>(top64_lse_dev_.data()), static_cast<int>(B), lm_head_vocab_,
+                           /*inv_temperature=*/1.0f, s, reinterpret_cast<int64_t>(top64_ws_dev_.data()));
+      const size_t row = static_cast<size_t>(topk) * 4;
+      R4DX_HIP_CHECK(hipMemcpy2DAsync(stage + sel_off_cand_, row, top64_ids_dev_.data(), R4DX_TOPK_LSE_K * 4, row,
+                                      static_cast<size_t>(B), hipMemcpyDeviceToDevice, stream.get()));
+      R4DX_HIP_CHECK(hipMemcpy2DAsync(stage + sel_off_unary_, row, top64_vals_dev_.data(), R4DX_TOPK_LSE_K * 4, row,
+                                      static_cast<size_t>(B), hipMemcpyDeviceToDevice, stream.get()));
+    }
+    ApplyLinear(stream, arena, selector_hidden_, xf_.data(),
+                reinterpret_cast<uint16_t*>(stage + sel_off_gate_), B);
+  };
+
+  static const bool kGraphOn = [] {
+    const char* e = std::getenv("R4DX_DFLASH_GRAPH");
+    return e == nullptr || *e == '\0' || std::string(e) != "0";
+  }();
+  const bool graph_ok = kGraphOn && trace == nullptr && device_ms == nullptr && arena.used_bytes() == 0;
+  if (graph_ok) {
+    if (draft_graph_.exec != nullptr && draft_graph_arena_base_ != arena.base()) {
+      stream.Synchronize();
+      draft_graph_.Destroy();
+    }
+    if (draft_graph_.exec == nullptr && draft_rounds_seen_ >= 1) {
+      const void* base_before = arena.base();
+      hipGraph_t g = nullptr;
+      if (hipStreamBeginCapture(stream.get(), hipStreamCaptureModeThreadLocal) == hipSuccess) {
+        run_body(/*use_dev_meta=*/true);
+        if (hipStreamEndCapture(stream.get(), &g) == hipSuccess && g != nullptr) {
+          if (arena.base() == base_before) {
+            hipGraphExec_t exec = nullptr;
+            if (hipGraphInstantiate(&exec, g, nullptr, nullptr, 0) == hipSuccess) {
+              draft_graph_.exec = exec;
+              draft_graph_arena_base_ = base_before;
+            }
+          }
+          static_cast<void>(hipGraphDestroy(g));
+        }
+      }
+      if (draft_graph_.exec != nullptr) {
+        R4DX_HIP_CHECK(hipGraphLaunch(draft_graph_.exec, stream.get()));
+      } else {
+        arena.Reset();
+        run_body(/*use_dev_meta=*/true);
+      }
+    } else if (draft_graph_.exec != nullptr) {
+      R4DX_HIP_CHECK(hipGraphLaunch(draft_graph_.exec, stream.get()));
+    } else {
+      run_body(/*use_dev_meta=*/true);
+    }
+    ++draft_rounds_seen_;
   } else {
-    // Top-32: ranks 1..32 of the exact sorted top-64 (same total order as r4dx_topk16_f32, so the TP merge below and
-    // the walk see exactly what a top-32 kernel would give). The logsumexp output is a by-product, unused.
-    r4dx_topk_lse_f32_ws(reinterpret_cast<int64_t>(logits_dev_.data()),
-                         reinterpret_cast<int64_t>(top64_ids_dev_.data()),
-                         reinterpret_cast<int64_t>(top64_vals_dev_.data()),
-                         reinterpret_cast<int64_t>(top64_lse_dev_.data()), static_cast<int>(B), lm_head_vocab_,
-                         /*inv_temperature=*/1.0f, s, reinterpret_cast<int64_t>(top64_ws_dev_.data()));
-    const size_t row = static_cast<size_t>(topk) * 4;
-    R4DX_HIP_CHECK(hipMemcpy2DAsync(stage + sel_off_cand_, row, top64_ids_dev_.data(), R4DX_TOPK_LSE_K * 4, row,
-                                    static_cast<size_t>(B), hipMemcpyDeviceToDevice, stream.get()));
-    R4DX_HIP_CHECK(hipMemcpy2DAsync(stage + sel_off_unary_, row, top64_vals_dev_.data(), R4DX_TOPK_LSE_K * 4, row,
-                                    static_cast<size_t>(B), hipMemcpyDeviceToDevice, stream.get()));
+    run_body(/*use_dev_meta=*/false);
   }
-  ApplyLinear(stream, arena, selector_hidden_, xf_.data(),
-              reinterpret_cast<uint16_t*>(stage + sel_off_gate_), B);
 
   // THE one device->host copy of the round, followed by THE one synchronize.
   // ev1 goes BEFORE the readback, not after: a small async D2H into PINNED host memory can be

@@ -391,9 +391,14 @@ def native_build_command(kind: str, out: Path) -> list[str]:
         return [str(exe), "-x", "c++", "-DTRELLIS_CPU", "-march=native", *common, str(NATIVE_SRC)]
     if kind == "hip":
         bc = root / "lib" / "llvm" / "amdgcn" / "bitcode"
-        return [str(exe), "-x", "hip", f"--offload-arch={HIP_ARCH}", f"--rocm-path={root}",
+        rocm_path = root
+        lib_dir = root / "lib"
+        if sys.platform != "win32" and not (lib_dir / "libamdhip64.so").exists() and Path("/opt/rocm/lib/libamdhip64.so").exists():
+            rocm_path = Path("/opt/rocm")
+            lib_dir = rocm_path / "lib"
+        return [str(exe), "-x", "hip", f"--offload-arch={HIP_ARCH}", f"--rocm-path={rocm_path}",
                 f"--rocm-device-lib-path={bc}", *common, str(NATIVE_SRC),
-                f"-L{root / 'lib'}", "-lamdhip64"]
+                f"-L{lib_dir}", "-lamdhip64"]
     raise ValueError(kind)
 
 

@@ -162,14 +162,16 @@ set_tests_properties(test_trellis_decode test_trellis_input test_trellis_gemm te
 # rather than something a kernel stage should decide unilaterally.
 # test_fused_quant.cpp checks that the rmsnorm / residual_rmsnorm / silu_mul host entries throw on
 # an epilogue value they do not know (docs/trellis-kernel.md 5.3).
-set_source_files_properties(test_dflash_attn.cpp test_dflash_conv.cpp test_topk_lse.cpp
-                            test_rope_mrope3.cpp test_rotate_residual.cpp
-                            test_attn_gate_mul_hadamard.cpp test_trellis_decode.cpp
-                            test_trellis_input.cpp test_trellis_gemm.cpp test_fused_quant.cpp
-                            test_trellis_m256.cpp test_trellis_i8_gemm.cpp test_trellis_input_i8.cpp test_fake_quant_act.cpp test_fake_quant_w.cpp test_rope_proportional.cpp
-                            test_gemma_postnorm.cpp test_gemma_resid_f32.cpp test_rotate_residual_f32.cpp
-                            test_rep_penalty.cpp
-                            PROPERTIES COMPILE_OPTIONS "/EHc-")
+if(MSVC)
+  set_source_files_properties(test_dflash_attn.cpp test_dflash_conv.cpp test_topk_lse.cpp
+                              test_rope_mrope3.cpp test_rotate_residual.cpp
+                              test_attn_gate_mul_hadamard.cpp test_trellis_decode.cpp
+                              test_trellis_input.cpp test_trellis_gemm.cpp test_fused_quant.cpp
+                              test_trellis_m256.cpp test_trellis_i8_gemm.cpp test_trellis_input_i8.cpp test_fake_quant_act.cpp test_fake_quant_w.cpp test_rope_proportional.cpp
+                              test_gemma_postnorm.cpp test_gemma_resid_f32.cpp test_rotate_residual_f32.cpp
+                              test_rep_penalty.cpp
+                              PROPERTIES COMPILE_OPTIONS "/EHc-")
+endif()
 
 # test_attn_gate_mul_hadamard's kernel lives in r4dx_model_attention (src/model/attention), not
 # r4dx_kernels; so does r4dx_model_attn_gate_mul_bf16, test_trellis_input's v1 producer for the
@@ -287,12 +289,16 @@ target_include_directories(test_int8_gemm_proto_emu PRIVATE "${CMAKE_SOURCE_DIR}
 add_test(NAME test_int8_gemm_proto_emu COMMAND test_int8_gemm_proto_emu)
 # _Float16 arithmetic on the host: hardware conversions (F16C) instead of compiler-rt's, and the device source's
 # `#pragma unroll` loops that contain barriers cannot unroll on the CPU (harmless)
-target_compile_options(test_int8_gemm_proto_emu PRIVATE /clang:-mf16c /clang:-mavx2 /clang:-mfma /clang:-Wno-pass-failed /D_CRT_SECURE_NO_WARNINGS)
-# ... and compiler-rt's half <-> double helpers (__truncdfhf2: the f16 fma of the quantizer is done in double on x86)
-file(GLOB R4DX_CLANG_RT_BUILTINS "${R4D_ROCM_ROOT}/lib/llvm/lib/clang/*/lib/windows/clang_rt.builtins-x86_64.lib")
-if(R4DX_CLANG_RT_BUILTINS)
-  list(GET R4DX_CLANG_RT_BUILTINS 0 R4DX_CLANG_RT_BUILTINS_0)
-  target_link_libraries(test_int8_gemm_proto_emu PRIVATE "${R4DX_CLANG_RT_BUILTINS_0}")
+if(MSVC)
+  target_compile_options(test_int8_gemm_proto_emu PRIVATE /clang:-mf16c /clang:-mavx2 /clang:-mfma /clang:-Wno-pass-failed /D_CRT_SECURE_NO_WARNINGS)
+  # ... and compiler-rt's half <-> double helpers (__truncdfhf2: the f16 fma of the quantizer is done in double on x86)
+  file(GLOB R4DX_CLANG_RT_BUILTINS "${R4D_ROCM_ROOT}/lib/llvm/lib/clang/*/lib/windows/clang_rt.builtins-x86_64.lib")
+  if(R4DX_CLANG_RT_BUILTINS)
+    list(GET R4DX_CLANG_RT_BUILTINS 0 R4DX_CLANG_RT_BUILTINS_0)
+    target_link_libraries(test_int8_gemm_proto_emu PRIVATE "${R4DX_CLANG_RT_BUILTINS_0}")
+  endif()
+else()
+  target_compile_options(test_int8_gemm_proto_emu PRIVATE -mf16c -mavx2 -mfma -Wno-pass-failed)
 endif()
 set_tests_properties(test_int8_gemm_proto_emu PROPERTIES TIMEOUT 1200)
 
@@ -336,31 +342,31 @@ target_link_libraries(tool_attn_prefill_precision PRIVATE r4dx_core r4dx_kernels
 # and r4dx_model_attention for the attention gate-mul pair it times (q2ab's Hadamard form against the
 # plain one v1 runs), and catches the raw GEMM's rejections of illegal tunings, hence /EHc-.
 set(R4DX_TQ_BENCH_SRC "${CMAKE_CURRENT_SOURCE_DIR}/tool_trellis_gemm_bench_kernels.hip")
-set(R4DX_TQ_BENCH_OBJ "${CMAKE_CURRENT_BINARY_DIR}/objs/tool_trellis_gemm_bench_kernels.obj")
+set(R4DX_TQ_BENCH_OBJ "${CMAKE_CURRENT_BINARY_DIR}/objs/tool_trellis_gemm_bench_kernels${R4D_OBJ_EXT}")
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/objs")
 set(R4DX_TQ_BENCH_FLAGS
   -O3 -std=c++17 --offload-arch=${R4D_GFX_ARCH}
   -Wno-unused-result -ffp-contract=off
   --rocm-path=${R4D_ROCM_ROOT}
   -DNDEBUG
-  -D_DLL -D_MT -Xclang --dependent-lib=msvcrt
+  ${R4D_HIPCC_PLATFORM_FLAGS}
   -I "${CMAKE_SOURCE_DIR}/third_party/libr4d"
   # clock_probe_device.h: the clock probe and timer stamp, shared with r4dx's in-model probe.
   -I "${CMAKE_SOURCE_DIR}/src/model/kernels"
 )
-if(EXISTS "${R4D_ROCM_ROOT}/lib/llvm/amdgcn/bitcode")
-  list(APPEND R4DX_TQ_BENCH_FLAGS --rocm-device-lib-path=${R4D_ROCM_ROOT}/lib/llvm/amdgcn/bitcode)
+if(EXISTS "${R4D_DEVICE_LIB_PATH}")
+  list(APPEND R4DX_TQ_BENCH_FLAGS --rocm-device-lib-path=${R4D_DEVICE_LIB_PATH})
 endif()
 add_custom_command(
   OUTPUT "${R4DX_TQ_BENCH_OBJ}"
   COMMAND "${CMAKE_COMMAND}" -E env
-          "PATH=${R4D_ROCM_ROOT}/bin;${R4D_ROCM_ROOT}/lib/llvm/bin;$ENV{PATH}"
-          "${R4D_ROCM_ROOT}/bin/hipcc.exe" ${R4DX_TQ_BENCH_FLAGS} -c "${R4DX_TQ_BENCH_SRC}"
+          "PATH=${R4D_ROCM_BIN}${R4D_PATH_SEP}${R4D_ROCM_LLVM_BIN}${R4D_PATH_SEP}$ENV{PATH}"
+          "${R4D_HIPCC}" ${R4DX_TQ_BENCH_FLAGS} -c "${R4DX_TQ_BENCH_SRC}"
           -o "${R4DX_TQ_BENCH_OBJ}"
   DEPENDS "${R4DX_TQ_BENCH_SRC}" "${CMAKE_SOURCE_DIR}/third_party/libr4d/r4d_trellis_dq.h"
           "${CMAKE_SOURCE_DIR}/third_party/libr4d/r4d_gdn_wmma.h"
           "${CMAKE_SOURCE_DIR}/src/model/kernels/clock_probe_device.h"
-  COMMENT "hipcc (${R4D_GFX_ARCH}) tool_trellis_gemm_bench_kernels.obj"
+  COMMENT "hipcc (${R4D_GFX_ARCH}) tool_trellis_gemm_bench_kernels${R4D_OBJ_EXT}"
   VERBATIM
 )
 set_source_files_properties("${R4DX_TQ_BENCH_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
@@ -368,7 +374,9 @@ add_executable(tool_trellis_gemm_bench tool_trellis_gemm_bench.cpp "${R4DX_TQ_BE
 target_include_directories(tool_trellis_gemm_bench BEFORE PRIVATE ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(tool_trellis_gemm_bench PRIVATE r4dx_model_linear r4dx_model_attention r4dx_core
                       r4dx_kernels r4d_core)
-set_source_files_properties(tool_trellis_gemm_bench.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+if(MSVC)
+  set_source_files_properties(tool_trellis_gemm_bench.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+endif()
 
 # ---- tensor-parallel all-reduce, phase P3 (docs/tp.md 6.3, 10.1) ---------------------------------
 # All four link r4dx_tp (src/model/tp: TpGroup, HostMailboxComm) and share tp_ar_harness.h. They call
@@ -402,8 +410,10 @@ foreach(t tool_tp_ar_stress tool_tp_ar_latency tool_tp_submit_probe)
   add_executable(${t} ${t}.cpp)
   target_link_libraries(${t} PRIVATE r4dx_tp r4dx_core r4dx_kernels r4d_core)
 endforeach()
-set_source_files_properties(test_tp_allreduce_cpu_peer.cpp test_tp_allreduce_2gpu.cpp tool_tp_ar_stress.cpp
-                            tool_tp_ar_latency.cpp tool_tp_submit_probe.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+if(MSVC)
+  set_source_files_properties(test_tp_allreduce_cpu_peer.cpp test_tp_allreduce_2gpu.cpp tool_tp_ar_stress.cpp
+                              tool_tp_ar_latency.cpp tool_tp_submit_probe.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+endif()
 
 # test_fused_quant (docs/r9700.md R2/P2) additionally needs r4dx_model_kernels for
 # r4dx_model_cast_bf16_to_f16 (the "old" w4a16 cast path it byte-diffs the new fused f16 epilogue
@@ -420,7 +430,9 @@ target_link_libraries(test_fused_quant PRIVATE r4dx_model_kernels)
 foreach(t test_lfm2_shortconv test_lfm2_router test_lfm2_moe test_lfm2_rope_norm64)
   add_executable(${t} ${t}.cpp)
   target_link_libraries(${t} PRIVATE r4dx_core r4dx_kernels r4d_core)
-  set_source_files_properties(${t}.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+  if(MSVC)
+    set_source_files_properties(${t}.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+  endif()
   add_test(NAME ${t} COMMAND ${t})
   set_tests_properties(${t} PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=1")
 endforeach()
@@ -449,7 +461,9 @@ target_include_directories(test_w8a16_ref_cpu PRIVATE "${CMAKE_SOURCE_DIR}/src/c
 add_executable(test_w8a16_gemm test_w8a16_gemm.cpp)
 target_link_libraries(test_w8a16_gemm PRIVATE r4dx_core r4dx_kernels r4d_core)
 target_include_directories(test_w8a16_gemm PRIVATE "${CMAKE_SOURCE_DIR}/src/convert/include")
-set_source_files_properties(test_w8a16_gemm.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+if(MSVC)
+  set_source_files_properties(test_w8a16_gemm.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+endif()
 add_test(NAME test_w8a16_gemm COMMAND test_w8a16_gemm)
 set_tests_properties(test_w8a16_gemm PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=1")
 # test_iqr_gemm: GPU, the IQR rot128 / iqrmad kernels (docs/qwen4moe-iqr.md) against CPU references.
@@ -464,7 +478,9 @@ set_tests_properties(test_iqr_gemm PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=1
 add_executable(tool_w8a16_gemm_bench tool_w8a16_gemm_bench.cpp)
 target_link_libraries(tool_w8a16_gemm_bench PRIVATE r4dx_core r4dx_kernels r4d_core)
 # /EHc-: the sweep skips illegal geometries by catching the launchers' throws.
-set_source_files_properties(tool_w8a16_gemm_bench.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+if(MSVC)
+  set_source_files_properties(tool_w8a16_gemm_bench.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+endif()
 
 # ---- Inkling2 (docs/inkling2-plan.md 4.1, 5) ------------------------------------------------------------------------
 # test_mxfp8_ref_cpu: pure CPU, tests/kernels/mxfp8_ref.hpp (the kernel-exact reference of r4dx_gemm_mxfp8_nt) against the
@@ -486,13 +502,19 @@ foreach(t test_mxfp8_gemm test_inkling2_kernels)
   add_executable(${t} ${t}.cpp)
   target_link_libraries(${t} PRIVATE r4dx_core r4dx_kernels r4d_core)
   target_include_directories(${t} PRIVATE "${CMAKE_SOURCE_DIR}/src/convert/include")
-  set_source_files_properties(${t}.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+  if(MSVC)
+    set_source_files_properties(${t}.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+  endif()
   add_test(NAME ${t} COMMAND ${t})
   set_tests_properties(${t} PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=1" LABELS inkling2_gpu)
 endforeach()
 add_executable(tool_mxfp8_gemm_bench tool_mxfp8_gemm_bench.cpp)
 target_link_libraries(tool_mxfp8_gemm_bench PRIVATE r4dx_core r4dx_kernels r4d_core)
-set_source_files_properties(tool_mxfp8_gemm_bench.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+if(MSVC)
+  set_source_files_properties(tool_mxfp8_gemm_bench.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+endif()
 add_executable(tool_mxfp8_moe_prefill_bench tool_mxfp8_moe_prefill_bench.cpp)
 target_link_libraries(tool_mxfp8_moe_prefill_bench PRIVATE r4dx_core r4dx_kernels r4d_core)
-set_source_files_properties(tool_mxfp8_moe_prefill_bench.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+if(MSVC)
+  set_source_files_properties(tool_mxfp8_moe_prefill_bench.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+endif()

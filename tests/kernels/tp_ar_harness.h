@@ -635,7 +635,10 @@ struct TpSetup {
     eps.resize(static_cast<size_t>(pool.World()));
     streams.resize(static_cast<size_t>(pool.World()));
     clock_khz.assign(static_cast<size_t>(pool.World()), 0.0);
-    pool.RunOne(0, [&] { group->AllocateMailbox(); });
+    pool.RunOne(0, [&] {
+      group->AllocateMailbox();
+      if (pool.World() >= 2) (void)group->TryPrepareP2P(pool.Device(0), pool.Device(1));
+    });
     pool.RunAll([&](int r) {
       clock_khz[static_cast<size_t>(r)] = tp::CheckWallClockRate();
       streams[static_cast<size_t>(r)] = std::make_unique<core::Stream>();

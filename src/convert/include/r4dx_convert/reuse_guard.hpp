@@ -107,8 +107,8 @@ inline std::string ContainerDataSha256(std::vector<std::pair<std::string, std::s
 
 // sha256 of a whole file, streamed (8 MiB at a time). `bytes_out`: the file's length.
 inline std::string Sha256File(const std::string& path, uint64_t* bytes_out = nullptr) {
-  // Wide open, like every other path open in this component (non-ASCII paths on an ANSI codepage).
-  std::ifstream f(Utf8ToWide(path).c_str(), std::ios::binary);
+  // Wide open on Windows, like every other path open in this component (non-ASCII paths on an ANSI codepage).
+  std::ifstream f(Utf8ToPath(path), std::ios::binary);
   if (!f) throw std::runtime_error("cannot open " + path + " to hash it");
   Sha256 h;
   std::vector<char> buf(static_cast<size_t>(8) << 20);
@@ -152,6 +152,7 @@ inline std::vector<FileDigest> Sha256Files(const std::vector<std::string>& paths
   return out;
 }
 
+#ifdef _WIN32
 // A loaded module's file path (GetModuleFileNameW), UTF-8; nullptr = the running executable.
 inline std::string ModulePath(HMODULE module = nullptr) {
   std::wstring buf(1024, L'\0');
@@ -180,6 +181,18 @@ inline nlohmann::json RuntimeModulesIdentity() {
   }
   return j;
 }
+#else
+inline std::string ExecutablePath() {
+  std::error_code ec;
+  const std::filesystem::path p = std::filesystem::read_symlink("/proc/self/exe", ec);
+  if (ec || p.empty()) throw std::runtime_error("read_symlink(/proc/self/exe) failed");
+  return p.string();
+}
+
+inline nlohmann::json RuntimeModulesIdentity() {
+  return nlohmann::json{{"platform", "linux"}};
+}
+#endif
 
 // The CPU, as far as it can choose a code path. The same ucrtbase.dll picks its transcendental
 // implementation at run time -- the FMA3 one when the CPU (and the OS's saved AVX state) has it and
@@ -245,10 +258,10 @@ struct CheckpointFiles {
 };
 
 inline CheckpointFiles ReadCheckpointIndex(const std::string& dir) {
-  const std::string index_path = dir + "\\model.safetensors.index.json";
+  const std::string index_path = (Utf8ToPath(dir) / "model.safetensors.index.json").string();
   CheckpointFiles cf;
   {
-    std::ifstream f(Utf8ToWide(index_path).c_str(), std::ios::binary);
+    std::ifstream f(Utf8ToPath(dir) / "model.safetensors.index.json", std::ios::binary);
     if (!f) throw std::runtime_error("reuse guard: cannot open " + index_path);
     std::ostringstream ss;
     ss << f.rdbuf();
@@ -344,7 +357,7 @@ struct BaselineContainer {
     auto b = std::make_unique<BaselineContainer>();
     b->path = path;
     {
-      std::ifstream f(Utf8ToWide(path).c_str(), std::ios::binary);
+      std::ifstream f(Utf8ToPath(path), std::ios::binary);
       if (!f) throw std::runtime_error("--reuse-tensors-from: cannot open baseline " + path);
       uint64_t hl = 0;
       f.read(reinterpret_cast<char*>(&hl), 8);

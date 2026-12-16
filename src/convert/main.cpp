@@ -1477,7 +1477,7 @@ std::string ReadFile(const std::string& path) {
   // Wide open (MSVC ifstream(const wchar_t*) extension), not narrow fopen/ifstream(path) --
   // consistent with SafetensorsReader's CreateFileW so a non-ASCII --input path on a non-UTF-8
   // ANSI codepage resolves to the same file both places (review finding, minor).
-  std::ifstream f(r4dx_convert::Utf8ToWide(path).c_str(), std::ios::binary);
+  std::ifstream f(r4dx_convert::Utf8ToPath(path), std::ios::binary);
   if (!f) throw std::runtime_error("cannot open " + path);
   std::ostringstream ss;
   ss << f.rdbuf();
@@ -1536,7 +1536,7 @@ nlohmann::json BuildReuseGuard(const AppArgs& args, const std::string& config_te
   const CheckpointFiles cf = ReadCheckpointIndex(args.input);
   const std::vector<std::pair<std::string, std::string>> hess = ldlq.HessianFiles();
   std::vector<std::string> paths;
-  for (const auto& s : cf.shards) paths.push_back(args.input + "\\" + s);
+  for (const auto& s : cf.shards) paths.push_back(hessian_detail::JoinPath(args.input, s));
   for (const auto& h : hess) paths.push_back(h.second);
   const std::vector<FileDigest> dig = Sha256Files(paths, threads);
   g["checkpoint"] = CheckpointIdentity(
@@ -1831,7 +1831,7 @@ ReusePlan PlanReuse(const r4dx_convert::BaselineContainer& b, const ContainerWri
 // --rotation reads it: the oracle then folds weights and Hessians with exactly the converter's Q / Hb,
 // not a re-implementation of the seed's generator. Reads config.json only.
 int RunRotationOut(const AppArgs& args) {
-  const std::string config_text = ReadFile(args.input + "\\config.json");
+  const std::string config_text = ReadFile(r4dx_convert::hessian_detail::JoinPath(args.input, "config.json"));
   const nlohmann::json config = nlohmann::json::parse(config_text);
   if (config.value("model_type", std::string()) == r4dx_convert::qwen4moe::kModelArch)
     throw std::runtime_error("--rotation-out: qwen4_moe checkpoints are not rotated (--rotate is refused for them)");
@@ -1855,7 +1855,7 @@ int RunRotationOut(const AppArgs& args) {
   }
   std::string h = header.dump();
   h.append((8 - h.size() % 8) % 8, ' ');
-  std::ofstream f(r4dx_convert::Utf8ToWide(args.rotation_out).c_str(), std::ios::binary | std::ios::trunc);
+  std::ofstream f(r4dx_convert::Utf8ToPath(args.rotation_out), std::ios::binary | std::ios::trunc);
   if (!f) throw std::runtime_error("--rotation-out: cannot open " + args.rotation_out + " for writing");
   const uint64_t hlen = h.size();
   f.write(reinterpret_cast<const char*>(&hlen), 8);
@@ -1875,7 +1875,7 @@ int RunRotationOut(const AppArgs& args) {
 
 int RunConvert(const AppArgs& args) {
   const int threads = ResolveThreads(args.threads);
-  const std::string config_text = ReadFile(args.input + "\\config.json");
+  const std::string config_text = ReadFile(r4dx_convert::hessian_detail::JoinPath(args.input, "config.json"));
   const nlohmann::json config = nlohmann::json::parse(config_text);
   // LFM2 (lfm2_layout.hpp): config.json is FLAT (no text_config) and the LFM branch below registers its own tensors.
   const bool is_lfm2 = config.value("model_type", std::string()) == r4dx_convert::lfm2::kModelArch;

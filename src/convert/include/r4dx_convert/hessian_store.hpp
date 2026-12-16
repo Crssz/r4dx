@@ -83,7 +83,11 @@ inline std::string JoinPath(const std::string& dir, const std::string& name) {
   if (dir.empty()) return name;
   const char last = dir.back();
   if (last == '/' || last == '\\') return dir + name;
+#ifdef _WIN32
   return dir + "\\" + name;
+#else
+  return dir + "/" + name;
+#endif
 }
 
 template <typename T>
@@ -94,7 +98,7 @@ T ReadLe(const unsigned char* p) {
 }
 
 inline std::string ReadWholeFile(const std::string& path, const char* who) {
-  std::ifstream f(Utf8ToWide(path).c_str(), std::ios::binary);
+  std::ifstream f(Utf8ToPath(path), std::ios::binary);
   if (!f) throw std::runtime_error(std::string(who) + ": cannot open " + path);
   std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
   if (f.bad()) throw std::runtime_error(std::string(who) + ": read failed for " + path);
@@ -111,7 +115,7 @@ struct HessHeader {
 // reserved bytes, K > 0, rows > 0, and the exact file size for K. Leaves `f` positioned at the
 // packed triangle. Shared by ReadHessFile and HessianStore::CheckFile (the planning-time check).
 inline HessHeader OpenHessFile(const std::string& path, const std::string& who, std::ifstream& f) {
-  f.open(Utf8ToWide(path).c_str(), std::ios::binary);
+  f.open(Utf8ToPath(path), std::ios::binary);
   if (!f) throw std::runtime_error(who + ": cannot open");
 
   f.seekg(0, std::ios::end);

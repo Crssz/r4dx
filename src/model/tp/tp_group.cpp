@@ -14,6 +14,7 @@
 #include "r4dx/core/device_buffer.hpp"
 #include "r4dx/core/error.hpp"
 #include "r4dx/core/stream.hpp"
+#include "r4dx/platform.hpp"
 
 namespace r4dx::model::tp {
 
@@ -189,6 +190,33 @@ void TpGroup::AllocateMailbox() {
   R4DX_HIP_CHECK(hipHostMalloc(&h, layout_.bytes, hipHostMallocCoherent | hipHostMallocMapped | hipHostMallocPortable));
   host_ = static_cast<uint8_t*>(h);
   ResetMailbox(SeqBase());
+}
+
+bool TpGroup::TryPrepareP2P(int dev0, int dev1) {
+  p2p_wanted_ = false;
+  p2p_devices_ = {-1, -1};
+  p2p_active_.store(false, std::memory_order_relaxed);
+  if (mode_ != Mode::kReal) return false;
+  const std::string env = r4dx::GetEnv("R4DX_TP_P2P");
+  if (env == "0" || env == "off" || env == "false") {
+    std::fprintf(stderr, "[r4dx-tp] P2P disabled by R4DX_TP_P2P; using host mailbox\n");
+    return false;
+  }
+  if (dev0 == dev1 || dev0 < 0 || dev1 < 0) return false;
+  int can01 = 0, can10 = 0;
+  const hipError_t e01 = hipDeviceCanAccessPeer(&can01, dev0, dev1);
+  if (e01 != hipSuccess) (void)hipGetLastError();
+  const hipError_t e10 = hipDeviceCanAccessPeer(&can10, dev1, dev0);
+  if (e10 != hipSuccess) (void)hipGetLastError();
+  if (e01 == hipSuccess && e10 == hipSuccess && can01 == 1 && can10 == 1) {
+    p2p_devices_ = {dev0, dev1};
+    p2p_wanted_ = true;
+    return true;
+  }
+  std::fprintf(stderr,
+               "[r4dx-tp] P2P unavailable between HIP devices %d and %d (can01=%d, can10=%d); using host mailbox\n",
+               dev0, dev1, can01, can10);
+  return false;
 }
 
 void TpGroup::ResetMailbox(uint32_t seq_base) {

@@ -20,6 +20,7 @@
 #include "audio_embed.h"
 #include "audio_frames.h"
 #include "nlohmann/json.hpp"
+#include "r4dx/platform.hpp"
 #include "r4dx_convert/safetensors_reader.hpp"
 
 #ifndef R4DX_AUDIO_GOLDEN_DIR
@@ -40,11 +41,8 @@ int g_fail = 0;
 int main() {
   using namespace r4dx::audio;
   std::string dir = R4DX_AUDIO_GOLDEN_DIR;
-  char* env_dir = nullptr;
-  size_t env_len = 0;
-  if (_dupenv_s(&env_dir, &env_len, "R4DX_AUDIO_GOLDEN_DIR") == 0 && env_dir != nullptr) {
+  if (const std::string env_dir = r4dx::GetEnv("R4DX_AUDIO_GOLDEN_DIR"); !env_dir.empty()) {
     dir = env_dir;
-    std::free(env_dir);
   }
   const std::string st_path = dir + "/audio_golden.safetensors", js_path = dir + "/audio_semantics.json";
   std::ifstream js_in(js_path);

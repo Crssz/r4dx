@@ -24,7 +24,7 @@ namespace r4dx_convert {
 // the whole thing is unnecessary for "does this container still match the source file I built it
 // from" purposes; the task spec asks for "sha256 of its first 1 MiB").
 inline std::string Sha256HexOfFilePrefix(const std::string& path, size_t n) {
-  std::ifstream f(Utf8ToWide(path).c_str(), std::ios::binary);
+  std::ifstream f(Utf8ToPath(path), std::ios::binary);
   if (!f) throw std::runtime_error("dflash2_container: cannot open " + path + " for hashing");
   std::vector<char> buf(n);
   f.read(buf.data(), static_cast<std::streamsize>(n));

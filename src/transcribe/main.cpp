@@ -1,3 +1,4 @@
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -6,6 +7,7 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#endif
 
 #include <cstdio>
 #include <filesystem>
@@ -88,6 +90,7 @@ bool AllTargetsExist(const OutputTarget& tgt, const r4dx::transcribe::OutputForm
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
   SetConsoleOutputCP(CP_UTF8);
   SetConsoleCP(CP_UTF8);
 
@@ -107,6 +110,7 @@ int main(int argc, char** argv) {
     argc = w_argc;
     argv = utf8_argv.data();
   }
+#endif
 
   r4dx::transcribe::TranscribeCliArgs args;
   try {
@@ -125,8 +129,8 @@ int main(int argc, char** argv) {
 
   try {
     const fs::path model_p = r4dx::transcribe::Utf8ToPath(args.model_dir);
-    if (!fs::exists(model_p) || !fs::exists(model_p / L"config.json") ||
-        !fs::exists(model_p / L"tokenizer.json")) {
+    if (!fs::exists(model_p) || !fs::exists(model_p / "config.json") ||
+        !fs::exists(model_p / "tokenizer.json")) {
       std::fprintf(stderr,
                    "Error: MOSS-Transcribe-Diarize checkpoint not found in '%s'.\n"
                    "Download it first with:\n"

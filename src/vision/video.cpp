@@ -16,6 +16,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 #include "nlohmann/json.hpp"
@@ -100,8 +105,62 @@ std::vector<uint8_t> RunCapture(const std::string& exe, const std::vector<std::s
   return out;
 }
 #else
-std::vector<uint8_t> RunCapture(const std::string&, const std::vector<std::string>&, const std::filesystem::path&) {
-  throw std::runtime_error("video decode is implemented for Windows only");
+std::vector<uint8_t> RunCapture(const std::string& exe, const std::vector<std::string>& args,
+                                const std::filesystem::path& err_file) {
+  int pipefd[2] = {-1, -1};
+  if (::pipe(pipefd) != 0) throw std::runtime_error("video: pipe failed");
+  (void)::fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+  const int err_fd = ::open(err_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+    if (err_fd >= 0) ::close(err_fd);
+    throw std::runtime_error("video: fork failed");
+  }
+  if (pid == 0) {
+    ::dup2(pipefd[1], STDOUT_FILENO);
+    if (err_fd >= 0) ::dup2(err_fd, STDERR_FILENO);
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+    if (err_fd >= 0) ::close(err_fd);
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 2);
+    argv.push_back(const_cast<char*>(exe.c_str()));
+    for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    ::execvp(exe.c_str(), argv.data());
+    ::_exit(127);
+  }
+  ::close(pipefd[1]);
+  if (err_fd >= 0) ::close(err_fd);
+  std::vector<uint8_t> out;
+  std::vector<uint8_t> buf(size_t{1} << 20);
+  for (;;) {
+    const ssize_t got = ::read(pipefd[0], buf.data(), buf.size());
+    if (got > 0) {
+      out.insert(out.end(), buf.begin(), buf.begin() + got);
+    } else if (got == 0) {
+      break;
+    } else if (errno != EINTR) {
+      break;
+    }
+  }
+  ::close(pipefd[0]);
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  const int code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+  if (code != 0) {
+    std::ifstream f(err_file, std::ios::binary);
+    std::string msg((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (msg.size() > 600) msg = msg.substr(0, 600);
+    if (code == 127 && msg.empty()) {
+      throw std::runtime_error("video: cannot start " + exe + " (install ffmpeg or set R4DX_FFMPEG / R4DX_FFPROBE)");
+    }
+    throw std::runtime_error(exe + " failed (exit " + std::to_string(code) + "): " + msg);
+  }
+  return out;
 }
 #endif
 
@@ -227,7 +286,12 @@ PreprocessedVideo DecodeAndPreprocessVideo(const uint8_t* data, size_t size, con
   if (data == nullptr || size == 0) throw std::runtime_error("video data is empty");
   TempFiles tmp;
   std::random_device rd;
-  const std::string tag = std::to_string(static_cast<unsigned long>(GetCurrentProcessId())) + "_" + std::to_string(rd()) + std::to_string(rd());
+#ifdef _WIN32
+  const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+  const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+  const std::string tag = std::to_string(pid) + "_" + std::to_string(rd()) + std::to_string(rd());
   const std::filesystem::path dir = std::filesystem::temp_directory_path();
   const std::filesystem::path in = dir / ("r4dx_video_" + tag + ".bin");
   const std::filesystem::path err = dir / ("r4dx_video_" + tag + ".err");

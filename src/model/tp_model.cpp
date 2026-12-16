@@ -20,14 +20,9 @@
 #include "pp_model.h"
 #include "r4dx/core/device_buffer.hpp"
 #include "r4dx/core/error.hpp"
+#include "r4dx/platform.hpp"
 #include "tp/tp_comm_noop.h"
 #include "tp_hybrid.h"
-
-// Thread names for the debugger / ETW (docs/tp.md 2.2: "r4dx-tp-rank<r>"), declared by hand rather
-// than through <windows.h>, whose macros would leak into every header below. Same signature as
-// processthreadsapi.h (HRESULT = long, HANDLE = void*, PCWSTR = const wchar_t*).
-extern "C" __declspec(dllimport) long __stdcall SetThreadDescription(void* thread, const wchar_t* description);
-extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread();
 
 namespace r4dx::model {
 
@@ -79,16 +74,7 @@ int VisibleDeviceCount() {
   return n;
 }
 
-// An environment variable's value, or "" (a CRT call, not HIP). _dupenv_s: getenv is deprecated
-// under the MSVC CRT.
-std::string GetEnvVar(const char* name) {
-  char* v = nullptr;
-  size_t len = 0;
-  std::string out;
-  if (_dupenv_s(&v, &len, name) == 0 && v != nullptr) out = v;
-  std::free(v);
-  return out;
-}
+std::string GetEnvVar(const char* name) { return r4dx::GetEnv(name); }
 
 std::string HipVisibleDevices() { return GetEnvVar("HIP_VISIBLE_DEVICES"); }
 
@@ -331,8 +317,8 @@ std::unique_ptr<TpModel> TpModel::Load(const ModelOptions& opts, const TpOptions
         rank,
         [dev, rank] {
           R4DX_HIP_CHECK(hipSetDevice(dev));
-          const std::wstring name = L"r4dx-tp-rank" + std::to_wstring(rank);
-          (void)SetThreadDescription(GetCurrentThread(), name.c_str());
+          const std::string name = "r4dx-tp-rank" + std::to_string(rank);
+          r4dx::SetCurrentThreadName(name.c_str());
         },
         &m->done_, m->timing_);
     m->ranks_.push_back(std::move(s));
@@ -434,7 +420,10 @@ std::unique_ptr<TpModel> TpModel::Load(const ModelOptions& opts, const TpOptions
       // The pinned mailbox both GPUs map (docs/tp.md 6.3.2), allocated on rank 0's thread and reset
       // in the same call (flags := the session base, N32): hipHostMalloc does not promise zeroed
       // memory. ~TpModel frees it on rank 0's thread too, after both endpoints are gone.
-      m->Run({0}, [group](RankSlot&) { group->AllocateMailbox(); }, CmdKind::kPlain, kNoStall);
+      m->Run({0}, [group, &devices](RankSlot&) {
+        group->AllocateMailbox();
+        (void)group->TryPrepareP2P(devices[0], devices[1]);
+      }, CmdKind::kPlain, kNoStall);
     }
     m->Run(m->AllSlots(),
            [group](RankSlot& s) { s.endpoint = group->CreateEndpoint(s.rank, &s.worker->Heartbeat()); },

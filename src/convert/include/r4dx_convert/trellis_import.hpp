@@ -23,8 +23,12 @@
 //                      FWHT-128 the reconstruction W_hat = diag(suh) P_K Q P_N diag(svh) needs.
 #pragma once
 
+#ifdef _WIN32
 #include <io.h>     // _commit, _fileno (PatchContainerHeader)
 #include <share.h>  // _SH_DENYWR (PatchContainerHeader)
+#endif
+
+#include "r4dx/platform.hpp"
 
 #include <algorithm>
 #include <array>
@@ -257,13 +261,17 @@ inline void PatchContainerHeader(const std::string& path, const std::string& fro
                                  const std::string& to) {
   if (from.size() != to.size())
     throw std::logic_error("PatchContainerHeader: replacement differs in length");
+#ifdef _WIN32
   std::FILE* f = _wfsopen(Utf8ToWide(path).c_str(), L"r+b", _SH_DENYWR);
+#else
+  std::FILE* f = std::fopen(path.c_str(), "r+b");
+#endif
   if (!f) throw std::runtime_error("cannot reopen " + path + " to patch its header");
   auto fail = [&](const std::string& why) {
     std::fclose(f);
     throw std::runtime_error("patching " + path + "'s header: " + why);
   };
-  if (_commit(_fileno(f)) != 0) fail("flushing the data to disk before the patch failed");
+  if (r4dx::FCommit(f) != 0) fail("flushing the data to disk before the patch failed");
   uint64_t n = 0;
   if (std::fread(&n, 1, 8, f) != 8 || n == 0 || n > (uint64_t{1} << 30)) fail("bad header length");
   std::string h(static_cast<size_t>(n), '\0');
@@ -271,9 +279,9 @@ inline void PatchContainerHeader(const std::string& path, const std::string& fro
   const size_t pos = h.find(from);
   if (pos == std::string::npos || h.find(from, pos + 1) != std::string::npos)
     fail("the text to patch does not occur exactly once");
-  if (_fseeki64(f, static_cast<int64_t>(8 + pos), SEEK_SET) != 0 ||
+  if (r4dx::FSeek64(f, static_cast<int64_t>(8 + pos), SEEK_SET) != 0 ||
       std::fwrite(to.data(), 1, to.size(), f) != to.size() || std::fflush(f) != 0 ||
-      _commit(_fileno(f)) != 0)
+      r4dx::FCommit(f) != 0)
     fail("write failed");
   if (std::fclose(f) != 0)
     throw std::runtime_error("closing " + path + " after the header patch failed");
@@ -978,7 +986,7 @@ class TrellisSource {
   };
 
   static std::string ReadAll(const std::string& path) {
-    std::ifstream f(Utf8ToWide(path).c_str(), std::ios::binary);
+    std::ifstream f(Utf8ToPath(path), std::ios::binary);
     if (!f) throw std::runtime_error("cannot open " + path);
     std::ostringstream ss;
     ss << f.rdbuf();

@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.28)
 
 # NEW CMP0091 lets CMAKE_MSVC_RUNTIME_LIBRARY below actually select the CRT (must be set before
-# project()). r4dx targets the dynamic CRT (/MD, msvcrt.dll family) to match the -D_DLL -D_MT
-# --dependent-lib=msvcrt flags third_party/CMakeLists.txt passes to hipcc for r4d_core.
+# project()). On Windows, r4dx targets the dynamic CRT (/MD, msvcrt.dll family) to match the
+# -D_DLL -D_MT --dependent-lib=msvcrt flags third_party/CMakeLists.txt passes to hipcc for r4d_core.
 cmake_policy(SET CMP0091 NEW)
 
 project(r4dx CXX)
@@ -10,7 +10,14 @@ project(r4dx CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+if(MSVC)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+endif()
+
+if(NOT WIN32)
+  find_package(Threads REQUIRED)
+  link_libraries(Threads::Threads)
+endif()
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -22,8 +29,12 @@ endif()
 if(NOT DEFINED R4DX_MODELS_ROOT)
   if(DEFINED ENV{R4DX_MODELS_ROOT} AND NOT "$ENV{R4DX_MODELS_ROOT}" STREQUAL "")
     set(R4DX_MODELS_ROOT "$ENV{R4DX_MODELS_ROOT}")
-  else()
+  elseif(WIN32)
     set(R4DX_MODELS_ROOT "E:/models")
+  elseif(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "")
+    set(R4DX_MODELS_ROOT "$ENV{HOME}/models")
+  else()
+    set(R4DX_MODELS_ROOT "/models")
   endif()
 endif()
 file(TO_CMAKE_PATH "${R4DX_MODELS_ROOT}" R4DX_MODELS_ROOT)
@@ -55,6 +66,55 @@ option(R4DX_BUILD_TRANSCRIBE "Build the MOSS-Transcribe-Diarize CLI (r4dx-transc
 # add_custom_command (see third_party/CMakeLists.txt) rather than enabling CMake's HIP language,
 # which fights clang-cl on this toolchain. Everything above r4d_core is plain MSVC/clang-cl C++
 # that links the resulting .obj/.lib the same way it would link any other static library.
+# ---- ROCm / HIP toolchain configuration (Windows & Linux) ----------------------------------------
+if(WIN32)
+  set(_r4d_rocm_default "C:/opt/rocm")
+  set(_r4d_hipcc_name "hipcc.exe")
+  set(R4D_OBJ_EXT ".obj")
+  set(R4D_PATH_SEP ";")
+  set(R4D_HIPCC_PLATFORM_FLAGS -D_DLL -D_MT -Xclang --dependent-lib=msvcrt)
+else()
+  if(EXISTS "/opt/rocm/bin/hipcc")
+    set(_r4d_rocm_default "/opt/rocm")
+  elseif(EXISTS "/usr/bin/hipcc")
+    set(_r4d_rocm_default "/usr")
+  else()
+    set(_r4d_rocm_default "/opt/rocm")
+  endif()
+  set(_r4d_hipcc_name "hipcc")
+  set(R4D_OBJ_EXT ".o")
+  set(R4D_PATH_SEP ":")
+  set(R4D_HIPCC_PLATFORM_FLAGS -fPIC)
+endif()
+
+set(R4D_ROCM_ROOT "${_r4d_rocm_default}" CACHE PATH "ROCm SDK root (hipcc under bin/, headers under include/hip)")
+set(R4D_GFX_ARCH "gfx1201" CACHE STRING "HIP offload arch")
+
+set(R4D_HIPCC "${R4D_ROCM_ROOT}/bin/${_r4d_hipcc_name}")
+set(R4D_ROCM_BIN "${R4D_ROCM_ROOT}/bin")
+set(R4D_ROCM_LLVM_BIN "${R4D_ROCM_ROOT}/lib/llvm/bin")
+if(EXISTS "${R4D_ROCM_ROOT}/lib/llvm/amdgcn/bitcode")
+  set(R4D_DEVICE_LIB_PATH "${R4D_ROCM_ROOT}/lib/llvm/amdgcn/bitcode")
+elseif(EXISTS "${R4D_ROCM_ROOT}/amdgcn/bitcode")
+  set(R4D_DEVICE_LIB_PATH "${R4D_ROCM_ROOT}/amdgcn/bitcode")
+else()
+  set(R4D_DEVICE_LIB_PATH "")
+endif()
+
+if(WIN32)
+  set(R4D_HIP_LIB "${R4D_ROCM_ROOT}/lib/amdhip64.lib")
+  set(R4D_HIPBLASLT_LIB "${R4D_ROCM_ROOT}/lib/libhipblaslt.dll.a")
+else()
+  find_library(R4D_HIP_LIB NAMES amdhip64 HINTS "${R4D_ROCM_ROOT}/lib" "${R4D_ROCM_ROOT}/lib64" "/opt/rocm/lib" "/usr/lib")
+  if(NOT R4D_HIP_LIB)
+    set(R4D_HIP_LIB amdhip64)
+  endif()
+  find_library(R4D_HIPBLASLT_LIB NAMES hipblaslt HINTS "${R4D_ROCM_ROOT}/lib" "${R4D_ROCM_ROOT}/lib64" "/opt/rocm/lib" "/usr/lib")
+  if(NOT R4D_HIPBLASLT_LIB)
+    set(R4D_HIPBLASLT_LIB hipblaslt)
+  endif()
+endif()
+
 add_subdirectory(third_party)   # -> r4d_core, r4dx_hip_runtime
 add_subdirectory(src/core)
 add_subdirectory(src/kernels)

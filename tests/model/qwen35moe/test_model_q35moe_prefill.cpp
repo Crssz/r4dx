@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "q35moe_model_util.h"
+#include "r4dx/platform.hpp"
 
 using namespace q35m;
 
@@ -183,9 +184,9 @@ int RunTest() {
     model->Prefill(part1);
     const std::vector<float> ref_warm = model->Prefill(part2);
     for (const char* chunk : {"512", "1024"}) {
-      _putenv_s("R4DX_Q35_CHUNK", chunk);
+      r4dx::SetEnv("R4DX_Q35_CHUNK", chunk);
       auto m2 = Qwen35MoeModel::Load(o);
-      _putenv_s("R4DX_Q35_CHUNK", "");
+      r4dx::SetEnv("R4DX_Q35_CHUNK", "");
       Check(m2->ChunkRows() == std::atoll(chunk), std::string("R4DX_Q35_CHUNK=") + chunk + " was not honoured");
       m2->Reset();
       const std::vector<float> lg = m2->Prefill(big);

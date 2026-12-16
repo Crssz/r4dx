@@ -107,6 +107,15 @@ bool GroupedMxfp8Supported(const Qwen4MoeConfig& cfg, const Qwen4MoeMoeMxfp8Poin
          cfg.num_experts_per_tok <= 16 && cfg.num_experts >= 1 && cfg.num_experts <= 256;
 }
 
+bool GroupedW8a16Supported(const Qwen4MoeConfig& cfg, const Qwen4MoeMoeW8a16Pointers& p) {
+  const auto group_ok = [](int g) { return g == 64 || g == 128; };
+  return p.gate_up_wq != nullptr && p.gate_up_ws != nullptr && p.down_wq != nullptr && p.down_ws != nullptr &&
+         group_ok(p.gate_up_group) && group_ok(p.down_group) && (cfg.hidden_size % p.gate_up_group) == 0 &&
+         (cfg.moe_intermediate_size % p.down_group) == 0 && ((2 * cfg.moe_intermediate_size) % 16) == 0 &&
+         (cfg.hidden_size % 16) == 0 && cfg.num_experts_per_tok >= 1 && cfg.num_experts_per_tok <= 16 &&
+         cfg.num_experts >= 1 && cfg.num_experts <= 256;
+}
+
 // R4DX_Q4_PROF_SKIP=<comma list of hc,gdn,qsa,moe,experts,ar,head; IQR prefill: iqr_rot,iqr_main,iqr_bf16>: PROFILING ONLY (the output is garbage). The named blocks
 // are not run, so the decode step's drop in wall time is their cost on the real (TP2) pipeline. Off when unset.
 bool ProfSkip(const char* key) {
@@ -237,6 +246,7 @@ struct LayerRt {
   bool grouped = false;                       // decode MoE takes the grouped trellis path (GroupedDecodeSupported)
   bool grouped_w4a16 = false;                 // decode & verify MoE takes the grouped w4a16 path (GroupedW4a16Supported)
   bool grouped_mx = false;  // with grouped_w4a16: the experts are MXFP8 (GroupedMxfp8Supported, docs/qwen4moe-fp8.md)
+  bool grouped_w8 = false;  // with grouped_w4a16: plain W8A16 experts (GroupedW8a16Supported)
   bool grouped_iqr = false;  // with grouped_w4a16: IQR experts (iqrmad / rotated w8a16 + bf16 outliers), docs/qwen4moe-iqr.md
   bool grouped_tq = false;   // with grouped_w4a16: trellis experts through the M-row kernels (TrellisRowsSupported)
   // The router, shared gate_proj, shared up_proj and shared_gate weights stacked along N ([E | si | si | 16] rows, the last
@@ -459,6 +469,7 @@ struct Qwen4MoeStage::Impl {
   bool iqr_xrot_valid = false;               // true while iqr_xrot holds rot128(x[0..T)) for the current block
   bool iqr_xrot_f32_valid = false;           // DecRotShare: iqr_rot_f32 holds the f32 rot128(x[0..T)) for this block
   void RunMoeExpertsMxfp8(LayerRt& L, const uint16_t* xr, int r, const uint16_t* sgl, int64_t gate_ld, uint16_t* blkr);
+  void RunMoeExpertsW8a16(LayerRt& L, const uint16_t* xr, int r, const uint16_t* sgl, int64_t gate_ld, uint16_t* blkr);
   void RunMoeExpertsIqr(LayerRt& L, const uint16_t* xr, int r, const uint16_t* sgl, int64_t gate_ld, uint16_t* blkr);
   // trellis experts (hidden 2048), every row count through the M-row kernels (docs/qwen4moe-trellis425.md)
   core::DeviceBuffer<uint16_t> tq_a0, tq_a1, tq_a0d;  // fp16 transformed inputs: kPairs * hidden (x2), kPairs * moe_inter
@@ -1149,6 +1160,10 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
       L->grouped_w4a16 = true;  // the same router / shared expert / chunking path, MXFP8 expert GEMMs
       L->grouped_mx = true;
     }
+    if (!L->grouped && !L->grouped_w4a16 && GroupedW8a16Supported(cfg, e.w8a16_ptrs)) {
+      L->grouped_w4a16 = true;  // the same router / shared expert / chunking path, W8A16 expert GEMMs
+      L->grouped_w8 = true;
+    }
     if (!L->grouped && !L->grouped_w4a16 && e.iqr_ptrs.kind != 0) {
       L->grouped_w4a16 = true;  // the same router / shared expert / chunking path, IQR expert GEMMs
       L->grouped_iqr = true;
@@ -1467,8 +1482,10 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     m.w4moe_shared_y = core::DeviceBuffer<uint16_t>(kRows * static_cast<size_t>(m.hidden));
     m.w4moe_shared_gate_logit = core::DeviceBuffer<uint16_t>(kRows);
     if (m.cat_n > 0) m.w4moe_cat_out = core::DeviceBuffer<uint16_t>(kRows * static_cast<size_t>(m.cat_n));
-    const bool any_mx = std::any_of(m.layers.begin(), m.layers.end(), [](const auto& lp) { return lp->grouped_mx || lp->grouped_iqr; }) ||
-                        (m.mtp_layer && (m.mtp_layer->grouped_mx || m.mtp_layer->grouped_iqr));
+    const bool any_mx =
+        std::any_of(m.layers.begin(), m.layers.end(),
+                    [](const auto& lp) { return lp->grouped_mx || lp->grouped_w8 || lp->grouped_iqr; }) ||
+        (m.mtp_layer && (m.mtp_layer->grouped_mx || m.mtp_layer->grouped_w8 || m.mtp_layer->grouped_iqr));
     if (any_mx) {
       m.mx_counts = core::DeviceBuffer<int32_t>(static_cast<size_t>(cfg.num_experts));
       m.mx_offsets = core::DeviceBuffer<int32_t>(static_cast<size_t>(cfg.num_experts) + 1);
@@ -2029,6 +2046,10 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t r
     RunMoeExpertsMxfp8(L, xr, r, sgl, gate_ld, blkr);
     return;
   }
+  if (L.grouped_w8) {
+    RunMoeExpertsW8a16(L, xr, r, sgl, gate_ld, blkr);
+    return;
+  }
   if (L.grouped_iqr) {
     RunMoeExpertsIqr(L, xr, r, sgl, gate_ld, blkr);
     return;
@@ -2172,6 +2193,76 @@ void Qwen4MoeStage::Impl::RunMoeExpertsMxfp8(LayerRt& L, const uint16_t* xr, int
                   qwen4moe::GroupedW4a16CombineRows(yp, pos, w4moe_weights.data(), w4moe_shared_y.data(), sgl, blkr, r,
                                                    top_k, H, s, gate_ld),
                   "mxfp8 moe combine");
+  PfMark("moe.combine");
+}
+
+// Plain W8A16 routed experts: per-pair device-indexed GEMV up to kW8DecodePairs pairs, else expert sort + grouped prefill GEMM.
+void Qwen4MoeStage::Impl::RunMoeExpertsW8a16(LayerRt& L, const uint16_t* xr, int r, const uint16_t* sgl,
+                                             int64_t gate_ld, uint16_t* blkr) {
+  if (ProfSkip("experts")) return;
+  const hipStream_t s = stream.get();
+  const auto P = [](const void* p) { return reinterpret_cast<int64_t>(p); };
+  const int64_t st = reinterpret_cast<int64_t>(s);
+  const Qwen4MoeMoeW8a16Pointers& w8 = L.moe_refs->w8a16_ptrs;
+  const int top_k = static_cast<int>(cfg.num_experts_per_tok);
+  const int H = static_cast<int>(cfg.hidden_size);
+  const int I = static_cast<int>(cfg.moe_intermediate_size);
+  const int E = static_cast<int>(cfg.num_experts);
+  const int pairs = r * top_k;
+  constexpr int kW8DecodePairs = 128;
+  uint16_t* const gu = w4moe_gu.data();
+  uint16_t* const act = w4moe_h_f16.data();
+  uint16_t* const yp = w4moe_yp.data();
+  const auto w8_tune = [](int N, int K, int m, int group) {
+    LinearTuning t = PickTuning(Layout::kW8a16, N, K, m, /*variant=*/group);
+    while (t.SK > 1 && (K % (t.SK * group) != 0 || t.WV * t.SK * 32 > 1024)) --t.SK;
+    while (t.WV > 1 && (t.WV * t.NPW * t.SK > 64 || t.WV * t.SK * 32 > 1024)) --t.WV;
+    return t;
+  };
+  const int32_t* pos = nullptr;
+  if (pairs <= kW8DecodePairs) {
+    const LinearTuning tg = w8_tune(2 * I, H, 1, w8.gate_up_group);
+    const LinearTuning td = w8_tune(H, I, 1, w8.down_group);
+    r4dx_gemm_w8a16_moe_decode(P(xr), P(w8.gate_up_wq), P(w8.gate_up_ws), P(w4moe_ids.data()), P(gu), pairs, top_k,
+                               E, H, 2 * I, w8.gate_up_group, tg.WV, tg.SK, tg.NPW, tg.NT, st);
+    PfMark("moe.gate_up");
+    qwen4moe::Check(kCtx, q4x_moe_silu_mul_bf16(gu, gu + I, act, pairs, I, 2 * I, 2 * I, s), "w8a16 moe silu_mul");
+    PfMark("moe.silu");
+    r4dx_gemm_w8a16_moe_decode(P(act), P(w8.down_wq), P(w8.down_ws), P(w4moe_ids.data()), P(yp), pairs, 1, E, I, H,
+                               w8.down_group, td.WV, td.SK, td.NPW, td.NT, st);
+    PfMark("moe.down");
+  } else {
+    r4dx_inkling2_moe_sort(P(w4moe_ids.data()), r, top_k, E, P(mx_counts.data()), P(mx_offsets.data()),
+                           P(mx_sorted.data()), P(mx_pos.data()), st);
+    r4dx_inkling2_moe_gather_bf16(P(xr), P(mx_sorted.data()), P(mx_xs.data()), pairs, top_k, H, H,
+                                  P(mx_offsets.data() + E), st);
+    PfMark("moe.plan");
+    const int m_tune = static_cast<int>(std::min<int64_t>(r, 64));
+    if (w8.gate_up_group == 128 && (H % 128) == 0 && ((2 * I) % 128) == 0) {
+      r4dx_iqr_w8_moe_prefill(P(mx_xs.data()), P(w8.gate_up_wq), P(w8.gate_up_ws), P(mx_offsets.data()), P(gu),
+                              pairs, E, H, 2 * I, st);
+    } else {
+      const LinearTuning tg = w8_tune(2 * I, H, m_tune, w8.gate_up_group);
+      r4dx_gemm_w8a16_moe_prefill(P(mx_xs.data()), P(w8.gate_up_wq), P(w8.gate_up_ws), P(mx_offsets.data()), P(gu),
+                                  pairs, E, H, 2 * I, w8.gate_up_group, tg.WV, tg.SK, tg.NPW, tg.NT, st);
+    }
+    PfMark("moe.gate_up");
+    qwen4moe::Check(kCtx, q4x_moe_silu_mul_bf16(gu, gu + I, act, pairs, I, 2 * I, 2 * I, s), "w8a16 moe silu_mul");
+    PfMark("moe.silu");
+    if (w8.down_group == 128 && (I % 128) == 0 && (H % 128) == 0) {
+      r4dx_iqr_w8_moe_prefill(P(act), P(w8.down_wq), P(w8.down_ws), P(mx_offsets.data()), P(yp), pairs, E, I, H, st);
+    } else {
+      const LinearTuning td = w8_tune(H, I, m_tune, w8.down_group);
+      r4dx_gemm_w8a16_moe_prefill(P(act), P(w8.down_wq), P(w8.down_ws), P(mx_offsets.data()), P(yp), pairs, E, I, H,
+                                  w8.down_group, td.WV, td.SK, td.NPW, td.NT, st);
+    }
+    PfMark("moe.down");
+    pos = mx_pos.data();
+  }
+  qwen4moe::Check(kCtx,
+                  qwen4moe::GroupedW4a16CombineRows(yp, pos, w4moe_weights.data(), w4moe_shared_y.data(), sgl, blkr, r,
+                                                   top_k, H, s, gate_ld),
+                  "w8a16 moe combine");
   PfMark("moe.combine");
 }
 

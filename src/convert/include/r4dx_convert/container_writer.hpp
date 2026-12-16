@@ -11,8 +11,10 @@
 // tensor's worth of packed bytes resident at a time -- never the whole model).
 #pragma once
 
+#ifdef _WIN32
 #include <io.h>     // _commit, _fileno (Sync)
 #include <share.h>  // _SH_DENYWR (FinalizeHeader)
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -26,6 +28,7 @@
 #include <vector>
 
 #include "nlohmann/json.hpp"
+#include "r4dx/platform.hpp"
 #include "r4dx_convert/safetensors_reader.hpp"  // Utf8ToWide -- see FinalizeHeader's _wfopen note
 #include "r4dx_convert/sha256.hpp"
 #include "r4dx_convert/threadpool.hpp"          // ParallelEach (ReadBackDigests)
@@ -78,7 +81,11 @@ class ContainerWriter {
     // the component on the same UTF-8-safe code path. _SH_DENYWR (not _wfopen_s, whose files are
     // not sharable at all): no other writer while this one holds the file, but ReadBackDigests'
     // own read handles may open it.
+#ifdef _WIN32
     file_ = _wfsopen(Utf8ToWide(path).c_str(), L"wb", _SH_DENYWR);
+#else
+    file_ = std::fopen(path.c_str(), "wb");
+#endif
     if (!file_) throw std::runtime_error("ContainerWriter: cannot create output file " + path);
     path_ = path;
     if (std::fwrite(&header_len, 1, 8, file_) != 8 ||
@@ -87,7 +94,7 @@ class ContainerWriter {
     // Pre-size the file so every WriteTensor() below is a pure seek+write, no growth races.
     const uint64_t total = data_start_ + cursor_;
     if (total > 8 + header_len) {
-      if (_fseeki64(file_, static_cast<int64_t>(total - 1), SEEK_SET) != 0)
+      if (r4dx::FSeek64(file_, static_cast<int64_t>(total - 1), SEEK_SET) != 0)
         throw std::runtime_error("ContainerWriter: pre-size seek failed");
       const char zero = 0;
       if (std::fwrite(&zero, 1, 1, file_) != 1)
@@ -112,7 +119,7 @@ class ContainerWriter {
     }
     {
       std::lock_guard<std::mutex> lock(io_mutex_);
-      if (_fseeki64(file_, static_cast<int64_t>(data_start_ + e.offset), SEEK_SET) != 0)
+      if (r4dx::FSeek64(file_, static_cast<int64_t>(data_start_ + e.offset), SEEK_SET) != 0)
         throw std::runtime_error("ContainerWriter: seek failed for " + name);
       if (nbytes > 0 && std::fwrite(data, 1, nbytes, file_) != nbytes)
         throw std::runtime_error("ContainerWriter: write failed for " + name);
@@ -136,7 +143,7 @@ class ContainerWriter {
     }
     {
       std::lock_guard<std::mutex> lock(io_mutex_);
-      if (_fseeki64(file_, static_cast<int64_t>(data_start_ + e.offset), SEEK_SET) != 0)
+      if (r4dx::FSeek64(file_, static_cast<int64_t>(data_start_ + e.offset), SEEK_SET) != 0)
         throw std::runtime_error("ContainerWriter: seek failed for " + name);
       for (uint64_t done = 0; done < nbytes;) {
         const uint64_t n = std::min<uint64_t>(chunk, nbytes - done);
@@ -191,7 +198,7 @@ class ContainerWriter {
     const size_t pos = header_str_.find(from);
     std::lock_guard<std::mutex> lock(io_mutex_);
     SyncLocked();
-    if (_fseeki64(file_, static_cast<int64_t>(8 + pos), SEEK_SET) != 0 ||
+    if (r4dx::FSeek64(file_, static_cast<int64_t>(8 + pos), SEEK_SET) != 0 ||
         std::fwrite(to.data(), 1, to.size(), file_) != to.size())
       throw std::runtime_error("ContainerWriter: header patch failed");
     SyncLocked();
@@ -210,11 +217,17 @@ class ContainerWriter {
     std::stable_sort(order.begin(), order.end(),
                      [&](size_t a, size_t b) { return plan_[a].nbytes > plan_[b].nbytes; });
     std::vector<std::string> out(plan_.size());
+#ifdef _WIN32
     const std::wstring wpath = Utf8ToWide(path_);
+#endif
     ParallelEach(order.size(), threads, [&](size_t k) {
       const size_t i = order[k];
       const Entry& e = plan_[i];
+#ifdef _WIN32
       std::ifstream f(wpath.c_str(), std::ios::binary);
+#else
+      std::ifstream f(path_, std::ios::binary);
+#endif
       if (!f) throw std::runtime_error("ContainerWriter: cannot reopen " + path_ + " to read it back");
       f.seekg(static_cast<std::streamoff>(data_start_ + e.offset));
       std::vector<char> buf(static_cast<size_t>(std::min<uint64_t>(e.nbytes, uint64_t{8} << 20)));
@@ -272,7 +285,7 @@ class ContainerWriter {
   };
 
   void SyncLocked() {
-    if (std::fflush(file_) != 0 || _commit(_fileno(file_)) != 0)
+    if (std::fflush(file_) != 0 || r4dx::FCommit(file_) != 0)
       throw std::runtime_error("ContainerWriter: flushing " + path_ + " to disk failed");
   }
 

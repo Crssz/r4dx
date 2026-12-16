@@ -1,5 +1,6 @@
 #include "audio_io.hpp"
 
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -7,6 +8,12 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -34,6 +41,7 @@ std::string ToLowerAscii(std::string s) {
   return s;
 }
 
+#ifdef _WIN32
 std::wstring QuoteWinArg(const std::wstring& arg) {
   if (arg.empty()) return L"\"\"";
   if (arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) return arg;
@@ -58,6 +66,7 @@ std::wstring QuoteWinArg(const std::wstring& arg) {
   out.push_back(L'"');
   return out;
 }
+#endif
 
 bool TryLoadNativeWav16k(const fs::path& p, LoadedAudio& out) {
   std::ifstream f(p, std::ios::binary | std::ios::ate);
@@ -78,6 +87,11 @@ bool TryLoadNativeWav16k(const fs::path& p, LoadedAudio& out) {
 }
 
 LoadedAudio LoadViaFfmpeg(const std::string& path, const std::string& ffmpeg_path) {
+  std::string err_text;
+  std::vector<uint8_t> raw_bytes;
+  int exit_code = 1;
+
+#ifdef _WIN32
   SECURITY_ATTRIBUTES sa{};
   sa.nLength = sizeof(sa);
   sa.bInheritHandle = TRUE;
@@ -126,7 +140,6 @@ LoadedAudio LoadViaFfmpeg(const std::string& path, const std::string& ffmpeg_pat
                              "). Install ffmpeg or pass --ffmpeg <path>.");
   }
 
-  std::string err_text;
   std::thread err_thread([&]() {
     char buf[4096];
     DWORD got = 0;
@@ -135,7 +148,6 @@ LoadedAudio LoadViaFfmpeg(const std::string& path, const std::string& ffmpeg_pat
     }
   });
 
-  std::vector<uint8_t> raw_bytes;
   uint8_t buf[65536];
   DWORD got = 0;
   while (ReadFile(out_read, buf, sizeof(buf), &got, nullptr) && got > 0) {
@@ -143,14 +155,99 @@ LoadedAudio LoadViaFfmpeg(const std::string& path, const std::string& ffmpeg_pat
   }
 
   WaitForSingleObject(pi.hProcess, INFINITE);
-  DWORD exit_code = 1;
-  GetExitCodeProcess(pi.hProcess, &exit_code);
+  DWORD win_exit_code = 1;
+  GetExitCodeProcess(pi.hProcess, &win_exit_code);
+  exit_code = static_cast<int>(win_exit_code);
   err_thread.join();
 
   CloseHandle(out_read);
   CloseHandle(err_read);
   CloseHandle(pi.hProcess);
   CloseHandle(pi.hThread);
+#else
+  int out_pipe[2] = {-1, -1};
+  int err_pipe[2] = {-1, -1};
+  if (::pipe(out_pipe) != 0) {
+    throw std::runtime_error("LoadAudioFile: pipe(stdout) failed");
+  }
+  if (::pipe(err_pipe) != 0) {
+    ::close(out_pipe[0]);
+    ::close(out_pipe[1]);
+    throw std::runtime_error("LoadAudioFile: pipe(stderr) failed");
+  }
+  (void)::fcntl(out_pipe[0], F_SETFD, FD_CLOEXEC);
+  (void)::fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC);
+
+  std::string safe_path = path;
+  if (!safe_path.empty() && safe_path[0] == '-') {
+    safe_path = "./" + safe_path;
+  }
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(out_pipe[0]);
+    ::close(out_pipe[1]);
+    ::close(err_pipe[0]);
+    ::close(err_pipe[1]);
+    throw std::runtime_error("LoadAudioFile: fork failed");
+  }
+  if (pid == 0) {
+    ::dup2(out_pipe[1], STDOUT_FILENO);
+    ::dup2(err_pipe[1], STDERR_FILENO);
+    ::close(out_pipe[0]);
+    ::close(out_pipe[1]);
+    ::close(err_pipe[0]);
+    ::close(err_pipe[1]);
+    const char* argv[] = {
+        ffmpeg_path.c_str(), "-nostdin", "-v", "error", "-i", safe_path.c_str(),
+        "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1", nullptr};
+    ::execvp(ffmpeg_path.c_str(), const_cast<char* const*>(argv));
+    ::_exit(127);
+  }
+
+  ::close(out_pipe[1]);
+  ::close(err_pipe[1]);
+
+  std::thread err_thread([&]() {
+    char buf[4096];
+    for (;;) {
+      const ssize_t got = ::read(err_pipe[0], buf, sizeof(buf));
+      if (got > 0) {
+        err_text.append(buf, static_cast<size_t>(got));
+      } else if (got == 0) {
+        break;
+      } else if (errno != EINTR) {
+        break;
+      }
+    }
+  });
+
+  uint8_t buf[65536];
+  for (;;) {
+    const ssize_t got = ::read(out_pipe[0], buf, sizeof(buf));
+    if (got > 0) {
+      raw_bytes.insert(raw_bytes.end(), buf, buf + got);
+    } else if (got == 0) {
+      break;
+    } else if (errno != EINTR) {
+      break;
+    }
+  }
+
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+  err_thread.join();
+
+  ::close(out_pipe[0]);
+  ::close(err_pipe[0]);
+
+  if (exit_code == 127 && err_text.empty()) {
+    throw std::runtime_error("LoadAudioFile: failed to launch '" + ffmpeg_path +
+                             "'. Install ffmpeg or pass --ffmpeg <path>.");
+  }
+#endif
 
   if (exit_code != 0) {
     throw std::runtime_error("ffmpeg exited with code " + std::to_string(exit_code) +
@@ -185,11 +282,11 @@ bool IsSupportedMediaExtension(const std::string& ext) {
 }
 
 LoadedAudio LoadAudioFile(const std::string& path, const std::string& ffmpeg_path) {
-  const fs::path p(Utf8ToWide(path));
+  const fs::path p = Utf8ToPath(path);
   if (!fs::exists(p)) {
     throw std::runtime_error("LoadAudioFile: file does not exist: " + path);
   }
-  if (ToLowerAscii(WideToUtf8(p.extension().wstring())) == ".wav") {
+  if (ToLowerAscii(PathToUtf8(p.extension())) == ".wav") {
     LoadedAudio wav;
     try {
       if (TryLoadNativeWav16k(p, wav)) {
@@ -205,25 +302,25 @@ LoadedAudio LoadAudioFile(const std::string& path, const std::string& ffmpeg_pat
 std::vector<std::string> CollectMediaFiles(const std::vector<std::string>& inputs, bool recursive) {
   std::vector<std::string> files;
   for (const std::string& in : inputs) {
-    const fs::path p(Utf8ToWide(in));
+    const fs::path p = Utf8ToPath(in);
     if (!fs::exists(p)) {
       throw std::runtime_error("Input path does not exist: " + in);
     }
     if (fs::is_regular_file(p)) {
-      files.push_back(WideToUtf8(p.wstring()));
+      files.push_back(PathToUtf8(p));
     } else if (fs::is_directory(p)) {
       if (recursive) {
         for (const auto& ent : fs::recursive_directory_iterator(p)) {
           if (ent.is_regular_file() &&
-              IsSupportedMediaExtension(WideToUtf8(ent.path().extension().wstring()))) {
-            files.push_back(WideToUtf8(ent.path().wstring()));
+              IsSupportedMediaExtension(PathToUtf8(ent.path().extension()))) {
+            files.push_back(PathToUtf8(ent.path()));
           }
         }
       } else {
         for (const auto& ent : fs::directory_iterator(p)) {
           if (ent.is_regular_file() &&
-              IsSupportedMediaExtension(WideToUtf8(ent.path().extension().wstring()))) {
-            files.push_back(WideToUtf8(ent.path().wstring()));
+              IsSupportedMediaExtension(PathToUtf8(ent.path().extension()))) {
+            files.push_back(PathToUtf8(ent.path()));
           }
         }
       }

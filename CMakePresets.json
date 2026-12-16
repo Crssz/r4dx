@@ -21,6 +21,20 @@
         "HIP_PATH": "C:/opt/rocm",
         "ROCM_PATH": "C:/opt/rocm"
       }
+    },
+    {
+      "name": "linux-hip",
+      "displayName": "Linux / HIP gfx1201 (clang++, Ninja)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-hip",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "R4D_GFX_ARCH": "gfx1201",
+        "R4DX_BUILD_TESTS": "ON",
+        "R4DX_BUILD_SERVER": "ON",
+        "R4DX_BUILD_CONVERT": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -28,12 +42,26 @@
       "name": "win-hip",
       "configurePreset": "win-hip",
       "configuration": "Release"
+    },
+    {
+      "name": "linux-hip",
+      "configurePreset": "linux-hip",
+      "configuration": "Release"
     }
   ],
   "testPresets": [
     {
       "name": "win-hip",
       "configurePreset": "win-hip",
+      "configuration": "Release",
+      "environment": {
+        "HIP_VISIBLE_DEVICES": "1"
+      },
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-hip",
+      "configurePreset": "linux-hip",
       "configuration": "Release",
       "environment": {
         "HIP_VISIBLE_DEVICES": "1"

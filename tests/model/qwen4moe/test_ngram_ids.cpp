@@ -22,6 +22,7 @@
 #include "r4dx/model/qwen4moe/ngram_ids.h"
 #include "r4dx/model/qwen4moe/ngram_sidecar.h"
 #include "r4dx/models_root.h"
+#include "r4dx/platform.hpp"
 
 using namespace r4dx::model::qwen4moe;
 
@@ -51,11 +52,7 @@ bool Throws(F&& f, const std::string& substr = "") {
 }
 
 std::filesystem::path FixtureDir() {
-  std::string base;
-  char* env = nullptr;
-  size_t len = 0;
-  if (_dupenv_s(&env, &len, "R4DX_Q4MOE_FIXTURES") == 0 && env != nullptr) base = env;
-  std::free(env);
+  std::string base = r4dx::GetEnv("R4DX_Q4MOE_FIXTURES");
   if (base.empty()) base = r4dx::ModelsPath("r4dx/q4moe-fixtures");
   return std::filesystem::path(base) / "NgramReader";
 }

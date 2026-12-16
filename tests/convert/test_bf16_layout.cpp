@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "r4dx/core/dtype.hpp"
+#include "r4dx/platform.hpp"
 #include "r4dx_convert/container_writer.hpp"
 #include "r4dx_convert/linear_layouts.hpp"
 
@@ -60,8 +61,7 @@ int main() {
 
   // Re-derive the same bytes EmitLinearLayouts wrote and check they are plain row-major bf16 --
   // element [n,k] at (n*K+k)*2, no permutation -- by reading the file back directly.
-  std::FILE* f = nullptr;
-  fopen_s(&f, tmp_path.c_str(), "rb");
+  std::FILE* f = r4dx::FOpen(tmp_path.c_str(), "rb");
   ok &= Check("container reopened", f != nullptr);
   if (f) {
     std::fseek(f, 0, SEEK_END);

@@ -30,6 +30,7 @@
 // [5120,1280], i.e. K=5120 in, N=1280 out, matching "attn_conv_proj [5120 -> 1280]").
 #pragma once
 
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -37,6 +38,12 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <cstdint>
 #include <cstring>
@@ -276,20 +283,38 @@ struct GgufTensorInfo {
 class GgufReader {
  public:
   explicit GgufReader(const std::wstring& path) : path_display_(WideToUtf8(path)) {
-    file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                         FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file_ == INVALID_HANDLE_VALUE)
-      throw std::runtime_error("gguf: cannot open " + path_display_ + " (CreateFileW failed)");
-    LARGE_INTEGER sz{};
-    if (!GetFileSizeEx(file_, &sz))
-      throw std::runtime_error("gguf: GetFileSizeEx failed for " + path_display_);
-    file_size_ = static_cast<uint64_t>(sz.QuadPart);
-    mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    if (!mapping_) throw std::runtime_error("gguf: CreateFileMappingW failed for " + path_display_);
-    view_ = static_cast<const uint8_t*>(MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0));
-    if (!view_) throw std::runtime_error("gguf: MapViewOfFile failed for " + path_display_);
+    try {
+#ifdef _WIN32
+      file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (file_ == INVALID_HANDLE_VALUE)
+        throw std::runtime_error("gguf: cannot open " + path_display_ + " (CreateFileW failed)");
+      LARGE_INTEGER sz{};
+      if (!GetFileSizeEx(file_, &sz))
+        throw std::runtime_error("gguf: GetFileSizeEx failed for " + path_display_);
+      file_size_ = static_cast<uint64_t>(sz.QuadPart);
+      mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+      if (!mapping_) throw std::runtime_error("gguf: CreateFileMappingW failed for " + path_display_);
+      view_ = static_cast<const uint8_t*>(MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0));
+      if (!view_) throw std::runtime_error("gguf: MapViewOfFile failed for " + path_display_);
+#else
+      (void)path;
+      file_ = ::open(path_display_.c_str(), O_RDONLY);
+      if (file_ < 0)
+        throw std::runtime_error("gguf: cannot open " + path_display_);
+      struct stat st{};
+      if (::fstat(file_, &st) != 0)
+        throw std::runtime_error("gguf: fstat failed for " + path_display_);
+      file_size_ = static_cast<uint64_t>(st.st_size);
+      if (file_size_ > 0) {
+        void* p = ::mmap(nullptr, static_cast<size_t>(file_size_), PROT_READ, MAP_PRIVATE, file_, 0);
+        if (p == MAP_FAILED)
+          throw std::runtime_error("gguf: mmap failed for " + path_display_);
+        view_ = static_cast<const uint8_t*>(p);
+      }
+#endif
 
-    Cursor c{view_, file_size_, 0, path_display_};
+      Cursor c{view_, file_size_, 0, path_display_};
     char magic[4];
     c.Read(magic, 4);
     if (std::memcmp(magic, "GGUF", 4) != 0)
@@ -339,23 +364,23 @@ class GgufReader {
     data_start_ = (after_infos % alignment_ == 0) ? after_infos
                                                    : after_infos + (alignment_ - after_infos % alignment_);
 
-    for (auto& kv : tensors_) {
-      GgufTensorInfo& info = kv.second;
-      if (data_start_ + info.offset + info.nbytes > file_size_) {
-        throw std::runtime_error("gguf: tensor '" + info.name + "' in " + path_display_ +
-                                  " needs bytes [" + std::to_string(data_start_ + info.offset) + "," +
-                                  std::to_string(data_start_ + info.offset + info.nbytes) +
-                                  ") but the file is only " + std::to_string(file_size_) +
-                                  " bytes -- file truncated or still downloading");
+      for (auto& kv : tensors_) {
+        GgufTensorInfo& info = kv.second;
+        if (data_start_ + info.offset + info.nbytes > file_size_) {
+          throw std::runtime_error("gguf: tensor '" + info.name + "' in " + path_display_ +
+                                    " needs bytes [" + std::to_string(data_start_ + info.offset) + "," +
+                                    std::to_string(data_start_ + info.offset + info.nbytes) +
+                                    ") but the file is only " + std::to_string(file_size_) +
+                                    " bytes -- file truncated or still downloading");
+        }
       }
+    } catch (...) {
+      Release();
+      throw;
     }
   }
 
-  ~GgufReader() {
-    if (view_) UnmapViewOfFile(view_);
-    if (mapping_) CloseHandle(mapping_);
-    if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
-  }
+  ~GgufReader() { Release(); }
   GgufReader(const GgufReader&) = delete;
   GgufReader& operator=(const GgufReader&) = delete;
 
@@ -855,9 +880,28 @@ class GgufReader {
     }
   }
 
+  void Release() {
+#ifdef _WIN32
+    if (view_) UnmapViewOfFile(view_);
+    if (mapping_) CloseHandle(mapping_);
+    if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
+    mapping_ = nullptr;
+    file_ = INVALID_HANDLE_VALUE;
+#else
+    if (view_ && file_size_ > 0) {
+      ::munmap(const_cast<uint8_t*>(view_), static_cast<size_t>(file_size_));
+    }
+    if (file_ >= 0) ::close(file_);
+    file_ = -1;
+#endif
+    view_ = nullptr;
+  }
+
   std::string path_display_;
-  HANDLE file_ = INVALID_HANDLE_VALUE;
+  FileHandle file_ = kInvalidFileHandle;
+#ifdef _WIN32
   HANDLE mapping_ = nullptr;
+#endif
   const uint8_t* view_ = nullptr;
   uint64_t file_size_ = 0;
   uint32_t version_ = 0;

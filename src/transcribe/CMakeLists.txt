@@ -19,21 +19,18 @@ target_link_libraries(r4dx_transcribe_host PUBLIC
   r4dx_tokenizer
 )
 
-# 2. MOSS HIP kernels compiled by hipcc.exe (same flags as src/kernels/CMakeLists.txt)
-set(R4D_ROCM_ROOT "C:/opt/rocm" CACHE PATH "ROCm SDK root")
-set(R4D_GFX_ARCH "gfx1201" CACHE STRING "HIP offload arch")
-
-set(MOSS_HIPCC "${R4D_ROCM_ROOT}/bin/hipcc.exe")
-set(MOSS_ROCM_BIN "${R4D_ROCM_ROOT}/bin")
-set(MOSS_ROCM_LLVM_BIN "${R4D_ROCM_ROOT}/lib/llvm/bin")
-set(MOSS_DEVICE_LIB_PATH "${R4D_ROCM_ROOT}/lib/llvm/amdgcn/bitcode")
+# 2. MOSS HIP kernels compiled by hipcc (same flags as src/kernels/CMakeLists.txt)
+set(MOSS_HIPCC "${R4D_HIPCC}")
+set(MOSS_ROCM_BIN "${R4D_ROCM_BIN}")
+set(MOSS_ROCM_LLVM_BIN "${R4D_ROCM_LLVM_BIN}")
+set(MOSS_DEVICE_LIB_PATH "${R4D_DEVICE_LIB_PATH}")
 
 set(MOSS_KERNELS_FLAGS
   -O3 -std=c++17 --offload-arch=${R4D_GFX_ARCH}
   -Wno-unused-result -ffp-contract=off
   --rocm-path=${R4D_ROCM_ROOT}
   -DNDEBUG
-  -D_DLL -D_MT -Xclang --dependent-lib=msvcrt
+  ${R4D_HIPCC_PLATFORM_FLAGS}
   -I "${CMAKE_CURRENT_SOURCE_DIR}"
   -I "${CMAKE_SOURCE_DIR}/src/core/include"
   -I "${CMAKE_SOURCE_DIR}/third_party/libr4d"
@@ -44,9 +41,9 @@ endif()
 
 set(MOSS_KERNELS_OBJ_DIR "${CMAKE_CURRENT_BINARY_DIR}/objs")
 file(MAKE_DIRECTORY "${MOSS_KERNELS_OBJ_DIR}")
-set(MOSS_HIPCC_PATH "${MOSS_ROCM_BIN};${MOSS_ROCM_LLVM_BIN};$ENV{PATH}")
+set(MOSS_HIPCC_PATH "${MOSS_ROCM_BIN}${R4D_PATH_SEP}${MOSS_ROCM_LLVM_BIN}${R4D_PATH_SEP}$ENV{PATH}")
 set(MOSS_KERNELS_SRC "${CMAKE_CURRENT_SOURCE_DIR}/moss_kernels.hip")
-set(MOSS_KERNELS_OBJ "${MOSS_KERNELS_OBJ_DIR}/moss_kernels.obj")
+set(MOSS_KERNELS_OBJ "${MOSS_KERNELS_OBJ_DIR}/moss_kernels${R4D_OBJ_EXT}")
 
 add_custom_command(
   OUTPUT "${MOSS_KERNELS_OBJ}"
@@ -86,4 +83,7 @@ target_link_libraries(r4dx_transcribe_gpu PUBLIC
 # 4. Executable: r4dx-transcribe
 add_executable(r4dx-transcribe main.cpp)
 target_include_directories(r4dx-transcribe PRIVATE ${CMAKE_SOURCE_DIR}/third_party)
-target_link_libraries(r4dx-transcribe PRIVATE r4dx_transcribe_gpu shell32)
+target_link_libraries(r4dx-transcribe PRIVATE r4dx_transcribe_gpu)
+if(WIN32)
+  target_link_libraries(r4dx-transcribe PRIVATE shell32)
+endif()

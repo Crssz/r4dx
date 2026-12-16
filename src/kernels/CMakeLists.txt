@@ -12,16 +12,13 @@
 # variables it defines (both CACHE, so already set by the time this subdirectory runs -- the root
 # CMakeLists.txt add_subdirectory(third_party)'s before add_subdirectory(src/kernels)).
 
-set(R4D_ROCM_ROOT "C:/opt/rocm" CACHE PATH "ROCm SDK root (hipcc.exe under bin/, headers under include/hip)")
-set(R4D_GFX_ARCH "gfx1201" CACHE STRING "HIP offload arch")
-
-set(R4DX_HIPCC "${R4D_ROCM_ROOT}/bin/hipcc.exe")
-set(R4DX_ROCM_BIN "${R4D_ROCM_ROOT}/bin")
-set(R4DX_ROCM_LLVM_BIN "${R4D_ROCM_ROOT}/lib/llvm/bin")
-set(R4DX_DEVICE_LIB_PATH "${R4D_ROCM_ROOT}/lib/llvm/amdgcn/bitcode")
+set(R4DX_HIPCC "${R4D_HIPCC}")
+set(R4DX_ROCM_BIN "${R4D_ROCM_BIN}")
+set(R4DX_ROCM_LLVM_BIN "${R4D_ROCM_LLVM_BIN}")
+set(R4DX_DEVICE_LIB_PATH "${R4D_DEVICE_LIB_PATH}")
 
 if(NOT EXISTS "${R4DX_HIPCC}")
-  message(FATAL_ERROR "hipcc.exe not found at ${R4DX_HIPCC}; set -DR4D_ROCM_ROOT=<path to ROCm SDK>")
+  message(FATAL_ERROR "hipcc not found at ${R4DX_HIPCC}; set -DR4D_ROCM_ROOT=<path to ROCm SDK>")
 endif()
 
 set(R4DX_KERNELS_FLAGS
@@ -29,7 +26,7 @@ set(R4DX_KERNELS_FLAGS
   -Wno-unused-result -ffp-contract=off
   --rocm-path=${R4D_ROCM_ROOT}
   -DNDEBUG
-  -D_DLL -D_MT -Xclang --dependent-lib=msvcrt
+  ${R4D_HIPCC_PLATFORM_FLAGS}
   -I "${CMAKE_CURRENT_SOURCE_DIR}/include"
   -I "${CMAKE_CURRENT_SOURCE_DIR}/../core/include"
   # third_party/libr4d/r4d.h: r4dx_dflash_conv_bf16 is a thin address-arithmetic wrapper over
@@ -42,10 +39,10 @@ endif()
 
 set(R4DX_KERNELS_OBJ_DIR "${CMAKE_CURRENT_BINARY_DIR}/objs")
 file(MAKE_DIRECTORY "${R4DX_KERNELS_OBJ_DIR}")
-set(R4DX_KERNELS_HIPCC_PATH "${R4DX_ROCM_BIN};${R4DX_ROCM_LLVM_BIN};$ENV{PATH}")
+set(R4DX_KERNELS_HIPCC_PATH "${R4DX_ROCM_BIN}${R4D_PATH_SEP}${R4DX_ROCM_LLVM_BIN}${R4D_PATH_SEP}$ENV{PATH}")
 
 set(R4DX_KERNELS_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/r4dx_kernels.hip")
-set(R4DX_KERNELS_OBJ "${R4DX_KERNELS_OBJ_DIR}/r4dx_kernels.obj")
+set(R4DX_KERNELS_OBJ "${R4DX_KERNELS_OBJ_DIR}/r4dx_kernels${R4D_OBJ_EXT}")
 
 add_custom_command(
   OUTPUT "${R4DX_KERNELS_OBJ}"
@@ -69,7 +66,7 @@ set_source_files_properties("${R4DX_KERNELS_OBJ}" PROPERTIES EXTERNAL_OBJECT TRU
 # hadamard_device.h's butterfly with it (r4dx_silu_mul_hadamard_bf16) and with
 # src/model/attention's attn_kernels.hip.
 set(R4DX_ROTATE_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/rotate_residual.hip")
-set(R4DX_ROTATE_OBJ "${R4DX_KERNELS_OBJ_DIR}/rotate_residual.obj")
+set(R4DX_ROTATE_OBJ "${R4DX_KERNELS_OBJ_DIR}/rotate_residual${R4D_OBJ_EXT}")
 add_custom_command(
   OUTPUT "${R4DX_ROTATE_OBJ}"
   COMMAND "${CMAKE_COMMAND}" -E env "PATH=${R4DX_KERNELS_HIPCC_PATH}"
@@ -92,7 +89,7 @@ set_source_files_properties("${R4DX_ROTATE_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE
 # butterfly). The butterfly is libr4d's r4d_fwht128.h (found through the libr4d -I above), shared
 # with the GEMM's output transform; hadamard_device.h's FwhtLds is the diagnostic's other side.
 set(R4DX_TRELLIS_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/trellis_transform.hip")
-set(R4DX_TRELLIS_OBJ "${R4DX_KERNELS_OBJ_DIR}/trellis_transform.obj")
+set(R4DX_TRELLIS_OBJ "${R4DX_KERNELS_OBJ_DIR}/trellis_transform${R4D_OBJ_EXT}")
 add_custom_command(
   OUTPUT "${R4DX_TRELLIS_OBJ}"
   COMMAND "${CMAKE_COMMAND}" -E env "PATH=${R4DX_KERNELS_HIPCC_PATH}"
@@ -121,7 +118,7 @@ set_source_files_properties("${R4DX_TRELLIS_OBJ}" PROPERTIES EXTERNAL_OBJECT TRU
 # flags as r4dx_kernels.hip. (The GeGLU trellis producer lives in trellis_transform.hip, beside its
 # silu twin.)
 set(R4DX_GEMMA_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/gemma_kernels.hip")
-set(R4DX_GEMMA_OBJ "${R4DX_KERNELS_OBJ_DIR}/gemma_kernels.obj")
+set(R4DX_GEMMA_OBJ "${R4DX_KERNELS_OBJ_DIR}/gemma_kernels${R4D_OBJ_EXT}")
 add_custom_command(
   OUTPUT "${R4DX_GEMMA_OBJ}"
   COMMAND "${CMAKE_COMMAND}" -E env "PATH=${R4DX_KERNELS_HIPCC_PATH}"
@@ -141,7 +138,7 @@ set_source_files_properties("${R4DX_GEMMA_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE 
 # gather and the fixed-order fp32 combine (include/r4dx/kernels/lfm2_kernels.h). Same flags as
 # r4dx_kernels.hip. Attached to r4dx_kernels with target_sources() below the add_library.
 set(R4DX_LFM2_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/lfm2_kernels.hip")
-set(R4DX_LFM2_OBJ "${R4DX_KERNELS_OBJ_DIR}/lfm2_kernels.obj")
+set(R4DX_LFM2_OBJ "${R4DX_KERNELS_OBJ_DIR}/lfm2_kernels${R4D_OBJ_EXT}")
 add_custom_command(
   OUTPUT "${R4DX_LFM2_OBJ}"
   COMMAND "${CMAKE_COMMAND}" -E env "PATH=${R4DX_KERNELS_HIPCC_PATH}"
@@ -160,7 +157,7 @@ set_source_files_properties("${R4DX_LFM2_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE G
 # EXACTLY r4dx_kernels.hip's flags -- WGP mode, never -mcumode: the drain-3 correctness argument
 # rests on the WGP barrier lowering (tools/tp_bench/README.md "drain 3 note").
 set(R4DX_TP_KERNELS_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/r4dx_tp_kernels.hip")
-set(R4DX_TP_KERNELS_OBJ "${R4DX_KERNELS_OBJ_DIR}/r4dx_tp_kernels.obj")
+set(R4DX_TP_KERNELS_OBJ "${R4DX_KERNELS_OBJ_DIR}/r4dx_tp_kernels${R4D_OBJ_EXT}")
 set(R4DX_TP_KERNELS_DEPS
   "${R4DX_TP_KERNELS_SRC}"
   "${CMAKE_CURRENT_SOURCE_DIR}/include/r4dx/kernels/tp_kernels.h"
@@ -221,7 +218,7 @@ target_link_libraries(r4dx_kernels PUBLIC r4dx_hip_runtime r4d_core)
 # rep_penalty.hip: r4dx_apply_repetition_penalty_f32 (include/r4dx/kernels/rep_penalty.h). Own hipcc object,
 # r4dx_kernels.hip's flags, attached with target_sources so this block does not touch the add_library line.
 set(R4DX_REP_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/rep_penalty.hip")
-set(R4DX_REP_OBJ "${R4DX_KERNELS_OBJ_DIR}/rep_penalty.obj")
+set(R4DX_REP_OBJ "${R4DX_KERNELS_OBJ_DIR}/rep_penalty${R4D_OBJ_EXT}")
 add_custom_command(
   OUTPUT "${R4DX_REP_OBJ}"
   COMMAND "${CMAKE_COMMAND}" -E env "PATH=${R4DX_KERNELS_HIPCC_PATH}"
@@ -241,7 +238,7 @@ target_sources(r4dx_kernels PRIVATE "${R4DX_REP_OBJ}")
 # flags (-ffp-contract=off), attached with target_sources; uses libr4d's r4d_gdn_wmma.h through the -I above.
 # libr4d itself is untouched.
 set(R4DX_W8A16_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/w8a16_gemm.hip")
-set(R4DX_W8A16_OBJ "${R4DX_KERNELS_OBJ_DIR}/w8a16_gemm.obj")
+set(R4DX_W8A16_OBJ "${R4DX_KERNELS_OBJ_DIR}/w8a16_gemm${R4D_OBJ_EXT}")
 add_custom_command(
   OUTPUT "${R4DX_W8A16_OBJ}"
   COMMAND "${CMAKE_COMMAND}" -E env "PATH=${R4DX_KERNELS_HIPCC_PATH}"
@@ -259,7 +256,7 @@ target_sources(r4dx_kernels PRIVATE "${R4DX_W8A16_OBJ}")
 # iqr_gemm.hip: the rot128 activation transform and the computed-trellis (iqrmad) expert GEMV / grouped GEMM
 # (include/r4dx/kernels/iqr_gemm.h). Own hipcc object, r4dx_kernels.hip's flags.
 set(R4DX_IQR_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/iqr_gemm.hip")
-set(R4DX_IQR_OBJ "${R4DX_KERNELS_OBJ_DIR}/iqr_gemm.obj")
+set(R4DX_IQR_OBJ "${R4DX_KERNELS_OBJ_DIR}/iqr_gemm${R4D_OBJ_EXT}")
 add_custom_command(
   OUTPUT "${R4DX_IQR_OBJ}"
   COMMAND "${CMAKE_COMMAND}" -E env "PATH=${R4DX_KERNELS_HIPCC_PATH}"
@@ -279,7 +276,7 @@ target_sources(r4dx_kernels PRIVATE "${R4DX_IQR_OBJ}")
 # (include/r4dx/kernels/inkling2_kernels.h; spec: include/r4dx/kernels/inkling2_ref.hpp). Own hipcc objects,
 # r4dx_kernels.hip's flags, attached with target_sources (the add_library line is untouched).
 set(R4DX_MXFP8_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/mxfp8_gemm.hip")
-set(R4DX_MXFP8_OBJ "${R4DX_KERNELS_OBJ_DIR}/mxfp8_gemm.obj")
+set(R4DX_MXFP8_OBJ "${R4DX_KERNELS_OBJ_DIR}/mxfp8_gemm${R4D_OBJ_EXT}")
 add_custom_command(
   OUTPUT "${R4DX_MXFP8_OBJ}"
   COMMAND "${CMAKE_COMMAND}" -E env "PATH=${R4DX_KERNELS_HIPCC_PATH}"
@@ -295,7 +292,7 @@ set_source_files_properties("${R4DX_MXFP8_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE 
 target_sources(r4dx_kernels PRIVATE "${R4DX_MXFP8_OBJ}")
 
 set(R4DX_INKLING2_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/inkling2_kernels.hip")
-set(R4DX_INKLING2_OBJ "${R4DX_KERNELS_OBJ_DIR}/inkling2_kernels.obj")
+set(R4DX_INKLING2_OBJ "${R4DX_KERNELS_OBJ_DIR}/inkling2_kernels${R4D_OBJ_EXT}")
 add_custom_command(
   OUTPUT "${R4DX_INKLING2_OBJ}"
   COMMAND "${CMAKE_COMMAND}" -E env "PATH=${R4DX_KERNELS_HIPCC_PATH}"
@@ -312,7 +309,7 @@ set_source_files_properties("${R4DX_INKLING2_OBJ}" PROPERTIES EXTERNAL_OBJECT TR
 target_sources(r4dx_kernels PRIVATE "${R4DX_INKLING2_OBJ}")
 
 set(R4DX_HYV3_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/hy_v3_kernels.hip")
-set(R4DX_HYV3_OBJ "${R4DX_KERNELS_OBJ_DIR}/hy_v3_kernels.obj")
+set(R4DX_HYV3_OBJ "${R4DX_KERNELS_OBJ_DIR}/hy_v3_kernels${R4D_OBJ_EXT}")
 add_custom_command(
   OUTPUT "${R4DX_HYV3_OBJ}"
   COMMAND "${CMAKE_COMMAND}" -E env "PATH=${R4DX_KERNELS_HIPCC_PATH}"

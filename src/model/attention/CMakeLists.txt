@@ -17,13 +17,13 @@
 #      `add_subdirectory(attention)` to it, the same way tests/CMakeLists.txt already does for
 #      core/kernels/tokenizer/convert.
 
-set(R4DX_MODEL_ATTN_HIPCC "${R4D_ROCM_ROOT}/bin/hipcc.exe")
-set(R4DX_MODEL_ATTN_ROCM_BIN "${R4D_ROCM_ROOT}/bin")
-set(R4DX_MODEL_ATTN_ROCM_LLVM_BIN "${R4D_ROCM_ROOT}/lib/llvm/bin")
-set(R4DX_MODEL_ATTN_DEVICE_LIB_PATH "${R4D_ROCM_ROOT}/lib/llvm/amdgcn/bitcode")
+set(R4DX_MODEL_ATTN_HIPCC "${R4D_HIPCC}")
+set(R4DX_MODEL_ATTN_ROCM_BIN "${R4D_ROCM_BIN}")
+set(R4DX_MODEL_ATTN_ROCM_LLVM_BIN "${R4D_ROCM_LLVM_BIN}")
+set(R4DX_MODEL_ATTN_DEVICE_LIB_PATH "${R4D_DEVICE_LIB_PATH}")
 
 if(NOT EXISTS "${R4DX_MODEL_ATTN_HIPCC}")
-  message(FATAL_ERROR "hipcc.exe not found at ${R4DX_MODEL_ATTN_HIPCC}; set -DR4D_ROCM_ROOT=<path to ROCm SDK>")
+  message(FATAL_ERROR "hipcc not found at ${R4DX_MODEL_ATTN_HIPCC}; set -DR4D_ROCM_ROOT=<path to ROCm SDK>")
 endif()
 
 set(R4DX_MODEL_ATTN_FLAGS
@@ -31,7 +31,7 @@ set(R4DX_MODEL_ATTN_FLAGS
   -Wno-unused-result -ffp-contract=off
   --rocm-path=${R4D_ROCM_ROOT}
   -DNDEBUG
-  -D_DLL -D_MT -Xclang --dependent-lib=msvcrt
+  ${R4D_HIPCC_PLATFORM_FLAGS}
   -I "${CMAKE_CURRENT_SOURCE_DIR}/include"
   -I "${CMAKE_CURRENT_SOURCE_DIR}/../../core/include"
   # src/kernels' hadamard_device.h (device-only FwhtLds, shared with r4dx_kernels' quant2 kernels)
@@ -47,10 +47,10 @@ endif()
 
 set(R4DX_MODEL_ATTN_OBJ_DIR "${CMAKE_CURRENT_BINARY_DIR}/objs")
 file(MAKE_DIRECTORY "${R4DX_MODEL_ATTN_OBJ_DIR}")
-set(R4DX_MODEL_ATTN_HIPCC_PATH "${R4DX_MODEL_ATTN_ROCM_BIN};${R4DX_MODEL_ATTN_ROCM_LLVM_BIN};$ENV{PATH}")
+set(R4DX_MODEL_ATTN_HIPCC_PATH "${R4DX_MODEL_ATTN_ROCM_BIN}${R4D_PATH_SEP}${R4DX_MODEL_ATTN_ROCM_LLVM_BIN}${R4D_PATH_SEP}$ENV{PATH}")
 
 set(R4DX_MODEL_ATTN_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/attn_kernels.hip")
-set(R4DX_MODEL_ATTN_OBJ "${R4DX_MODEL_ATTN_OBJ_DIR}/attn_kernels.obj")
+set(R4DX_MODEL_ATTN_OBJ "${R4DX_MODEL_ATTN_OBJ_DIR}/attn_kernels${R4D_OBJ_EXT}")
 
 add_custom_command(
   OUTPUT "${R4DX_MODEL_ATTN_OBJ}"
@@ -68,7 +68,7 @@ set_source_files_properties("${R4DX_MODEL_ATTN_OBJ}" PROPERTIES EXTERNAL_OBJECT 
 # Gemma 4's stage-0 reference attention (docs/gemma4-plan.md 3.3; attn_ref.h): a second object,
 # same flags.
 set(R4DX_MODEL_ATTN_REF_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/attn_ref.hip")
-set(R4DX_MODEL_ATTN_REF_OBJ "${R4DX_MODEL_ATTN_OBJ_DIR}/attn_ref.obj")
+set(R4DX_MODEL_ATTN_REF_OBJ "${R4DX_MODEL_ATTN_OBJ_DIR}/attn_ref${R4D_OBJ_EXT}")
 add_custom_command(
   OUTPUT "${R4DX_MODEL_ATTN_REF_OBJ}"
   COMMAND "${CMAKE_COMMAND}" -E env "PATH=${R4DX_MODEL_ATTN_HIPCC_PATH}"

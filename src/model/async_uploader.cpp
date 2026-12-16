@@ -1,13 +1,5 @@
 #include "async_uploader.h"
 
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -22,20 +14,14 @@
 #include <unordered_map>
 
 #include "r4dx/core/error.hpp"
+#include "r4dx/platform.hpp"
 #include "r4dx_convert/safetensors_reader.hpp"
 
 namespace r4dx::model {
 
 namespace {
 
-std::string ReadEnv(const char* name) {
-  char* v = nullptr;
-  size_t len = 0;
-  std::string out;
-  if (_dupenv_s(&v, &len, name) == 0 && v != nullptr) out = v;
-  std::free(v);
-  return out;
-}
+std::string ReadEnv(const char* name) { return r4dx::GetEnv(name); }
 
 class DeviceGuard {
  public:
@@ -88,12 +74,12 @@ void ParallelReadFile(const std::wstring& path, uint64_t file_offset, uint64_t b
   if (bytes == 0) return;
   const int nt = std::max(1, std::min(16, num_threads));
   if (nt == 1 || bytes < (4ull << 20)) {
-    HANDLE h = r4dx_convert::SafetensorsReader::OpenSequentialHandle(path);
+    r4dx_convert::FileHandle h = r4dx_convert::SafetensorsReader::OpenSequentialHandle(path);
     try {
       r4dx_convert::SafetensorsReader::ReadAt(h, file_offset, bytes, dst);
-      CloseHandle(h);
+      r4dx_convert::CloseFileHandle(h);
     } catch (...) {
-      CloseHandle(h);
+      r4dx_convert::CloseFileHandle(h);
       throw;
     }
     return;
@@ -105,18 +91,18 @@ void ParallelReadFile(const std::wstring& path, uint64_t file_offset, uint64_t b
   std::vector<std::thread> threads;
   threads.reserve(static_cast<size_t>(n_parts - 1));
   const auto run_part = [&](int64_t p) {
-    HANDLE h = INVALID_HANDLE_VALUE;
+    r4dx_convert::FileHandle h = r4dx_convert::kInvalidFileHandle;
     try {
       const uint64_t b0 = (bytes * static_cast<uint64_t>(p)) / static_cast<uint64_t>(n_parts);
       const uint64_t b1 = (bytes * static_cast<uint64_t>(p + 1)) / static_cast<uint64_t>(n_parts);
       if (b1 > b0) {
         h = r4dx_convert::SafetensorsReader::OpenSequentialHandle(path);
         r4dx_convert::SafetensorsReader::ReadAt(h, file_offset + b0, b1 - b0, out + b0);
-        CloseHandle(h);
-        h = INVALID_HANDLE_VALUE;
+        r4dx_convert::CloseFileHandle(h);
+        h = r4dx_convert::kInvalidFileHandle;
       }
     } catch (...) {
-      if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+      if (h != r4dx_convert::kInvalidFileHandle) r4dx_convert::CloseFileHandle(h);
       std::lock_guard<std::mutex> lk(err_mu);
       if (!first_err) first_err = std::current_exception();
     }
@@ -135,16 +121,16 @@ struct AsyncUploader::Impl {
   };
   struct Worker {
     std::vector<uint8_t> scratch;
-    std::unordered_map<std::wstring, HANDLE> handles;
+    std::unordered_map<std::wstring, r4dx_convert::FileHandle> handles;
     ~Worker() {
       for (auto& kv : handles) {
-        if (kv.second != INVALID_HANDLE_VALUE) CloseHandle(kv.second);
+        r4dx_convert::CloseFileHandle(kv.second);
       }
     }
-    HANDLE HandleFor(const std::wstring& path) {
+    r4dx_convert::FileHandle HandleFor(const std::wstring& path) {
       auto it = handles.find(path);
       if (it != handles.end()) return it->second;
-      HANDLE h = r4dx_convert::SafetensorsReader::OpenSequentialHandle(path);
+      r4dx_convert::FileHandle h = r4dx_convert::SafetensorsReader::OpenSequentialHandle(path);
       handles.emplace(path, h);
       return h;
     }
@@ -245,7 +231,7 @@ std::vector<uint8_t>& AsyncUploader::WorkerScratch(int worker_id) {
 void AsyncUploader::ReadFileWorker(int worker_id, const std::wstring& path, uint64_t file_offset, uint64_t bytes,
                                    void* dst) {
   if (bytes == 0) return;
-  HANDLE h = impl_->workers[static_cast<size_t>(worker_id)].HandleFor(path);
+  r4dx_convert::FileHandle h = impl_->workers[static_cast<size_t>(worker_id)].HandleFor(path);
   r4dx_convert::SafetensorsReader::ReadAt(h, file_offset, bytes, dst);
 }
 
@@ -334,7 +320,7 @@ void AsyncUploader::UploadFromFile(const std::wstring& path, uint64_t file_offse
         ReadFileWorker(wid, path, file_offset + b0, b1 - b0, host + b0);
       });
     } else {
-      HANDLE h = impl_->main_worker.HandleFor(path);
+      r4dx_convert::FileHandle h = impl_->main_worker.HandleFor(path);
       r4dx_convert::SafetensorsReader::ReadAt(h, file_offset, bytes, host);
     }
     R4DX_HIP_CHECK(hipMemcpyAsync(dst_dev, host, static_cast<size_t>(bytes), hipMemcpyHostToDevice, stream_));

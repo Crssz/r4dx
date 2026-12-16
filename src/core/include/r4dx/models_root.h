@@ -14,7 +14,8 @@
 
 namespace r4dx {
 
-// R4DX_MODELS_ROOT when set and non-empty (trailing separators stripped), else E:\models.
+// R4DX_MODELS_ROOT when set and non-empty (trailing separators stripped), else E:\models (Windows)
+// or $HOME/models (POSIX).
 inline std::string ModelsRoot() {
   std::string root;
 #ifdef _MSC_VER
@@ -26,7 +27,17 @@ inline std::string ModelsRoot() {
 #else
   if (const char* env = std::getenv("R4DX_MODELS_ROOT")) root = env;
 #endif
-  if (root.empty()) root = "E:\\models";
+  if (root.empty()) {
+#ifdef _WIN32
+    root = "E:\\models";
+#else
+    if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+      root = std::string(home) + "/models";
+    } else {
+      root = "/models";
+    }
+#endif
+  }
   while (root.size() > 1 && (root.back() == '/' || root.back() == '\\')) root.pop_back();
   return root;
 }

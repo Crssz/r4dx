@@ -20,12 +20,9 @@
 #include "model.h"                  // ModelOptions
 #include "r4dx/core/device_buffer.hpp"
 #include "r4dx/core/error.hpp"
+#include "r4dx/platform.hpp"
 #include "tp/tp_comm_noop.h"
 #include "tp/tp_submit.h"
-
-// Thread names for the debugger / ETW (docs/tp.md 2.2), declared by hand rather than through <windows.h> (as tp_model.cpp).
-extern "C" __declspec(dllimport) long __stdcall SetThreadDescription(void* thread, const wchar_t* description);
-extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread();
 
 namespace r4dx::model {
 
@@ -75,14 +72,7 @@ int VisibleDeviceCount() {
   return n;
 }
 
-std::string GetEnvVar(const char* name) {
-  char* v = nullptr;
-  size_t len = 0;
-  std::string out;
-  if (_dupenv_s(&v, &len, name) == 0 && v != nullptr) out = v;
-  std::free(v);
-  return out;
-}
+std::string GetEnvVar(const char* name) { return r4dx::GetEnv(name); }
 
 std::string HipVisibleDevices() { return GetEnvVar("HIP_VISIBLE_DEVICES"); }
 
@@ -262,8 +252,8 @@ std::unique_ptr<Lfm2TpModel> Lfm2TpModel::Load(const ModelOptions& opts, const T
         rank,
         [dev, rank] {
           R4DX_HIP_CHECK(hipSetDevice(dev));
-          const std::wstring name = L"r4dx-tp-rank" + std::to_wstring(rank);
-          (void)SetThreadDescription(GetCurrentThread(), name.c_str());
+          const std::string name = "r4dx-tp-rank" + std::to_string(rank);
+          r4dx::SetCurrentThreadName(name.c_str());
         },
         &m->done_, m->timing_);
     m->ranks_.push_back(std::move(s));
@@ -328,7 +318,10 @@ std::unique_ptr<Lfm2TpModel> Lfm2TpModel::Load(const ModelOptions& opts, const T
                                     tp::TpGroup::Geometry{tp.ar_nb_small, tp.ar_nb_large}, tp.ar_timeout_ms);
     tp::TpGroup* const group = m->group_.get();
     if (real) {
-      m->Run({0}, [group](RankSlot&) { group->AllocateMailbox(); }, CmdKind::kPlain, kNoStall);
+      m->Run({0}, [group, &devices](RankSlot&) {
+        group->AllocateMailbox();
+        (void)group->TryPrepareP2P(devices[0], devices[1]);
+      }, CmdKind::kPlain, kNoStall);
     }
     m->Run(m->AllSlots(), [group](RankSlot& s) { s.endpoint = group->CreateEndpoint(s.rank, &s.worker->Heartbeat()); },
            CmdKind::kPlain, kNoStall);

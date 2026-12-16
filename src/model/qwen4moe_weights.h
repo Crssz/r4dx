@@ -69,6 +69,11 @@ struct ExpertClassStorage {
   core::DeviceBuffer<uint8_t> mx_ws;       // kMxfp8: E * N * K / 32 (E8M0 bytes)
   core::DeviceBuffer<uint64_t> mx_wq_ptrs;  // kMxfp8: [E] device pointers into mx_wq (the grouped kernels' tables)
   core::DeviceBuffer<uint64_t> mx_ws_ptrs;  // kMxfp8: [E] device pointers into mx_ws
+  int w8a16_group = 0;                     // kW8a16: concrete group size (64 or 128); 0 otherwise
+  core::DeviceBuffer<uint8_t> w8_wq;       // kW8a16: E * N * K (offset-binary uint8 codes, w8a16_gemm.h order)
+  core::DeviceBuffer<uint16_t> w8_ws;      // kW8a16: E * N * K / w8a16_group (fp16 scales * 2^12)
+  core::DeviceBuffer<uint64_t> w8_wq_ptrs;  // kW8a16: [E] device pointers into w8_wq (the grouped kernels' tables)
+  core::DeviceBuffer<uint64_t> w8_ws_ptrs;  // kW8a16: [E] device pointers into w8_ws
 
   // IQR (docs/qwen4moe-iqr.md): a class whose experts are iqrmad (iq4r) or rotated w8a16 (iq8r), with a few experts
   // stored bf16 (the .rad's outliers). Every [E] pointer table holds 0 for an expert not in that form, so the grouped

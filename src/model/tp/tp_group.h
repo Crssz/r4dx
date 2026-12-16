@@ -186,6 +186,14 @@ class TpGroup {
   // does not promise zeroed memory, and a garbage flag "ahead" of the base would be a protocol
   // violation on the first all-reduce.
   void AllocateMailbox();
+  // On rank 0's thread after AllocateMailbox() when real 2-GPU TP is used: checks R4DX_TP_P2P
+  // and hipDeviceCanAccessPeer in both directions. Returns true when both endpoints should attempt
+  // direct VRAM P2P setup in CreateEndpoint().
+  bool TryPrepareP2P(int dev0, int dev1);
+  bool P2PWanted() const { return p2p_wanted_; }
+  int P2PDevice(int rank) const { return p2p_devices_[static_cast<size_t>(rank)]; }
+  void NoteP2PActive(bool active) { p2p_active_.store(active, std::memory_order_release); }
+  bool P2PActive() const { return p2p_active_.load(std::memory_order_acquire); }
   // On rank `rank`'s thread (hipSetDevice done): that rank's endpoint -- kReal: its own
   // hipHostGetDevicePointer of the region, VRAM seq counters (both channels, set to the session
   // base) and Status; kEmulate: its two 640 KiB exchange buffers and its own stream (docs/tp.md
@@ -234,6 +242,9 @@ class TpGroup {
   core::HostExchange exchange_;
   uint8_t* host_ = nullptr;
   std::atomic<bool> stuck_{false};
+  bool p2p_wanted_ = false;
+  std::array<int, 2> p2p_devices_{-1, -1};
+  std::atomic<bool> p2p_active_{false};
   mutable std::mutex mu_;       // guards endpoints_ and seq_base_
   std::vector<TpEndpoint*> endpoints_;
   uint32_t seq_base_;

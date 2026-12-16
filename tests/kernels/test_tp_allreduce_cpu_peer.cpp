@@ -40,6 +40,7 @@
 
 #include "r4dx/core/device_buffer.hpp"
 #include "r4dx/core/error.hpp"
+#include "r4dx/platform.hpp"
 #include "r4dx/core/pinned_buffer.hpp"
 #include "r4dx/core/stream.hpp"
 #include "r4dx/core/tp_comm.hpp"
@@ -434,13 +435,8 @@ int main() {
     const double khz = tp::CheckWallClockRate();
     std::printf("test_tp_allreduce_cpu_peer on %s (pci %02x), WallClockRate check %.0f kHz\n", p.name, p.pciBusID, khz);
     // R4DX_TP_TEST_CASES (debugging aid): a subset of "1234"; default all four.
-    std::string cases = "1234";
-#ifdef _MSC_VER
-    char* env = nullptr;
-    size_t env_len = 0;
-    if (_dupenv_s(&env, &env_len, "R4DX_TP_TEST_CASES") == 0 && env != nullptr && *env != '\0') cases = env;
-    std::free(env);
-#endif
+    std::string cases = r4dx::GetEnv("R4DX_TP_TEST_CASES");
+    if (cases.empty()) cases = "1234";
     BuildRows();
     if (cases.find('1') != std::string::npos)
       RunBitExact("bit-exact", tp::kInitialSeqBase, {10240, 81920, 174080, 655360}, 100000);

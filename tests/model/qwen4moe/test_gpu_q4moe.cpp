@@ -28,6 +28,7 @@
 #include "q4moe_test_util.h"
 #include "r4dx/core/arena.hpp"
 #include "r4dx/core/device_buffer.hpp"
+#include "r4dx/platform.hpp"
 #include "r4dx/core/dtype.hpp"
 #include "r4dx/core/error.hpp"
 #include "r4dx/core/r4d.hpp"
@@ -139,13 +140,13 @@ void TestHcFused2048() {
   HyperConnConfig cfg{kHc, kH, kLr, 1e-6f};
   HyperConn hc(cfg, HyperConnWeights{norm_w.data(), &down, &up, &inject});
 
-  _putenv_s("R4DX_Q4_FUSE_HC", "1");
+  r4dx::SetEnv("R4DX_Q4_FUSE_HC", "1");
   arena.Reset();
   hc.Prep(stream.get(), arena, h.data(), 1, x_f.data(), inj_f.data());
-  _putenv_s("R4DX_Q4_FUSE_HC", "0");
+  r4dx::SetEnv("R4DX_Q4_FUSE_HC", "0");
   arena.Reset();
   hc.Prep(stream.get(), arena, h.data(), 1, x_u.data(), inj_u.data());
-  _putenv_s("R4DX_Q4_FUSE_HC", "1");
+  r4dx::SetEnv("R4DX_Q4_FUSE_HC", "1");
   stream.Synchronize();
 
   Check(x_f.CopyToHost() == x_u.CopyToHost(), "HC(2048, 256) fused vs unfused Prep x is bit-identical");
@@ -193,9 +194,9 @@ void TestQsaGqa8() {
   core::Arena a1(size_t{32} << 20), a2(size_t{32} << 20);
   QsaInputs in_p{d_qg.data(), d_k.data(), d_v.data(), d_idx.data()};
 
-  _putenv_s("R4DX_Q4_FUSE_QSA", "1");
+  r4dx::SetEnv("R4DX_Q4_FUSE_QSA", "1");
   uint16_t* out_p = core_fused.Forward(s.get(), a1, in_p, w, kv_fused, 0, kPrefill, d_pos.data());
-  _putenv_s("R4DX_Q4_FUSE_QSA", "0");
+  r4dx::SetEnv("R4DX_Q4_FUSE_QSA", "0");
   core_plain.Forward(s.get(), a2, in_p, w, kv_plain, 0, kPrefill, d_pos.data());
 
   // Check sparse prefill row 43 is finite & decode T=1 with head_split=4 vs head_split=1 is bit-identical
@@ -206,11 +207,11 @@ void TestQsaGqa8() {
       d_idx.data() + static_cast<size_t>(kPrefill) * (dims.index_heads + 1) * dims.index_dim,
   };
   core::Arena a_d1(size_t{32} << 20), a_d2(size_t{32} << 20);
-  _putenv_s("R4DX_Q4_FUSE_QSA", "1");
+  r4dx::SetEnv("R4DX_Q4_FUSE_QSA", "1");
   uint16_t* d_out_split = core_fused.Forward(s.get(), a_d1, in_d, w, kv_fused, kPrefill, 1, d_pos.data() + kPrefill);
-  _putenv_s("R4DX_Q4_FUSE_QSA", "0");
+  r4dx::SetEnv("R4DX_Q4_FUSE_QSA", "0");
   uint16_t* d_out_plain = core_plain.Forward(s.get(), a_d2, in_d, w, kv_plain, kPrefill, 1, d_pos.data() + kPrefill);
-  _putenv_s("R4DX_Q4_FUSE_QSA", "1");
+  r4dx::SetEnv("R4DX_Q4_FUSE_QSA", "1");
 
   const size_t qwidth = static_cast<size_t>(dims.heads_q) * dims.head_dim;
   std::vector<uint16_t> hp(kPrefill * qwidth), hd1(qwidth), hd2(qwidth);

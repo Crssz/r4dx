@@ -35,6 +35,7 @@
 #include "r4dx/model/qwen4moe/ngram_reader.h"
 #include "r4dx/model/qwen4moe/ngram_sidecar.h"
 #include "r4dx/models_root.h"
+#include "r4dx/platform.hpp"
 
 using namespace r4dx::model::qwen4moe;
 namespace fs = std::filesystem;
@@ -74,14 +75,7 @@ bool Throws(F&& f, std::initializer_list<const char*> substrs) {
   return false;
 }
 
-std::string Env(const char* name) {
-  std::string v;
-  char* env = nullptr;
-  size_t len = 0;
-  if (_dupenv_s(&env, &len, name) == 0 && env != nullptr) v = env;
-  std::free(env);
-  return v;
-}
+std::string Env(const char* name) { return r4dx::GetEnv(name); }
 
 std::vector<uint8_t> ReadAll(const fs::path& p) {
   std::ifstream f(p, std::ios::binary);

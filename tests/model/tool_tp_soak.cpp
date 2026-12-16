@@ -61,7 +61,6 @@
 //                [--dflash <drafter.r4dx> [--dflash-k 7]]
 //                [--pp 2 [--pp-split N] [--pp-min-rows N] [--hybrid-ctx N] [--hybrid-reserve-gib X] [--tp2-ref-every N]]
 #include <hip/hip_runtime.h>
-#include <io.h>
 
 #include <algorithm>
 #include <chrono>
@@ -73,6 +72,8 @@
 #include <memory>
 #include <random>
 #include <sstream>
+
+#include "r4dx/platform.hpp"
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -235,7 +236,7 @@ Args Parse(int argc, char** argv) {
 class JsonLog {
  public:
   explicit JsonLog(const std::string& path) {
-    if (fopen_s(&f_, path.c_str(), "ab") != 0) f_ = nullptr;
+    f_ = r4dx::FOpen(path.c_str(), "ab");
     if (f_ == nullptr) throw std::runtime_error("cannot open " + path + " for appending");
   }
   ~JsonLog() {
@@ -246,7 +247,7 @@ class JsonLog {
     std::fwrite(obj.data(), 1, obj.size(), f_);
     std::fputc('\n', f_);
     std::fflush(f_);
-    (void)_commit(_fileno(f_));
+    (void)r4dx::FCommit(f_);
   }
 
  private:

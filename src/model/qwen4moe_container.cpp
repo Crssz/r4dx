@@ -408,7 +408,11 @@ Qwen4MoeContainerInfo Qwen4MoeContainer::Inspect(const std::string& path, std::o
   }
   info.trellis = ParseTrellisMetadata(metadata, path);
   info.has_trellis = info.trellis.has_value();
-  info.body_layout = body ? *body : (info.has_trellis ? Layout::kTrellis : Layout::kBf16);
+  const bool auto_w8 = !body && !info.has_trellis && metadata.contains("quant") && metadata.at("quant").is_object() &&
+                       metadata.at("quant").contains("w8a16") &&
+                       !reader.Has("layers.0.moe.experts.0.gate_up.bf16.w") &&
+                       reader.Has("layers.0.moe.experts.0.gate_up.w8a16.wq");
+  info.body_layout = body ? *body : (info.has_trellis ? Layout::kTrellis : (auto_w8 ? Layout::kW8a16 : Layout::kBf16));
   info.head_layout = head ? (*head == Layout::kTrellis ? Layout::kW4a16 : *head)
                           : (reader.Has("lm_head.w4a16.wq")   ? Layout::kW4a16
                              : reader.Has("lm_head.w8a16.wq") ? Layout::kW8a16  // --lm-head w8a16 (trellis45)
@@ -857,10 +861,41 @@ void LoadExpertClass(const SafetensorsReader& r, const LinearLoadMeta& meta, Lay
       }
       break;
     }
-    case Layout::kW8a16:
-      // W8A16 (docs/w8a16.md) is wired for LFM2 only; qwen4_moe's grouped expert storage has no int8 form.
-      throw std::runtime_error(kWho + prefix + "class " + cls +
-                               ": --layout w8a16 is not supported for qwen4_moe experts (use w4a16, bf16 or trellis)");
+    case Layout::kW8a16: {
+      if (!meta.w8a16) {
+        throw std::runtime_error(kWho + prefix + "class " + cls + ": w8a16 experts without __metadata__.quant.w8a16");
+      }
+      const int group = meta.w8a16->group;
+      st.w8a16_group = group;
+      const size_t wq_per = nk, ws_per = nk / static_cast<size_t>(group);
+      st.w8_wq = core::DeviceBuffer<uint8_t>(static_cast<size_t>(E) * wq_per);
+      st.w8_ws = core::DeviceBuffer<uint16_t>(static_cast<size_t>(E) * ws_per);
+      std::vector<uint64_t> hq(static_cast<size_t>(E)), hs(static_cast<size_t>(E));
+      for (int64_t e = 0; e < E; ++e) {
+        tier_of(e);
+        const std::string base = base_of(e);
+        CheckW8a16Shape(r, base, N, K, group);
+        uint8_t* dq = st.w8_wq.data() + static_cast<size_t>(e) * wq_per;
+        uint16_t* ds = st.w8_ws.data() + static_cast<size_t>(e) * ws_per;
+        CopyToDevice(dq, r.Data(base + ".w8a16.wq"), wq_per);
+        CopyToDevice(ds, r.Data(base + ".w8a16.ws"), ws_per * 2);
+        hq[static_cast<size_t>(e)] = reinterpret_cast<uint64_t>(dq);
+        hs[static_cast<size_t>(e)] = reinterpret_cast<uint64_t>(ds);
+        QuantLinear q;
+        q.layout = Layout::kW8a16;
+        q.N = N;
+        q.K = K;
+        q.w8a16_group = group;
+        q.w8_wq = core::DeviceBuffer<uint8_t>::View(dq, wq_per);
+        q.w8_ws = core::DeviceBuffer<uint16_t>::View(ds, ws_per);
+        experts[static_cast<size_t>(e)].*member = std::move(q);
+      }
+      st.w8_wq_ptrs = core::DeviceBuffer<uint64_t>(static_cast<size_t>(E));
+      st.w8_ws_ptrs = core::DeviceBuffer<uint64_t>(static_cast<size_t>(E));
+      R4DX_HIP_CHECK(hipMemcpy(st.w8_wq_ptrs.data(), hq.data(), hq.size() * 8, hipMemcpyHostToDevice));
+      R4DX_HIP_CHECK(hipMemcpy(st.w8_ws_ptrs.data(), hs.data(), hs.size() * 8, hipMemcpyHostToDevice));
+      break;
+    }
     case Layout::kMxfp8: {
       // docs/qwen4moe-fp8.md: all E experts back to back, plus the [E] pointer tables the grouped MXFP8 MoE kernels
       // (mxfp8_gemm.h r4dx_gemm_mxfp8_moe_decode / _prefill_mb) index by expert id.

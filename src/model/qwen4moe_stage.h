@@ -97,6 +97,16 @@ struct Qwen4MoeMoeMxfp8Pointers {
   const uint64_t* down_ws = nullptr;
 };
 
+// Device pointer tables of a plain W8A16 expert class (w8a16_gemm.h's grouped MoE kernels).
+struct Qwen4MoeMoeW8a16Pointers {
+  const uint64_t* gate_up_wq = nullptr;
+  const uint64_t* gate_up_ws = nullptr;
+  int gate_up_group = 0;
+  const uint64_t* down_wq = nullptr;
+  const uint64_t* down_ws = nullptr;
+  int down_group = 0;
+};
+
 // docs/qwen4moe-iqr.md: the [E] device pointer tables of an IQR layer's routed experts (ExpertClassStorage::iqr_*);
 // kind 1 = iqrmad (codes / rs / cf), 2 = rotated w8a16 (wq / ws). bf16 tables hold the outlier experts (0 elsewhere).
 struct Qwen4MoeMoeIqrPointers {
@@ -118,6 +128,7 @@ struct Qwen4MoeMoeRefs {
   Qwen4MoeMoeTrellisPointers trellis_ptrs;
   Qwen4MoeMoeW4a16Pointers w4a16_ptrs;
   Qwen4MoeMoeMxfp8Pointers mxfp8_ptrs;
+  Qwen4MoeMoeW8a16Pointers w8a16_ptrs;
   Qwen4MoeMoeIqrPointers iqr_ptrs;
 };
 

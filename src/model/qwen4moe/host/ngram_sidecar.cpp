@@ -1,8 +1,16 @@
 // NgramSidecar: header parse / open / body hash. See ngram_sidecar.h.
 #include "r4dx/model/qwen4moe/ngram_sidecar.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
+#else
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <unistd.h>
+#include "r4dx_convert/sha256.hpp"
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -12,7 +20,9 @@
 #include <system_error>
 #include <vector>
 
+#ifdef _WIN32
 #pragma comment(lib, "bcrypt.lib")
+#endif
 
 namespace r4dx::model::qwen4moe {
 
@@ -41,10 +51,12 @@ class Cursor {
   size_t off_ = 0;
 };
 
+#ifdef _WIN32
 void CheckNt(NTSTATUS st, const char* what) {
   if (st < 0) throw std::runtime_error(std::string("ngram sidecar: ") + what + " failed, NTSTATUS " +
                                        std::to_string(static_cast<long>(st)));
 }
+#endif
 
 }  // namespace
 
@@ -116,6 +128,7 @@ NgramSidecar NgramSidecar::Open(const std::filesystem::path& path, bool allow_tr
   bool have_header = false;
   {
     static_assert(NgramSidecarHeader::kHeaderBytes % 4096 == 0, "the unbuffered header read is whole sectors");
+#ifdef _WIN32
     const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
@@ -128,6 +141,31 @@ NgramSidecar NgramSidecar::Open(const std::filesystem::path& path, bool allow_tr
       if (aligned != nullptr) VirtualFree(aligned, 0, MEM_RELEASE);
       CloseHandle(h);
     }
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+    if (fd >= 0) {
+      void* aligned = nullptr;
+      if (::posix_memalign(&aligned, 4096, buf.size()) == 0 && aligned != nullptr) {
+        size_t done = 0;
+        while (done < buf.size()) {
+          const ssize_t got = ::pread(fd, static_cast<uint8_t*>(aligned) + done, buf.size() - done,
+                                      static_cast<off_t>(done));
+          if (got < 0) {
+            if (errno == EINTR) continue;
+            break;
+          }
+          if (got == 0) break;
+          done += static_cast<size_t>(got);
+        }
+        if (done == buf.size()) {
+          std::memcpy(buf.data(), aligned, buf.size());
+          have_header = true;
+        }
+      }
+      std::free(aligned);
+      ::close(fd);
+    }
+#endif
   }
   if (!have_header) {  // e.g. a file system without unbuffered I/O
     std::ifstream f(path, std::ios::binary);
@@ -161,6 +199,7 @@ std::array<uint8_t, 32> NgramSidecar::ComputeBodySha256(const std::function<void
   if (!f) throw std::runtime_error("ngram sidecar: cannot open " + path_.string());
   f.seekg(static_cast<std::streamoff>(NgramSidecarHeader::kHeaderBytes));
 
+#ifdef _WIN32
   BCRYPT_ALG_HANDLE alg = nullptr;
   BCRYPT_HASH_HANDLE hash = nullptr;
   CheckNt(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0), "BCryptOpenAlgorithmProvider");
@@ -190,6 +229,32 @@ std::array<uint8_t, 32> NgramSidecar::ComputeBodySha256(const std::function<void
   std::array<uint8_t, 32> out{};
   CheckNt(BCryptFinishHash(hash, out.data(), static_cast<ULONG>(out.size()), 0), "BCryptFinishHash");
   return out;
+#else
+  r4dx_convert::Sha256 sha;
+  constexpr size_t kChunk = size_t{16} << 20;
+  std::vector<uint8_t> chunk(kChunk);
+  uint64_t done = 0;
+  while (done < total) {
+    const size_t want = static_cast<size_t>(std::min<uint64_t>(kChunk, total - done));
+    f.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(want));
+    if (static_cast<size_t>(f.gcount()) != want)
+      throw std::runtime_error("ngram sidecar: short read hashing " + path_.string() + " at byte " +
+                               std::to_string(NgramSidecarHeader::kHeaderBytes + done));
+    sha.Update(chunk.data(), want);
+    done += want;
+    if (progress) progress(done, total);
+  }
+  const std::string hex = sha.HexDigest();
+  std::array<uint8_t, 32> out{};
+  auto hex_nibble = [](char c) -> uint8_t {
+    if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+    return static_cast<uint8_t>(c - 'a' + 10);
+  };
+  for (size_t i = 0; i < 32; ++i) {
+    out[i] = static_cast<uint8_t>((hex_nibble(hex[2 * i]) << 4) | hex_nibble(hex[2 * i + 1]));
+  }
+  return out;
+#endif
 }
 
 bool NgramSidecar::VerifyBodySha256(const std::function<void(uint64_t, uint64_t)>& progress) const {

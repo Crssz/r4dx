@@ -12,10 +12,7 @@
 #include "pp_plan.h"
 #include "r4dx/core/device_buffer.hpp"
 #include "r4dx/core/error.hpp"
-
-// Thread name for the debugger / ETW, declared by hand rather than through <windows.h> (see tp_model.cpp).
-extern "C" __declspec(dllimport) long __stdcall SetThreadDescription(void* thread, const wchar_t* description);
-extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread();
+#include "r4dx/platform.hpp"
 
 namespace r4dx::model {
 
@@ -26,14 +23,7 @@ double Ms(Clock::time_point a, Clock::time_point b) { return std::chrono::durati
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 constexpr std::chrono::seconds kShutdownWait{30};
 
-std::string GetEnvVar(const char* name) {
-  char* v = nullptr;
-  size_t len = 0;
-  std::string out;
-  if (_dupenv_s(&v, &len, name) == 0 && v != nullptr) out = v;
-  std::free(v);
-  return out;
-}
+std::string GetEnvVar(const char* name) { return r4dx::GetEnv(name); }
 
 bool EnvFlag(const char* name) {
   const std::string v = GetEnvVar(name);
@@ -194,7 +184,7 @@ std::unique_ptr<PpModel> PpModel::Load(const ModelOptions& opts, const PpOptions
       1,
       [dev_a] {
         R4DX_HIP_CHECK(hipSetDevice(dev_a));
-        (void)SetThreadDescription(GetCurrentThread(), L"r4dx-pp-stage-a");
+        r4dx::SetCurrentThreadName("r4dx-pp-stage-a");
       },
       &m->done_, m->timing_);
   PpModel* const self = m.get();

@@ -33,6 +33,7 @@
 #include "pp_plan.h"
 #include "r4dx/core/error.hpp"
 #include "r4dx/core/tp_comm.hpp"
+#include "r4dx/platform.hpp"
 #include "tp_hybrid.h"
 
 namespace r4dx::model {
@@ -45,14 +46,7 @@ constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 double ToGibD(size_t bytes) { return static_cast<double>(bytes) / kGiB; }
 double ToMib(uint64_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); }
 
-std::string GetEnvVar(const char* name) {
-  char* v = nullptr;
-  size_t len = 0;
-  std::string out;
-  if (_dupenv_s(&v, &len, name) == 0 && v != nullptr) out = v;
-  std::free(v);
-  return out;
-}
+std::string GetEnvVar(const char* name) { return r4dx::GetEnv(name); }
 
 // What the load reads off a rank Model, on its thread.
 struct RankProbe {

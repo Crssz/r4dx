@@ -1,5 +1,6 @@
 #include "utf8_path.hpp"
 
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -7,6 +8,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#endif
 
 #include <cstdlib>
 
@@ -59,7 +61,17 @@ std::string Utf8ModelsRoot() {
 #else
   if (const char* env = std::getenv("R4DX_MODELS_ROOT")) root = env;
 #endif
-  if (root.empty()) root = "E:\\models";
+  if (root.empty()) {
+#ifdef _WIN32
+    root = "E:\\models";
+#else
+    if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+      root = std::string(home) + "/models";
+    } else {
+      root = "/models";
+    }
+#endif
+  }
   while (root.size() > 1 && (root.back() == '/' || root.back() == '\\')) root.pop_back();
   return root;
 }

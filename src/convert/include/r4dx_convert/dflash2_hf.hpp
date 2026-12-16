@@ -93,7 +93,7 @@ struct DflashHfConfig {
 };
 
 inline std::string ReadTextFileUtf8(const std::string& path) {
-  std::ifstream f(Utf8ToWide(path).c_str(), std::ios::binary);
+  std::ifstream f(Utf8ToPath(path), std::ios::binary);
   if (!f) throw std::runtime_error("dflash2_hf: cannot open " + path);
   return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
@@ -261,7 +261,7 @@ inline void ConvertDflashHf(const DflashHfOptions& o) {
   else throw std::runtime_error("dflash2_hf: --layout must be bf16, w4a16 or w8a16 (got '" + o.layout + "')");
 
   const DflashHfConfig c =
-      ParseDflashHfConfig(nlohmann::json::parse(ReadTextFileUtf8(o.input_dir + "\\config.json")));
+      ParseDflashHfConfig(nlohmann::json::parse(ReadTextFileUtf8(o.input_dir + "/config.json")));
   const Dflash2Metadata meta = MakeDflash2MetadataFromHf(c, o.target_layer_offset, o.embed_scale);
   const int64_t feat = static_cast<int64_t>(c.target_layer_ids.size()) * c.hidden;
   const int64_t q_n = c.heads * c.head_dim, kv_n = c.kv_heads * c.head_dim;

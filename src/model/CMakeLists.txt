@@ -9,13 +9,13 @@
 # src/kernels/CMakeLists.txt uses (CMake's HIP language fights clang-cl on this toolchain --
 # docs/build-windows.md); R4D_ROCM_ROOT/R4D_GFX_ARCH are already-set CACHE variables by the time
 # this subdirectory runs (root CMakeLists.txt adds third_party before src/model).
-set(R4DX_MODEL_HIPCC "${R4D_ROCM_ROOT}/bin/hipcc.exe")
-set(R4DX_MODEL_ROCM_BIN "${R4D_ROCM_ROOT}/bin")
-set(R4DX_MODEL_ROCM_LLVM_BIN "${R4D_ROCM_ROOT}/lib/llvm/bin")
-set(R4DX_MODEL_DEVICE_LIB_PATH "${R4D_ROCM_ROOT}/lib/llvm/amdgcn/bitcode")
+set(R4DX_MODEL_HIPCC "${R4D_HIPCC}")
+set(R4DX_MODEL_ROCM_BIN "${R4D_ROCM_BIN}")
+set(R4DX_MODEL_ROCM_LLVM_BIN "${R4D_ROCM_LLVM_BIN}")
+set(R4DX_MODEL_DEVICE_LIB_PATH "${R4D_DEVICE_LIB_PATH}")
 
 if(NOT EXISTS "${R4DX_MODEL_HIPCC}")
-  message(FATAL_ERROR "hipcc.exe not found at ${R4DX_MODEL_HIPCC}; set -DR4D_ROCM_ROOT=<path to ROCm SDK>")
+  message(FATAL_ERROR "hipcc not found at ${R4DX_MODEL_HIPCC}; set -DR4D_ROCM_ROOT=<path to ROCm SDK>")
 endif()
 
 set(R4DX_MODEL_KERNELS_FLAGS
@@ -23,7 +23,7 @@ set(R4DX_MODEL_KERNELS_FLAGS
   -Wno-unused-result -ffp-contract=off
   --rocm-path=${R4D_ROCM_ROOT}
   -DNDEBUG
-  -D_DLL -D_MT -Xclang --dependent-lib=msvcrt
+  ${R4D_HIPCC_PLATFORM_FLAGS}
   -I "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
   -I "${CMAKE_CURRENT_SOURCE_DIR}/../core/include"
 )
@@ -33,10 +33,10 @@ endif()
 
 set(R4DX_MODEL_KERNELS_OBJ_DIR "${CMAKE_CURRENT_BINARY_DIR}/objs")
 file(MAKE_DIRECTORY "${R4DX_MODEL_KERNELS_OBJ_DIR}")
-set(R4DX_MODEL_KERNELS_HIPCC_PATH "${R4DX_MODEL_ROCM_BIN};${R4DX_MODEL_ROCM_LLVM_BIN};$ENV{PATH}")
+set(R4DX_MODEL_KERNELS_HIPCC_PATH "${R4DX_MODEL_ROCM_BIN}${R4D_PATH_SEP}${R4DX_MODEL_ROCM_LLVM_BIN}${R4D_PATH_SEP}$ENV{PATH}")
 
 set(R4DX_MODEL_KERNELS_SRC "${CMAKE_CURRENT_SOURCE_DIR}/kernels/model_kernels.hip")
-set(R4DX_MODEL_KERNELS_OBJ "${R4DX_MODEL_KERNELS_OBJ_DIR}/model_kernels.obj")
+set(R4DX_MODEL_KERNELS_OBJ "${R4DX_MODEL_KERNELS_OBJ_DIR}/model_kernels${R4D_OBJ_EXT}")
 
 add_custom_command(
   OUTPUT "${R4DX_MODEL_KERNELS_OBJ}"
@@ -78,7 +78,7 @@ target_link_libraries(r4dx_model_linear PUBLIC
   # w8a16 (docs/w8a16.md 6.1): quant_linear.h's w8a16_meta.h reads the format constants of
   # r4dx_convert/w8a16_format.hpp (header-only INTERFACE target, also brings nlohmann/json).
   r4dx_convert
-  "${R4D_ROCM_ROOT}/lib/libhipblaslt.dll.a"  # lt_gemm.cpp; libhipblaslt.dll from ${R4D_ROCM_ROOT}/bin
+  "${R4D_HIPBLASLT_LIB}"  # lt_gemm.cpp; hipblaslt shared library
 )
 
 # ---- r4dx_tp_shard: tensor-parallel sharding rules and byte plans (docs/tp.md 5.2) ---------------
@@ -111,8 +111,10 @@ target_link_libraries(r4dx_tp PUBLIC r4dx_core r4dx_kernels)
 # throwing (src/kernels/include/r4dx/kernels/tp_kernels.h). Under the default /EHsc a caller assumes
 # extern "C" never throws and such a throw kills the process instead of reaching TpModel's
 # rank-error path (see tests/kernels/CMakeLists.txt's /EHc- comment).
-set_source_files_properties(tp/tp_group.cpp tp/tp_comm_host_mailbox.cpp tp/tp_comm_emulated.cpp
-                            PROPERTIES COMPILE_OPTIONS "/EHc-")
+if(MSVC)
+  set_source_files_properties(tp/tp_group.cpp tp/tp_comm_host_mailbox.cpp tp/tp_comm_emulated.cpp
+                              PROPERTIES COMPILE_OPTIONS "/EHc-")
+endif()
 
 # ---- r4dx_model: the layer graph itself -------------------------------------------------------
 set(R4DX_MODEL_SOURCES

@@ -220,6 +220,13 @@ Qwen4MoeLayerRefs LayerRefsFromWeights(const qwen4moe::LayerWeights& lw, int64_t
     r.moe.mxfp8_ptrs.gate_up_ws = mw.gate_up_store.mx_ws_ptrs.data();
     r.moe.mxfp8_ptrs.down_wq = mw.down_store.mx_wq_ptrs.data();
     r.moe.mxfp8_ptrs.down_ws = mw.down_store.mx_ws_ptrs.data();
+  } else if (mw.gate_up_store.layout == Layout::kW8a16 && mw.down_store.layout == Layout::kW8a16) {
+    r.moe.w8a16_ptrs.gate_up_wq = mw.gate_up_store.w8_wq_ptrs.data();
+    r.moe.w8a16_ptrs.gate_up_ws = mw.gate_up_store.w8_ws_ptrs.data();
+    r.moe.w8a16_ptrs.gate_up_group = mw.gate_up_store.w8a16_group;
+    r.moe.w8a16_ptrs.down_wq = mw.down_store.w8_wq_ptrs.data();
+    r.moe.w8a16_ptrs.down_ws = mw.down_store.w8_ws_ptrs.data();
+    r.moe.w8a16_ptrs.down_group = mw.down_store.w8a16_group;
   }
   if (lw.ple) {
     const qwen4moe::PleWeights& p = *lw.ple;

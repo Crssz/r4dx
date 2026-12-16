@@ -1,5 +1,7 @@
 #include "r4dx/core/direct_storage.hpp"
 
+#ifdef _WIN32
+
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -389,3 +391,31 @@ LocalVramBudget QueryLocalVramBudget(int hip_device) {
 }
 
 }  // namespace r4dx::core
+
+#else
+
+namespace r4dx::core {
+
+struct DirectStorageLoader::Impl {};
+
+DirectStorageLoader::DirectStorageLoader() : impl_(std::make_unique<Impl>()) {}
+DirectStorageLoader::~DirectStorageLoader() = default;
+
+std::unique_ptr<DirectStorageLoader> DirectStorageLoader::Create(std::string* why_not) {
+  if (why_not) *why_not = "DirectStorage is Windows-only";
+  return nullptr;
+}
+
+bool DirectStorageLoader::Read(const std::wstring&, uint64_t, uint64_t, void*) { return false; }
+uint64_t DirectStorageLoader::bytes_read() const { return 0; }
+double DirectStorageLoader::read_seconds() const { return 0.0; }
+
+DirectLoadScope::DirectLoadScope() = default;
+DirectLoadScope::~DirectLoadScope() = default;
+bool DirectLoadScope::TryRead(const std::wstring&, uint64_t, uint64_t, void*) { return false; }
+
+LocalVramBudget QueryLocalVramBudget(int) { return LocalVramBudget{}; }
+
+}  // namespace r4dx::core
+
+#endif

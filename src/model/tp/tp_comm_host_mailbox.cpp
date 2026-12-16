@@ -104,6 +104,7 @@ class HostMailboxComm final : public TpEndpoint {
     }
     base_ = g_->SeqBase();
     InitDeviceState(base_);
+    if (g_->P2PWanted()) InitP2P(base_);
     if (hb_ != nullptr) g_->Exchange().SetHeartbeat(rank_, hb_);
     g_->Register(rank_, this);  // last: nothing below can throw
   }
@@ -127,6 +128,8 @@ class HostMailboxComm final : public TpEndpoint {
       std::fprintf(stderr,
                    "[r4dx-tp] rank %d: endpoint VRAM, pinned buffers and stream not freed (%s)\n", rank_,
                    idle ? "the group is marked stuck" : "its stream is stuck or in error");
+      p2p_mbox_ = {nullptr, nullptr};
+      p2p_flags_ = {nullptr, nullptr};
       (void)new core::Stream(std::move(stream_));
       (void)new core::DeviceBuffer<uint32_t>(std::move(seq_));
       (void)new core::DeviceBuffer<uint8_t>(std::move(status_));
@@ -134,6 +137,8 @@ class HostMailboxComm final : public TpEndpoint {
       (void)new core::PinnedBuffer<uint16_t>(std::move(selftest_host_));
       (void)new core::PinnedBuffer<uint32_t>(std::move(seq_host_));
       (void)new core::PinnedBuffer<R4dxTpStatus>(std::move(status_host_));
+    } else {
+      FreeP2PBuffers();
     }
   }
 
@@ -455,6 +460,14 @@ class HostMailboxComm final : public TpEndpoint {
   void Rebase(uint32_t new_base) override {
     SyncStreams();
     InitDeviceState(new_base);
+    if (p2p_active_) {
+      for (int c = 0; c < 2; ++c) {
+        R4DX_HIP_CHECK(hipMemsetAsync(p2p_flags_[c], 0, MailboxLayout::kFlagsBytes, stream_.get()));
+        R4DX_HIP_CHECK(hipMemsetAsync(p2p_mbox_[c], 0, L_.ch[c].mbox_bytes, stream_.get()));
+      }
+      InitP2PFlags(new_base);
+      SyncOwn("RebaseP2P");
+    }
     base_ = new_base;
   }
 
@@ -488,6 +501,126 @@ class HostMailboxComm final : public TpEndpoint {
     R4DX_HIP_CHECK(hipMemsetAsync(status_.data() + offsetof(R4dxTpStatus, abort_seq_min), 0xFF, sizeof(uint32_t),
                                   stream_.get()));
     SyncOwn("InitDeviceState");
+  }
+
+  static void* AllocP2PMailbox(size_t bytes) {
+    void* p = nullptr;
+    if (hipExtMallocWithFlags(&p, bytes, hipDeviceMallocFinegrained) == hipSuccess && p != nullptr) return p;
+    (void)hipGetLastError();
+    if (hipMalloc(&p, bytes) == hipSuccess && p != nullptr) return p;
+    (void)hipGetLastError();
+    return nullptr;
+  }
+
+  static void* AllocP2PFlags(size_t bytes) {
+    void* p = nullptr;
+    if (hipExtMallocWithFlags(&p, bytes, hipDeviceMallocUncached) == hipSuccess && p != nullptr) return p;
+    (void)hipGetLastError();
+    if (hipExtMallocWithFlags(&p, bytes, hipDeviceMallocFinegrained) == hipSuccess && p != nullptr) return p;
+    (void)hipGetLastError();
+    return nullptr;
+  }
+
+  void FreeP2PBuffers() noexcept {
+    for (int c = 0; c < 2; ++c) {
+      if (p2p_mbox_[c] != nullptr) {
+        (void)hipFree(p2p_mbox_[c]);
+        p2p_mbox_[c] = nullptr;
+      }
+      if (p2p_flags_[c] != nullptr) {
+        (void)hipFree(p2p_flags_[c]);
+        p2p_flags_[c] = nullptr;
+      }
+    }
+    p2p_active_ = false;
+  }
+
+  bool InitP2PFlagsNoThrow(uint32_t base) noexcept {
+    std::vector<uint8_t> init(MailboxLayout::kFlagsBytes, 0);
+    for (uint32_t b = 0; b < kR4dxTpNbMax; ++b) {
+      *reinterpret_cast<uint32_t*>(init.data() + static_cast<size_t>(b) * kR4dxTpLineBytes) = base;
+    }
+    for (int c = 0; c < 2; ++c) {
+      if (hipMemcpyAsync(p2p_flags_[c], init.data(), MailboxLayout::kFlagsBytes, hipMemcpyHostToDevice,
+                         stream_.get()) != hipSuccess) {
+        (void)hipGetLastError();
+        return false;
+      }
+    }
+    try {
+      return SyncWithWatchdog(stream_.get());
+    } catch (...) {
+      (void)hipGetLastError();
+      return false;
+    }
+  }
+
+  void InitP2PFlags(uint32_t base) {
+    if (!InitP2PFlagsNoThrow(base)) {
+      g_->MarkStuck();
+      throw core::TpTimeoutError("tp: rank " + std::to_string(rank_) + ": failed to initialize P2P flags");
+    }
+  }
+
+  void InitP2P(uint32_t base) {
+    struct P2PHandshake {
+      int ok = 0;
+      uint64_t mbox[2] = {0, 0};
+      uint64_t flags[2] = {0, 0};
+    };
+    const int peer = 1 - rank_;
+    const int peer_dev = g_->P2PDevice(peer);
+    P2PHandshake mine{};
+    bool local_ok = true;
+    hipError_t pe = hipDeviceEnablePeerAccess(peer_dev, 0);
+    if (pe == hipErrorPeerAccessAlreadyEnabled) {
+      (void)hipGetLastError();
+      pe = hipSuccess;
+    }
+    if (pe != hipSuccess) {
+      (void)hipGetLastError();
+      local_ok = false;
+    }
+    if (local_ok) {
+      for (int c = 0; c < 2; ++c) {
+        p2p_mbox_[c] = AllocP2PMailbox(L_.ch[c].mbox_bytes);
+        p2p_flags_[c] = AllocP2PFlags(MailboxLayout::kFlagsBytes);
+        if (p2p_mbox_[c] == nullptr || p2p_flags_[c] == nullptr ||
+            hipMemsetAsync(p2p_mbox_[c], 0, L_.ch[c].mbox_bytes, stream_.get()) != hipSuccess) {
+          (void)hipGetLastError();
+          local_ok = false;
+          break;
+        }
+        mine.mbox[c] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p2p_mbox_[c]));
+        mine.flags[c] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p2p_flags_[c]));
+      }
+      if (local_ok && !InitP2PFlagsNoThrow(base)) {
+        local_ok = false;
+      }
+    }
+    mine.ok = local_ok ? 1 : 0;
+    P2PHandshake all[2]{};
+    g_->Exchange().AllGather(rank_, &mine, sizeof(mine), all);
+    if (all[0].ok == 1 && all[1].ok == 1) {
+      for (int c = 0; c < 2; ++c) {
+        args_[c].my_mbox = static_cast<int64_t>(all[rank_].mbox[c]);
+        args_[c].peer_mbox = static_cast<int64_t>(all[peer].mbox[c]);
+        args_[c].my_flags = static_cast<int64_t>(all[rank_].flags[c]);
+        args_[c].peer_flags = static_cast<int64_t>(all[peer].flags[c]);
+      }
+      p2p_active_ = true;
+      g_->NoteP2PActive(true);
+      if (rank_ == 0) {
+        std::fprintf(stderr,
+                     "[r4dx-tp] P2P enabled between HIP devices %d and %d (direct VRAM mailbox + uncached VRAM flags)\n",
+                     g_->P2PDevice(0), g_->P2PDevice(1));
+      }
+    } else {
+      FreeP2PBuffers();
+      if (rank_ == 0) {
+        std::fprintf(stderr, "[r4dx-tp] P2P setup failed; falling back to host mailbox\n");
+      }
+    }
   }
 
   R4dxTpStatus ReadStatusNoSync() {
@@ -539,6 +672,9 @@ class HostMailboxComm final : public TpEndpoint {
   core::PinnedBuffer<uint16_t> selftest_host_;
   core::PinnedBuffer<uint32_t> seq_host_;
   core::PinnedBuffer<R4dxTpStatus> status_host_;
+  std::array<void*, 2> p2p_mbox_ = {nullptr, nullptr};
+  std::array<void*, 2> p2p_flags_ = {nullptr, nullptr};
+  bool p2p_active_ = false;
   R4dxTpArArgs args_[2];                 // per channel, everything but buf / n16 / nb / w
   std::vector<hipStream_t> streams_;     // streams all-reduces were enqueued on
   hipStream_t last_stream_ = reinterpret_cast<hipStream_t>(~uintptr_t{0});

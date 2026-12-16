@@ -74,13 +74,24 @@ uint16_t* SlabAlloc(Device& dv, size_t bytes) {
 std::mutex g_mu;
 std::map<int, std::unique_ptr<Device>> g_dev;
 
-// The timed algorithm choices persist in R4DX_LT_CACHE (default %LOCALAPPDATA%\r4dx\lt_algos.txt), one line per
-// "arch hipblaslt_version bucketM N K index". A fixed choice keeps greedy output repeatable across runs (two algorithms
-// round differently, and timing noise alone can flip the pick) and skips the timing syncs.
+// The timed algorithm choices persist in R4DX_LT_CACHE (default %LOCALAPPDATA%\r4dx\lt_algos.txt on
+// Windows, $XDG_CACHE_HOME/r4dx/lt_algos.txt or $HOME/.cache/r4dx/lt_algos.txt on POSIX), one line
+// per "arch hipblaslt_version bucketM N K index". A fixed choice keeps greedy output repeatable across
+// runs (two algorithms round differently, and timing noise alone can flip the pick) and skips the timing syncs.
 std::string CachePath() {
   if (const char* e = std::getenv("R4DX_LT_CACHE")) return e;
+#ifdef _WIN32
   const char* la = std::getenv("LOCALAPPDATA");
   return la != nullptr ? std::string(la) + "\\r4dx\\lt_algos.txt" : std::string();
+#else
+  if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg != nullptr && *xdg != '\0') {
+    return std::string(xdg) + "/r4dx/lt_algos.txt";
+  }
+  if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+    return std::string(home) + "/.cache/r4dx/lt_algos.txt";
+  }
+  return std::string();
+#endif
 }
 
 std::string LibTag() {

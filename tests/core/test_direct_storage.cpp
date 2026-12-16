@@ -3,12 +3,15 @@
 // are not a multiple of the chunk, and ranges long enough to reuse every staging-ring slot; the scope's
 // refusal rules; a read past the end of the file throws and poisons the loader. Exit 77 (skip) when
 // there is no HIP device or DirectStorage cannot start here.
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -35,14 +38,18 @@ void Check(bool cond, const char* what) {
   }
 }
 
-std::vector<uint8_t> WriteRandomFile(const std::wstring& path, size_t bytes) {
+std::vector<uint8_t> WriteRandomFile(const std::filesystem::path& path, size_t bytes) {
   std::vector<uint8_t> data(bytes);
   std::mt19937_64 rng(0xD57u);
   for (size_t i = 0; i + 8 <= bytes; i += 8) {
     const uint64_t v = rng();
     std::memcpy(data.data() + i, &v, 8);
   }
-  FILE* f = _wfopen(path.c_str(), L"wb");
+#ifdef _WIN32
+  FILE* f = _wfopen(path.wstring().c_str(), L"wb");
+#else
+  FILE* f = std::fopen(path.c_str(), "wb");
+#endif
   if (!f) throw std::runtime_error("cannot create the temp file");
   std::fwrite(data.data(), 1, bytes, f);
   std::fclose(f);
@@ -73,10 +80,9 @@ int Run() {
   // 168 MiB: more than kRingSlots chunks (every slot is refilled after its copy-out) and room for the
   // five-chunk range at an odd offset below.
   const size_t kFile = 168ull << 20;
-  wchar_t tmp[MAX_PATH];
-  GetTempPathW(MAX_PATH, tmp);
-  const std::wstring path = std::wstring(tmp) + L"r4dx_test_direct_storage.bin";
-  const std::vector<uint8_t> data = WriteRandomFile(path, kFile);
+  const std::filesystem::path fs_path = std::filesystem::temp_directory_path() / "r4dx_test_direct_storage.bin";
+  const std::wstring path = fs_path.wstring();
+  const std::vector<uint8_t> data = WriteRandomFile(fs_path, kFile);
 
   {
     DeviceBuffer<uint8_t> dev(kFile);
@@ -138,7 +144,8 @@ int Run() {
     Check(threw, "the loader is unusable after a failed read");
   }
 
-  DeleteFileW(path.c_str());
+  std::error_code ec;
+  std::filesystem::remove(fs_path, ec);
   std::printf(g_failures == 0 ? "ALL PASS\n" : "%d FAILED\n", g_failures);
   return g_failures == 0 ? 0 : 1;
 }

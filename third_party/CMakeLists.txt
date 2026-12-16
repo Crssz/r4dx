@@ -13,17 +13,8 @@
 # for any consumer (kernels, tests) that calls into the HIP runtime directly (hipMalloc,
 # hipStreamCreate, ...) without going through r4d_core.
 
-set(R4D_ROCM_ROOT "C:/opt/rocm" CACHE PATH "ROCm SDK root (hipcc.exe under bin/, headers under include/hip)")
-set(R4D_GFX_ARCH "gfx1201" CACHE STRING "HIP offload arch")
-
-set(R4D_HIPCC "${R4D_ROCM_ROOT}/bin/hipcc.exe")
-set(R4D_ROCM_BIN "${R4D_ROCM_ROOT}/bin")
-set(R4D_ROCM_LLVM_BIN "${R4D_ROCM_ROOT}/lib/llvm/bin")
-set(R4D_DEVICE_LIB_PATH "${R4D_ROCM_ROOT}/lib/llvm/amdgcn/bitcode")
-set(R4D_HIP_LIB "${R4D_ROCM_ROOT}/lib/amdhip64.lib")
-
 if(NOT EXISTS "${R4D_HIPCC}")
-  message(FATAL_ERROR "hipcc.exe not found at ${R4D_HIPCC}; set -DR4D_ROCM_ROOT=<path to ROCm SDK>")
+  message(FATAL_ERROR "hipcc not found at ${R4D_HIPCC}; set -DR4D_ROCM_ROOT=<path to ROCm SDK>")
 endif()
 
 set(LIBR4D_DIR "${CMAKE_CURRENT_SOURCE_DIR}/libr4d")
@@ -37,10 +28,7 @@ set(R4D_BASE_FLAGS
   -Wno-unused-result -ffp-contract=off
   --rocm-path=${R4D_ROCM_ROOT}
   -DNDEBUG
-  # Match the dynamic (DLL) MSVC CRT the rest of r4dx is built with (CMAKE_MSVC_RUNTIME_LIBRARY
-  # = MultiThreadedDLL, set in the root CMakeLists.txt) so the final link does not hit an LNK2038
-  # CRT mismatch between these hipcc-compiled objects and the clang-cl-compiled r4dx sources.
-  -D_DLL -D_MT -Xclang --dependent-lib=msvcrt
+  ${R4D_HIPCC_PLATFORM_FLAGS}
 )
 if(EXISTS "${R4D_DEVICE_LIB_PATH}")
   list(APPEND R4D_BASE_FLAGS --rocm-device-lib-path=${R4D_DEVICE_LIB_PATH})
@@ -109,19 +97,19 @@ file(MAKE_DIRECTORY "${R4D_OBJ_DIR}")
 
 # hipcc needs its own clang/lld-link/device-lib tools on PATH ahead of anything else; run it
 # through `cmake -E env` rather than mutating the generator's own PATH.
-set(R4D_HIPCC_PATH "${R4D_ROCM_BIN};${R4D_ROCM_LLVM_BIN};$ENV{PATH}")
+set(R4D_HIPCC_PATH "${R4D_ROCM_BIN}${R4D_PATH_SEP}${R4D_ROCM_LLVM_BIN}${R4D_PATH_SEP}$ENV{PATH}")
 
 set(R4D_OBJS "")
 foreach(unit ${R4D_UNITS})
   set(src "${LIBR4D_DIR}/${unit}.hip")
-  set(obj "${R4D_OBJ_DIR}/${unit}.obj")
+  set(obj "${R4D_OBJ_DIR}/${unit}${R4D_OBJ_EXT}")
   set(extra "${R4D_EXTRA_${unit}}")
   add_custom_command(
     OUTPUT "${obj}"
     COMMAND "${CMAKE_COMMAND}" -E env "PATH=${R4D_HIPCC_PATH}"
             "${R4D_HIPCC}" ${R4D_BASE_FLAGS} ${extra} -c "${src}" -o "${obj}"
     DEPENDS "${src}" ${R4D_HEADERS} ${R4D_DEPS_${unit}}
-    COMMENT "hipcc (${R4D_GFX_ARCH}) ${unit}.obj"
+    COMMENT "hipcc (${R4D_GFX_ARCH}) ${unit}${R4D_OBJ_EXT}"
     VERBATIM
   )
   list(APPEND R4D_OBJS "${obj}")
@@ -279,20 +267,26 @@ foreach(unit r4d_attn_paged_h256_gqa6 r4d_attn_paged_h256_gqa2)
     VERBATIM
   )
 endforeach()
-add_custom_command(
-  OUTPUT "${R4D_QWEN_ATTN_ISA_STAMP}"
-  COMMAND "${CMAKE_COMMAND}" "-DISA=${R4D_QWEN_ATTN_ISA}" "-DGQA2_ISA=${R4D_GQA2_ATTN_ISA}"
-          "-DBASELINE=${CMAKE_CURRENT_SOURCE_DIR}/qwen_attn_isa.sha256" "-DSTAMP=${R4D_QWEN_ATTN_ISA_STAMP}"
-          -P "${CMAKE_CURRENT_SOURCE_DIR}/check_qwen_attn_isa.cmake"
-  DEPENDS "${R4D_QWEN_ATTN_ISA}" "${R4D_GQA2_ATTN_ISA}" "${CMAKE_CURRENT_SOURCE_DIR}/check_qwen_attn_isa.cmake"
-          "${CMAKE_CURRENT_SOURCE_DIR}/qwen_attn_isa.sha256"
-  COMMENT "check_qwen_attn_isa: Qwen attention instantiations unchanged"
-  VERBATIM
-)
-add_custom_target(r4d_qwen_attn_isa ALL DEPENDS "${R4D_QWEN_ATTN_ISA_STAMP}")
+option(R4D_CHECK_QWEN_ATTN_ISA "Verify Qwen attention ISA hash against Windows ROCm baseline" ${WIN32})
+if(R4D_CHECK_QWEN_ATTN_ISA)
+  add_custom_command(
+    OUTPUT "${R4D_QWEN_ATTN_ISA_STAMP}"
+    COMMAND "${CMAKE_COMMAND}" "-DISA=${R4D_QWEN_ATTN_ISA}" "-DGQA2_ISA=${R4D_GQA2_ATTN_ISA}"
+            "-DBASELINE=${CMAKE_CURRENT_SOURCE_DIR}/qwen_attn_isa.sha256" "-DSTAMP=${R4D_QWEN_ATTN_ISA_STAMP}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/check_qwen_attn_isa.cmake"
+    DEPENDS "${R4D_QWEN_ATTN_ISA}" "${R4D_GQA2_ATTN_ISA}" "${CMAKE_CURRENT_SOURCE_DIR}/check_qwen_attn_isa.cmake"
+            "${CMAKE_CURRENT_SOURCE_DIR}/qwen_attn_isa.sha256"
+    COMMENT "check_qwen_attn_isa: Qwen attention instantiations unchanged"
+    VERBATIM
+  )
+  add_custom_target(r4d_qwen_attn_isa ALL DEPENDS "${R4D_QWEN_ATTN_ISA_STAMP}")
+endif()
 
 add_library(r4d_core STATIC ${R4D_OBJS})
-add_dependencies(r4d_core r4d_trellis_isa r4d_qwen_attn_isa)
+add_dependencies(r4d_core r4d_trellis_isa)
+if(TARGET r4d_qwen_attn_isa)
+  add_dependencies(r4d_core r4d_qwen_attn_isa)
+endif()
 set_target_properties(r4d_core PROPERTIES LINKER_LANGUAGE CXX)
 target_include_directories(r4d_core PUBLIC "${LIBR4D_DIR}")
 target_link_libraries(r4d_core PUBLIC "${R4D_HIP_LIB}")

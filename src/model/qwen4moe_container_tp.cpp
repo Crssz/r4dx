@@ -217,9 +217,47 @@ void LoadExpertClassSharded(const SafetensorsReader& r, const LinearLoadMeta& me
       }
       break;
     }
-    case Layout::kW8a16:
-      throw std::runtime_error(kWho + prefix + "class " + cls +
-                               ": w8a16 is not supported for qwen4_moe experts");
+    case Layout::kW8a16: {
+      if (!meta.w8a16) {
+        throw std::runtime_error(kWho + prefix + "class " + cls + ": w8a16 experts without __metadata__.quant.w8a16");
+      }
+      const int group = meta.w8a16->group;
+      st.w8a16_group = group;
+      const std::vector<tp::ByteRun> pq = plan_of(shape(tp::Part::kW8Wq, group)),
+                                     ps = plan_of(shape(tp::Part::kW8a16Ws, group));
+      const size_t perq = RunsBytes(pq), pers = RunsBytes(ps);
+      std::vector<uint8_t> hq(static_cast<size_t>(E) * perq), hs(static_cast<size_t>(E) * pers);
+      for (int64_t e = 0; e < E; ++e) {
+        const std::string base = ExpertBase(prefix, e, cls);
+        CheckW8a16Shape(r, base, N, K, group);
+        GatherInto(r, base + ".w8a16.wq", pq, hq.data() + static_cast<size_t>(e) * perq);
+        GatherInto(r, base + ".w8a16.ws", ps, hs.data() + static_cast<size_t>(e) * pers);
+      }
+      st.w8_wq = core::DeviceBuffer<uint8_t>(hq.size());
+      st.w8_ws = core::DeviceBuffer<uint16_t>(hs.size() / 2);
+      CopyToDevice(st.w8_wq.data(), hq.data(), hq.size());
+      CopyToDevice(st.w8_ws.data(), hs.data(), hs.size());
+      std::vector<uint64_t> tq(static_cast<size_t>(E)), ts(static_cast<size_t>(E));
+      for (int64_t e = 0; e < E; ++e) {
+        uint8_t* dq = st.w8_wq.data() + static_cast<size_t>(e) * perq;
+        uint16_t* ds = st.w8_ws.data() + static_cast<size_t>(e) * (pers / 2);
+        tq[static_cast<size_t>(e)] = reinterpret_cast<uint64_t>(dq);
+        ts[static_cast<size_t>(e)] = reinterpret_cast<uint64_t>(ds);
+        QuantLinear q;
+        q.layout = Layout::kW8a16;
+        q.N = rn;
+        q.K = rk;
+        q.w8a16_group = group;
+        q.w8_wq = core::DeviceBuffer<uint8_t>::View(dq, perq);
+        q.w8_ws = core::DeviceBuffer<uint16_t>::View(ds, pers / 2);
+        experts[static_cast<size_t>(e)].*member = std::move(q);
+      }
+      st.w8_wq_ptrs = core::DeviceBuffer<uint64_t>(static_cast<size_t>(E));
+      st.w8_ws_ptrs = core::DeviceBuffer<uint64_t>(static_cast<size_t>(E));
+      R4DX_HIP_CHECK(hipMemcpy(st.w8_wq_ptrs.data(), tq.data(), tq.size() * 8, hipMemcpyHostToDevice));
+      R4DX_HIP_CHECK(hipMemcpy(st.w8_ws_ptrs.data(), ts.data(), ts.size() * 8, hipMemcpyHostToDevice));
+      break;
+    }
     case Layout::kMxfp8: {
       // docs/qwen4moe-fp8.md: whole 16-row tiles / 32-K groups per rank (tp_shard.h kW8Wq at group 32 + kMxfp8Ws),
       // all E experts back to back, plus the [E] pointer tables of the grouped MXFP8 MoE kernels.
@@ -745,8 +783,9 @@ Qwen4MoeContainer Qwen4MoeContainer::LoadShard(const std::string& path, const Qw
   meta.mxfp8 = CheckMxfp8Choice(c.info_.metadata, path,
                                 Qwen4MoeMixedMx(c.info_.metadata, c.info_.body_layout) ? Layout::kMxfp8 : c.info_.body_layout,
                                 c.info_.head_layout);
-  if (c.info_.iqr || Qwen4MoeHasW8(c.info_.metadata)) {
-    // docs/qwen4moe-iqr.md: ShardLoader slices w8a16 by whole tiles / 128-K groups; v1's TP=1-only rule is LFM2's
+  if (c.info_.iqr || Qwen4MoeHasW8(c.info_.metadata) ||
+      c.info_.body_layout == Layout::kW8a16 || c.info_.head_layout == Layout::kW8a16) {
+    // docs/qwen4moe-iqr.md: ShardLoader slices w8a16 by whole tiles / group-aligned K runs; v1's TP=1-only rule is LFM2's
     meta.w8a16 = CheckW8a16Choice(c.info_.metadata, path, Layout::kW8a16, Layout::kW8a16, Layout::kBf16, /*tp_world=*/1);
   }
   CheckW4a16GroupTensors(reader, meta.w4a16.groups, path);

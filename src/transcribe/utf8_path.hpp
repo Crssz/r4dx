@@ -14,12 +14,20 @@ std::string WideToUtf8(const std::wstring& w);
 
 // Constructs a std::filesystem::path from a UTF-8 string without ACP mangling on Windows.
 inline std::filesystem::path Utf8ToPath(const std::string& s) {
+#ifdef _WIN32
   return std::filesystem::path(Utf8ToWide(s));
+#else
+  return std::filesystem::path(s);
+#endif
 }
 
 // Extracts a UTF-8 string from a std::filesystem::path without ACP encoding exceptions.
 inline std::string PathToUtf8(const std::filesystem::path& p) {
+#ifdef _WIN32
   return WideToUtf8(p.wstring());
+#else
+  return p.string();
+#endif
 }
 
 // Reads R4DX_MODELS_ROOT as UTF-8 (using _wdupenv_s on Windows), defaulting to "E:\\models".

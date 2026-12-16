@@ -9,12 +9,12 @@
 # listed in r4dx_model itself, like gemma_*.cpp.
 # CONFIGURE_DEPENDS: a new file is picked up by the next build without a manual reconfigure.
 
-set(Q4_HIPCC "${R4D_ROCM_ROOT}/bin/hipcc.exe")
-set(Q4_ROCM_BIN "${R4D_ROCM_ROOT}/bin")
-set(Q4_ROCM_LLVM_BIN "${R4D_ROCM_ROOT}/lib/llvm/bin")
-set(Q4_DEVICE_LIB_PATH "${R4D_ROCM_ROOT}/lib/llvm/amdgcn/bitcode")
+set(Q4_HIPCC "${R4D_HIPCC}")
+set(Q4_ROCM_BIN "${R4D_ROCM_BIN}")
+set(Q4_ROCM_LLVM_BIN "${R4D_ROCM_LLVM_BIN}")
+set(Q4_DEVICE_LIB_PATH "${R4D_DEVICE_LIB_PATH}")
 if(NOT EXISTS "${Q4_HIPCC}")
-  message(FATAL_ERROR "hipcc.exe not found at ${Q4_HIPCC}; set -DR4D_ROCM_ROOT=<path to ROCm SDK>")
+  message(FATAL_ERROR "hipcc not found at ${Q4_HIPCC}; set -DR4D_ROCM_ROOT=<path to ROCm SDK>")
 endif()
 
 set(Q4_HIP_FLAGS
@@ -22,7 +22,7 @@ set(Q4_HIP_FLAGS
   -Wno-unused-result -ffp-contract=off
   --rocm-path=${R4D_ROCM_ROOT}
   -DNDEBUG
-  -D_DLL -D_MT -Xclang --dependent-lib=msvcrt
+  ${R4D_HIPCC_PLATFORM_FLAGS}
   -I "${CMAKE_CURRENT_SOURCE_DIR}/include"
   -I "${CMAKE_CURRENT_SOURCE_DIR}/../../core/include"
   -I "${CMAKE_CURRENT_SOURCE_DIR}/../../kernels/include"
@@ -34,7 +34,7 @@ endif()
 
 set(Q4_OBJ_DIR "${CMAKE_CURRENT_BINARY_DIR}/objs")
 file(MAKE_DIRECTORY "${Q4_OBJ_DIR}")
-set(Q4_HIPCC_PATH "${Q4_ROCM_BIN};${Q4_ROCM_LLVM_BIN};$ENV{PATH}")
+set(Q4_HIPCC_PATH "${Q4_ROCM_BIN}${R4D_PATH_SEP}${Q4_ROCM_LLVM_BIN}${R4D_PATH_SEP}$ENV{PATH}")
 
 file(GLOB Q4_HIP_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.hip")
 file(GLOB Q4_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/r4dx/model/qwen4moe/*.h"
@@ -42,14 +42,14 @@ file(GLOB Q4_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/r4dx
 set(Q4_OBJS "")
 foreach(src ${Q4_HIP_SOURCES})
   get_filename_component(name "${src}" NAME_WE)
-  set(obj "${Q4_OBJ_DIR}/${name}.obj")
+  set(obj "${Q4_OBJ_DIR}/${name}${R4D_OBJ_EXT}")
   add_custom_command(
     OUTPUT "${obj}"
     COMMAND "${CMAKE_COMMAND}" -E env "PATH=${Q4_HIPCC_PATH}"
             "${Q4_HIPCC}" ${Q4_HIP_FLAGS} -c "${src}" -o "${obj}"
     DEPENDS "${src}" ${Q4_HEADERS}
             "${CMAKE_CURRENT_SOURCE_DIR}/../../core/include/r4dx/core/dtype.hpp"
-    COMMENT "hipcc (${R4D_GFX_ARCH}) r4dx_model_qwen4moe ${name}.obj"
+    COMMENT "hipcc (${R4D_GFX_ARCH}) r4dx_model_qwen4moe ${name}${R4D_OBJ_EXT}"
     VERBATIM)
   set_source_files_properties("${obj}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
   list(APPEND Q4_OBJS "${obj}")
@@ -72,3 +72,13 @@ target_include_directories(r4dx_model_qwen4moe_kernels PUBLIC
 # Links r4dx_model_arch (Qwen4MoeConfig) rather than r4dx_model.
 target_link_libraries(r4dx_model_qwen4moe_kernels PUBLIC
   r4dx_core r4dx_kernels r4d_core r4dx_model_linear r4dx_model_arch r4dx_model_attention)
+
+if(UNIX AND NOT APPLE)
+  find_library(R4DX_URING_LIB uring)
+  find_path(R4DX_URING_INC liburing.h)
+  if(R4DX_URING_LIB AND R4DX_URING_INC)
+    target_compile_definitions(r4dx_model_qwen4moe_kernels PRIVATE R4DX_HAS_IO_URING=1)
+    target_include_directories(r4dx_model_qwen4moe_kernels PRIVATE "${R4DX_URING_INC}")
+    target_link_libraries(r4dx_model_qwen4moe_kernels PUBLIC "${R4DX_URING_LIB}")
+  endif()
+endif()

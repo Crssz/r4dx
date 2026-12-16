@@ -17,7 +17,6 @@
 //                       --json build\logs\q35moe_soak.jsonl [--seed 1] [--iterations N] [--canary-every 10] [--min-prompt 16] [--max-prompt 2048]
 //                       [--min-decode 32] [--max-decode 512] [--tp-ar-timeout-ms 500] [--tp-submit-layers N] [--tp-max-inflight K] [--need-gib 24]
 #include <hip/hip_runtime.h>
-#include <io.h>
 
 #include <algorithm>
 #include <chrono>
@@ -33,6 +32,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "r4dx/platform.hpp"
 
 #include "model.h"
 #include "qwen35moe_tp_model.h"
@@ -121,7 +122,7 @@ Args Parse(int argc, char** argv) {
 class JsonLog {
  public:
   explicit JsonLog(const std::string& path) {
-    if (fopen_s(&f_, path.c_str(), "ab") != 0) f_ = nullptr;
+    f_ = r4dx::FOpen(path.c_str(), "ab");
     if (f_ == nullptr) throw std::runtime_error("cannot open " + path + " for appending");
   }
   ~JsonLog() {
@@ -131,7 +132,7 @@ class JsonLog {
     std::fwrite(obj.data(), 1, obj.size(), f_);
     std::fputc('\n', f_);
     std::fflush(f_);
-    (void)_commit(_fileno(f_));
+    (void)r4dx::FCommit(f_);
   }
 
  private:

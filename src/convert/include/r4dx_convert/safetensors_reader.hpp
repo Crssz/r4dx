@@ -2,9 +2,10 @@
 // ShardedModel which follows a model.safetensors.index.json across every shard and opens each
 // shard's mapping lazily (so a --layers N run that only touches a handful of shards never maps
 // the rest -- streaming per-tensor reads over a partially-downloaded checkpoint, per the task
-// brief). Windows-only (CreateFileMappingW/MapViewOfFile); this repo only ever builds on Windows.
+// brief).
 #pragma once
 
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX  // windows.h's min/max macros shadow std::min/std::max otherwise
 #endif
@@ -12,11 +13,19 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -30,6 +39,20 @@
 #include "nlohmann/json.hpp"
 
 namespace r4dx_convert {
+
+#ifdef _WIN32
+using FileHandle = HANDLE;
+inline const FileHandle kInvalidFileHandle = INVALID_HANDLE_VALUE;
+inline void CloseFileHandle(FileHandle h) {
+  if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+}
+#else
+using FileHandle = int;
+inline constexpr FileHandle kInvalidFileHandle = -1;
+inline void CloseFileHandle(FileHandle h) {
+  if (h >= 0) ::close(h);
+}
+#endif
 
 // Byte width of one element for the dtypes this checkpoint format can carry. Returns 0 for an
 // unrecognized dtype, which callers treat as "skip the element-count cross-check" rather than a
@@ -56,12 +79,82 @@ struct TensorMeta {
 
 inline std::string WideToUtf8(const std::wstring& w) {
   if (w.empty()) return std::string();
+#ifdef _WIN32
   int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0,
                                  nullptr, nullptr);
   std::string s(len, '\0');
   WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), len, nullptr,
                        nullptr);
   return s;
+#else
+  std::string s;
+  s.reserve(w.size());
+  for (wchar_t wc : w) {
+    uint32_t cp = static_cast<uint32_t>(wc);
+    if (cp < 0x80u) {
+      s.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800u) {
+      s.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+      s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+      s.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+      s.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+      s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+      s.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+      s.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+      s.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+      s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+  }
+  return s;
+#endif
+}
+
+inline std::wstring Utf8ToWide(const std::string& s) {
+  if (s.empty()) return L"";
+#ifdef _WIN32
+  int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+  std::wstring w(len, L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), len);
+  return w;
+#else
+  std::wstring w;
+  w.reserve(s.size());
+  const auto* p = reinterpret_cast<const uint8_t*>(s.data());
+  size_t i = 0;
+  const size_t n = s.size();
+  while (i < n) {
+    uint32_t cp = 0;
+    uint8_t b = p[i];
+    if (b < 0x80u) {
+      cp = b;
+      ++i;
+    } else if ((b & 0xE0u) == 0xC0u && i + 1 < n) {
+      cp = ((b & 0x1Fu) << 6) | (p[i + 1] & 0x3Fu);
+      i += 2;
+    } else if ((b & 0xF0u) == 0xE0u && i + 2 < n) {
+      cp = ((b & 0x0Fu) << 12) | ((p[i + 1] & 0x3Fu) << 6) | (p[i + 2] & 0x3Fu);
+      i += 3;
+    } else if ((b & 0xF8u) == 0xF0u && i + 3 < n) {
+      cp = ((b & 0x07u) << 18) | ((p[i + 1] & 0x3Fu) << 12) | ((p[i + 2] & 0x3Fu) << 6) | (p[i + 3] & 0x3Fu);
+      i += 4;
+    } else {
+      cp = b;
+      ++i;
+    }
+    w.push_back(static_cast<wchar_t>(cp));
+  }
+  return w;
+#endif
+}
+
+inline std::filesystem::path Utf8ToPath(const std::string& s) {
+#ifdef _WIN32
+  return std::filesystem::path(Utf8ToWide(s));
+#else
+  return std::filesystem::path(s);
+#endif
 }
 
 // One memory-mapped .safetensors file.
@@ -83,23 +176,37 @@ class SafetensorsReader {
 
  private:
   void Release() {
+#ifdef _WIN32
     if (view_) UnmapViewOfFile(view_);
     if (mapping_) CloseHandle(mapping_);
     if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
-    view_ = nullptr;
-    view_atomic_.store(nullptr, std::memory_order_relaxed);
     mapping_ = nullptr;
     file_ = INVALID_HANDLE_VALUE;
+#else
+    if (view_ && view_ != MAP_FAILED && file_size_ > 0) {
+      ::munmap(const_cast<uint8_t*>(view_), static_cast<size_t>(file_size_));
+    }
+    if (file_ >= 0) ::close(file_);
+    file_ = -1;
+#endif
+    view_ = nullptr;
+    view_atomic_.store(nullptr, std::memory_order_relaxed);
   }
 
   void EnsureMapped() const {
     if (view_atomic_.load(std::memory_order_acquire) != nullptr) return;
     std::lock_guard<std::mutex> lk(map_mu_);
     if (view_atomic_.load(std::memory_order_relaxed) != nullptr) return;
+#ifdef _WIN32
     mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (!mapping_) throw std::runtime_error("safetensors: CreateFileMappingW failed");
     view_ = static_cast<const uint8_t*>(MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0));
     if (!view_) throw std::runtime_error("safetensors: MapViewOfFile failed");
+#else
+    void* p = ::mmap(nullptr, static_cast<size_t>(file_size_), PROT_READ, MAP_PRIVATE, file_, 0);
+    if (p == MAP_FAILED) throw std::runtime_error("safetensors: mmap failed for " + path_display_);
+    view_ = static_cast<const uint8_t*>(p);
+#endif
     view_atomic_.store(view_, std::memory_order_release);
   }
 
@@ -378,6 +485,7 @@ class SafetensorsReader {
   }
 
   void Open(const std::wstring& path) {
+#ifdef _WIN32
     file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                          FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file_ == INVALID_HANDLE_VALUE) {
@@ -386,6 +494,18 @@ class SafetensorsReader {
     LARGE_INTEGER sz{};
     GetFileSizeEx(file_, &sz);
     file_size_ = static_cast<uint64_t>(sz.QuadPart);
+#else
+    (void)path;
+    file_ = ::open(path_display_.c_str(), O_RDONLY);
+    if (file_ < 0) {
+      throw std::runtime_error("safetensors: cannot open shard (" + path_display_ + ")");
+    }
+    struct stat st{};
+    if (::fstat(file_, &st) != 0) {
+      throw std::runtime_error("safetensors: fstat failed for " + path_display_);
+    }
+    file_size_ = static_cast<uint64_t>(st.st_size);
+#endif
 
     if (file_size_ < 8) throw std::runtime_error("safetensors: file too small for header");
     uint64_t header_len = 0;
@@ -399,18 +519,31 @@ class SafetensorsReader {
   }
 
  public:
-  static HANDLE OpenSequentialHandle(const std::wstring& path) {
+  static FileHandle OpenSequentialHandle(const std::wstring& path) {
+#ifdef _WIN32
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
       throw std::runtime_error("safetensors: cannot open shard for sequential read (" + WideToUtf8(path) + ")");
     }
     return h;
+#else
+    const std::string p = WideToUtf8(path);
+    int fd = ::open(p.c_str(), O_RDONLY);
+    if (fd < 0) {
+      throw std::runtime_error("safetensors: cannot open shard for sequential read (" + p + ")");
+    }
+#ifdef POSIX_FADV_SEQUENTIAL
+    (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+    return fd;
+#endif
   }
 
-  static void ReadAt(HANDLE h, uint64_t file_offset, uint64_t bytes, void* dst) {
+  static void ReadAt(FileHandle h, uint64_t file_offset, uint64_t bytes, void* dst) {
     uint8_t* out = static_cast<uint8_t*>(dst);
     uint64_t done = 0;
+#ifdef _WIN32
     while (done < bytes) {
       const uint64_t rem = bytes - done;
       const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(rem, 64ull << 20));
@@ -425,6 +558,23 @@ class SafetensorsReader {
       }
       done += got;
     }
+#else
+    while (done < bytes) {
+      const uint64_t rem = bytes - done;
+      const size_t chunk = static_cast<size_t>(std::min<uint64_t>(rem, 64ull << 20));
+      const uint64_t off = file_offset + done;
+      const ssize_t got = ::pread(h, out + done, chunk, static_cast<off_t>(off));
+      if (got < 0) {
+        if (errno == EINTR) continue;
+        throw std::runtime_error("safetensors: pread failed at offset " + std::to_string(off) + ": " +
+                                 std::strerror(errno));
+      }
+      if (got == 0) {
+        throw std::runtime_error("safetensors: pread hit unexpected EOF at offset " + std::to_string(off));
+      }
+      done += static_cast<uint64_t>(got);
+    }
+#endif
   }
 
   void ReadRange(uint64_t file_offset, uint64_t bytes, void* dst) const {
@@ -469,10 +619,12 @@ class SafetensorsReader {
  private:
   std::wstring path_;
   std::string path_display_;
-  HANDLE file_ = INVALID_HANDLE_VALUE;
+  FileHandle file_ = kInvalidFileHandle;
   mutable std::mutex map_mu_;
   mutable std::mutex read_mu_;
+#ifdef _WIN32
   mutable HANDLE mapping_ = nullptr;
+#endif
   mutable const uint8_t* view_ = nullptr;
   mutable std::atomic<const uint8_t*> view_atomic_{nullptr};
   uint64_t file_size_ = 0;
@@ -481,14 +633,6 @@ class SafetensorsReader {
   std::string metadata_json_;
   std::unordered_map<std::string, TensorMeta> tensors_;
 };
-
-inline std::wstring Utf8ToWide(const std::string& s) {
-  if (s.empty()) return L"";
-  int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-  std::wstring w(len, L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), len);
-  return w;
-}
 
 // Tensors layered over a checkpoint's own (awq_source.hpp's virtual dequantised linears). With none
 // installed ShardedModel is exactly what it was. An overlay tensor is an ordinary read-only 2-D (or
@@ -517,22 +661,33 @@ class TensorOverlay {
 class ShardedModel {
  public:
   explicit ShardedModel(const std::string& model_dir) : model_dir_(model_dir) {
-    // Wide open, matching SafetensorsReader's CreateFileW (review finding, minor: narrow
+    // Wide open on Windows, matching SafetensorsReader's CreateFileW (review finding, minor: narrow
     // ifstream/fopen and CreateFileW can resolve a non-ASCII path to different files under a
     // non-UTF-8 ANSI codepage).
-    const std::string index_path = model_dir + "\\model.safetensors.index.json";
-    std::ifstream f(Utf8ToWide(index_path).c_str());
+    const std::filesystem::path dir_path =
+#ifdef _WIN32
+        std::filesystem::path(Utf8ToWide(model_dir));
+#else
+        std::filesystem::path(model_dir);
+#endif
+    const std::filesystem::path index_path = dir_path / "model.safetensors.index.json";
+    std::ifstream f(index_path);
     if (!f) {
       // No index: a checkpoint small enough to be one file (Huihui Gemma 4 12B is a single 23.9 GB
       // model.safetensors) has no model.safetensors.index.json. Map every tensor of that file to it;
       // the reader stays open as the one shard.
       const std::string single = "model.safetensors";
-      const std::wstring single_path = Utf8ToWide(model_dir + "\\" + single);
-      if (GetFileAttributesW(single_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+      const std::filesystem::path single_fs = dir_path / single;
+      std::error_code ec;
+      if (!std::filesystem::exists(single_fs, ec)) {
         throw std::runtime_error("ShardedModel: neither model.safetensors.index.json nor model.safetensors "
                                  "found in " + model_dir);
       }
-      auto reader = std::make_unique<SafetensorsReader>(single_path);  // a corrupt file throws its own error
+#ifdef _WIN32
+      auto reader = std::make_unique<SafetensorsReader>(single_fs.wstring());  // a corrupt file throws its own error
+#else
+      auto reader = std::make_unique<SafetensorsReader>(Utf8ToWide(single_fs.string()));  // a corrupt file throws its own error
+#endif
       for (const std::string& n : reader->Names()) name_to_shard_[n] = single;
       open_shards_.emplace(single, std::move(reader));
       return;
@@ -597,7 +752,14 @@ class ShardedModel {
     const std::string& shard_file = it->second;
     auto cached = open_shards_.find(shard_file);
     if (cached != open_shards_.end()) return *cached->second;
-    auto reader = std::make_unique<SafetensorsReader>(Utf8ToWide(model_dir_ + "\\" + shard_file));
+    const std::filesystem::path shard_path =
+#ifdef _WIN32
+        std::filesystem::path(Utf8ToWide(model_dir_)) / shard_file;
+    auto reader = std::make_unique<SafetensorsReader>(shard_path.wstring());
+#else
+        std::filesystem::path(model_dir_) / shard_file;
+    auto reader = std::make_unique<SafetensorsReader>(Utf8ToWide(shard_path.string()));
+#endif
     auto& ref = *reader;
     open_shards_.emplace(shard_file, std::move(reader));
     return ref;

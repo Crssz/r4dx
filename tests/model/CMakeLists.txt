@@ -330,7 +330,9 @@ target_link_libraries(test_prefill_int8_cpu PRIVATE r4dx_model_linear r4dx_tp_sh
 add_test(NAME test_prefill_int8_cpu COMMAND test_prefill_int8_cpu)
 set_tests_properties(test_prefill_int8_cpu PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=-1")
 # /EHc-: see tests/kernels/CMakeLists.txt (an extern "C" throw is otherwise uncatchable).
-set_source_files_properties(test_prefill_int8_cpu.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+if(MSVC)
+  set_source_files_properties(test_prefill_int8_cpu.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+endif()
 
 # test_fake_quant_act_cpu: pure CPU unit test for src/model/fake_quant_act.h (docs/int8-prefill.md): the
 # R4DX_FAKEQ_ACT parser and the fp32 reference of the int8 round trip, by hand values. No HIP.
@@ -469,7 +471,9 @@ target_link_libraries(test_trellis_gemma_plan PRIVATE r4dx_model_linear)
 add_test(NAME test_trellis_gemma_plan COMMAND test_trellis_gemma_plan)
 set_tests_properties(test_trellis_gemma_plan PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=-1")
 # /EHc-: see tests/kernels/CMakeLists.txt (an extern "C" throw is otherwise uncatchable).
-set_source_files_properties(test_trellis_gemma_plan.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+if(MSVC)
+  set_source_files_properties(test_trellis_gemma_plan.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+endif()
 
 # test_trellis_bench_shapes: host-only check of the Gemma shape table tool_trellis_gemm_bench's
 # `--group gemma` tunes (tests/kernels/trellis_bench_shapes.hpp) against the plan / tune_gemm.py shapes.
@@ -477,7 +481,9 @@ add_executable(test_trellis_bench_shapes test_trellis_bench_shapes.cpp)
 target_link_libraries(test_trellis_bench_shapes PRIVATE r4dx_model_linear)
 add_test(NAME test_trellis_bench_shapes COMMAND test_trellis_bench_shapes)
 set_tests_properties(test_trellis_bench_shapes PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=-1")
-set_source_files_properties(test_trellis_bench_shapes.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+if(MSVC)
+  set_source_files_properties(test_trellis_bench_shapes.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+endif()
 
 # Tensor-parallel P1 (docs/tp.md 10.1): four CPU-only tests of the TP building blocks under
 # src/model/tp/ -- no HIP call, no device, no container -- so, like test_mtp_round above, plain
@@ -677,12 +683,16 @@ target_link_libraries(test_w8a16_tuning PRIVATE r4dx_model_linear)
 add_test(NAME model_w8a16_tuning COMMAND test_w8a16_tuning)
 set_tests_properties(model_w8a16_tuning PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=-1")
 # /EHc-: PickTuning's refusals are C++ throws, but the illegal-shape rows also reach the extern "C" kernel exports' module.
-set_source_files_properties(test_w8a16_meta.cpp test_w8a16_tuning.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+if(MSVC)
+  set_source_files_properties(test_w8a16_meta.cpp test_w8a16_tuning.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+endif()
 add_executable(test_w8a16_linear test_w8a16_linear.cpp)
 target_link_libraries(test_w8a16_linear PRIVATE r4dx_model r4dx_convert r4dx_core r4d_core)
 add_test(NAME model_w8a16_linear COMMAND test_w8a16_linear)
 set_tests_properties(model_w8a16_linear PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=1" SKIP_RETURN_CODE 77)
-set_source_files_properties(test_w8a16_linear.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+if(MSVC)
+  set_source_files_properties(test_w8a16_linear.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+endif()
 add_executable(test_lfm2_tiny_w8a16 test_lfm2_tiny_w8a16.cpp)
 target_link_libraries(test_lfm2_tiny_w8a16 PRIVATE r4dx_model r4dx_convert r4dx_core r4d_core)
 if(TARGET r4dx-convert)

@@ -66,6 +66,7 @@
 #include "r4dx/core/tp_comm.hpp"
 #include "r4dx/kernels/sampler.hpp"
 #include "r4dx/kernels/summary_sampler.hpp"
+#include "r4dx/platform.hpp"
 #include "test_common.h"
 #include "tp_model.h"
 
@@ -104,14 +105,7 @@ int g_failures = 0;
     }                                                                        \
   } while (0)
 
-std::string GetEnv(const char* name) {
-  char* v = nullptr;
-  size_t len = 0;
-  std::string out;
-  if (_dupenv_s(&v, &len, name) == 0 && v != nullptr) out = v;
-  std::free(v);
-  return out;
-}
+std::string GetEnv(const char* name) { return r4dx::GetEnv(name); }
 
 // Deterministic in-vocabulary token ids (the test asserts engine agreement, not meaning).
 std::vector<int32_t> Tokens(size_t n, uint32_t seed) {

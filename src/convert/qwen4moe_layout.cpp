@@ -342,7 +342,7 @@ NgramSidecar ReadNgramSidecar(const std::string& path, const TextShape& s, const
   const std::string who = kWho + "--ngram-sidecar " + abs.u8string() + ": ";
   const uintmax_t file_size = fs::file_size(abs, ec);
   if (ec) throw std::runtime_error(who + "cannot stat the file (" + ec.message() + ")");
-  std::ifstream f(r4dx_convert::Utf8ToWide(abs.u8string()).c_str(), std::ios::binary);
+  std::ifstream f(r4dx_convert::Utf8ToPath(abs.u8string()), std::ios::binary);
   if (!f) throw std::runtime_error(who + "cannot open the file");
   std::vector<uint8_t> h(kHeaderBytes);
   f.read(reinterpret_cast<char*>(h.data()), static_cast<std::streamsize>(h.size()));

@@ -510,7 +510,8 @@ __global__ __launch_bounds__(256) void MoePlanCountKernel(const int32_t* __restr
 }
 
 __global__ __launch_bounds__(256) void MoePlanBuildKernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ counts,
-                                                          int32_t* __restrict__ plan, int n, int top_k, int experts) {
+                                                          int32_t* __restrict__ plan, int n, int top_k, int experts,
+                                                          int group_rows) {
   __shared__ int s_wave[8];
   __shared__ int s_red[2];
   const int e = static_cast<int>(blockIdx.x), tid = static_cast<int>(threadIdx.x), lane = tid & 31, wave = tid >> 5;
@@ -518,11 +519,12 @@ __global__ __launch_bounds__(256) void MoePlanBuildKernel(const int32_t* __restr
     int start = 0, grp = 0, total = 0;
     for (int i = 0; i < experts; ++i) {
       const int ci = counts[i];
+      const int ng = (ci + group_rows - 1) / group_rows;
       if (i < e) {
         start += ci;
-        grp += (ci + 15) / 16;
+        grp += ng;
       }
-      total += (ci + 15) / 16;
+      total += ng;
     }
     s_red[0] = start;
     s_red[1] = grp;
@@ -552,18 +554,20 @@ __global__ __launch_bounds__(256) void MoePlanBuildKernel(const int32_t* __restr
     run += total;
     __syncthreads();
   }
-  for (int g = tid; g * 16 < cnt; g += 256) {
+  for (int g = tid; g * group_rows < cnt; g += 256) {
     plan[mr::kMoePlanGrpExpert + grp + g] = e;
-    plan[mr::kMoePlanGrpStart + grp + g] = start + 16 * g;
-    plan[mr::kMoePlanGrpCount + grp + g] = min(16, cnt - 16 * g);
+    plan[mr::kMoePlanGrpStart + grp + g] = start + group_rows * g;
+    plan[mr::kMoePlanGrpCount + grp + g] = min(group_rows, cnt - group_rows * g);
   }
 }
-template <int K>
-__global__ __launch_bounds__(32) void GroupedTrellisInputGateUpRowsKernel(
+template <int K, int KWAVES = 1>
+__global__ __launch_bounds__(32 * KWAVES) void GroupedTrellisInputGateUpRowsKernel(
     const uint16_t* __restrict__ x, const int32_t* __restrict__ plan, const float* __restrict__ all_suh,
     uint16_t* __restrict__ out_a0, uint16_t* __restrict__ out_a1, float scale) {
-  const int lane = static_cast<int>(threadIdx.x);
-  const int k_blk = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  const int k_blk = static_cast<int>(blockIdx.x) * KWAVES + wave;
   const int p = static_cast<int>(blockIdx.y);  // sorted pair
   const int expert = plan[mr::kMoePlanPairExpert + p];
   const int tok = plan[mr::kMoePlanPairToken + p];
@@ -595,12 +599,14 @@ __global__ __launch_bounds__(32) void GroupedTrellisInputGateUpRowsKernel(
   }
 }
 
-template <int INTER>
-__global__ __launch_bounds__(32) void GroupedSiluMulTrellisInputDownRowsKernel(
+template <int INTER, int KWAVES = 1>
+__global__ __launch_bounds__(32 * KWAVES) void GroupedSiluMulTrellisInputDownRowsKernel(
     const uint16_t* __restrict__ gu, const int32_t* __restrict__ plan, const float* __restrict__ all_suh_down,
     uint16_t* __restrict__ out_a0, float scale) {
-  const int lane = static_cast<int>(threadIdx.x);
-  const int k_blk = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  const int k_blk = static_cast<int>(blockIdx.x) * KWAVES + wave;
   const int p = static_cast<int>(blockIdx.y);
   const int expert = plan[mr::kMoePlanPairExpert + p];
   const int64_t k_off = static_cast<int64_t>(k_blk) * 128 + lane;
@@ -626,20 +632,172 @@ __global__ __launch_bounds__(32) void GroupedSiluMulTrellisInputDownRowsKernel(
   }
 }
 
+template <int KB, int K, int N, int SK, int U, int ACTIVE_MT>
+__device__ __forceinline__ void GroupedTrellisSkg1RunMt(
+    const unsigned short* __restrict__ A_part, const unsigned* __restrict__ W, const float* __restrict__ svh,
+    uint16_t* __restrict__ Cv, float* red, int nrows, int n0, int kt0, int pair0, int col_local, int ksplit, int wave,
+    int lane, float out_scale) {
+  constexpr int WV = 4;
+  constexpr int NP = 1;
+  constexpr int BLK = 64 * KB;
+  constexpr int Wc = WV * NP * 32;  // 128
+  constexpr int kt_total = K / 16;
+  constexpr int ktw = kt_total / SK;
+  constexpr int steps = ktw / U;
+
+  v8f acc[ACTIVE_MT][2];
+#pragma unroll
+  for (int m = 0; m < ACTIVE_MT; ++m) {
+    acc[m][0] = (v8f)(0.f);
+    acc[m][1] = (v8f)(0.f);
+  }
+  {
+    r4d_gbyte wb = (r4d_gbyte)(const unsigned char*)W + ((size_t)pair0 * kt_total + kt0) * BLK;
+    r4d_gbyte abase = (r4d_gbyte)(const unsigned char*)A_part + (size_t)kt0 * 32;
+
+    constexpr int NOFF = KB == 4 ? 2 : KB == 3 ? 4 : 5;
+    unsigned woff[NOFF];
+    if constexpr (KB == 4) {
+      woff[0] = r4d_trellis_k4_off_ab(lane);
+      woff[1] = r4d_trellis_k4_off_p(lane);
+    } else if constexpr (KB == 3) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) woff[i] = r4d_trellis_k3_word(lane, i) * 4u;
+    } else {
+#pragma unroll
+      for (int i = 0; i < 5; ++i) woff[i] = r4d_trellis_k5_word(lane, i) * 4u;
+    }
+
+    const unsigned k5sh = r4d_trellis_k5_shift(lane);
+    unsigned aoff[ACTIVE_MT];
+#pragma unroll
+    for (int m = 0; m < ACTIVE_MT; ++m) {
+      const int m_rows = min(16, nrows - m * 16);
+      const int arow = m * 16 + min(lane & 15, m_rows - 1);
+      aoff[m] = (unsigned)arow * (unsigned)(K * 2) + (4u * (unsigned)(lane >> 4)) * 2u;
+    }
+
+    auto load = [&](r4d_tq_stage<KB, 1, U, ACTIVE_MT>& s, int ahead) {
+      const size_t wo = (size_t)ahead * (U * BLK), ao = (size_t)ahead * (U * 32);
+      r4d_gbyte b = wb + wo;
+      r4d_tq_opaque(b);
+#pragma unroll
+      for (int u = 0; u < U; ++u) {
+        if constexpr (KB == 4) {
+          s.ab[0][u] = r4d_tq_load<unsigned long long, true>(b, woff[0], u * BLK);
+          s.p[0][u] = r4d_tq_load<unsigned, true>(b, woff[1], u * BLK);
+        } else if constexpr (KB == 3) {
+#pragma unroll
+          for (int i = 0; i < 4; ++i) s.w[0][u][i] = r4d_tq_load<unsigned, true>(b, woff[i], u * BLK);
+        } else {
+#pragma unroll
+          for (int i = 0; i < 5; ++i) s.w[0][u][i] = r4d_tq_load<unsigned, true>(b, woff[i], u * BLK);
+        }
+      }
+      r4d_gbyte a = abase + ao;
+      r4d_tq_opaque(a);
+#pragma unroll
+      for (int m = 0; m < ACTIVE_MT; ++m) {
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+          union { unsigned long long w[2]; v8h f; } x;
+          x.w[0] = r4d_tq_load<unsigned long long, false>(a, aoff[m], u * 32);
+          x.w[1] = r4d_tq_load<unsigned long long, false>(a, aoff[m], u * 32 + 16);
+          s.af[m][u] = x.f;
+        }
+      }
+    };
+
+    auto advance = [&](int steps_done) {
+      wb += (size_t)steps_done * (U * BLK);
+      r4d_tq_opaque(wb);
+      abase += (size_t)steps_done * (U * 32);
+      r4d_tq_opaque(abase);
+#pragma unroll
+      for (int i = 0; i < NOFF; ++i) r4d_tq_opaque_v(woff[i]);
+#pragma unroll
+      for (int m = 0; m < ACTIVE_MT; ++m) r4d_tq_opaque_v(aoff[m]);
+    };
+
+    auto compute = [&](r4d_tq_stage<KB, 1, U, ACTIVE_MT>& s) {
+#pragma unroll
+      for (int u = 0; u < U; ++u) {
+        v8h f0, f1;
+        if constexpr (KB == 4)
+          r4d_trellis_k4_decode(s.p[0][u], (unsigned)s.ab[0][u], (unsigned)(s.ab[0][u] >> 32), f0, f1);
+        else if constexpr (KB == 3)
+          r4d_trellis_k3_decode(s.w[0][u], k5sh, f0, f1);
+        else
+          r4d_trellis_k5_decode(s.w[0][u], k5sh, f0, f1);
+#pragma unroll
+        for (int m = 0; m < ACTIVE_MT; ++m) {
+          acc[m][0] = r4d_tq_mma(s.af[m][u], f0, acc[m][0]);
+          acc[m][1] = r4d_tq_mma(s.af[m][u], f1, acc[m][1]);
+        }
+      }
+    };
+
+    r4d_tq_stage<KB, 1, U, ACTIVE_MT> s0, s1;
+    load(s0, 0);
+    int st = 0;
+    for (; st + 1 < steps; st += 2) {
+      load(s1, 1);
+      __builtin_amdgcn_sched_barrier(0);
+      compute(s0);
+      load(s0, __builtin_amdgcn_readfirstlane(st + 2 < steps ? 2 : 1));
+      __builtin_amdgcn_sched_barrier(0);
+      compute(s1);
+      advance(2);
+    }
+    if (st < steps) compute(s0);
+  }
+
+  float sv[4];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) sv[q] = svh[n0 + lane + 32 * q];
+
+  const int pair_col = col_local * 32;
+  const int l16 = lane & 15, half = lane >> 4;
+  const int t = (l16 >> 3) & 1, c = l16 & 7;
+#pragma unroll
+  for (int m = 0; m < ACTIVE_MT; ++m) {
+    const int m_rows = min(16, nrows - m * 16);
+    if (m > 0) r4d_tq_sync_lds();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int row = 8 * half + i;
+      if (row < m_rows) {
+        red[(ksplit * 16 + row) * Wc + pair_col + 16 * t + c] = acc[m][0][i];
+        red[(ksplit * 16 + row) * Wc + pair_col + 16 * t + 8 + c] = acc[m][1][i];
+      }
+    }
+    r4d_tq_sync_lds();
+    for (int r = wave; r < m_rows; r += 8) {
+      float v[4];
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const int col = lane + 32 * q;
+        v[q] = red[(0 * 16 + r) * Wc + col] + red[(1 * 16 + r) * Wc + col];
+      }
+      r4d_tq_finish(v, lane, sv, Cv + (size_t)(m * 16 + r) * N, n0, out_scale);
+    }
+  }
+}
+
 // The M = 1 grouped GEMV (GroupedGemmTrellisM1Kernel) with the WMMA tile's 16 rows carrying the group's pairs instead of 16 copies
 // of one: lane l of an A fragment reads row min(l % 16, count - 1) of the group, so each routed expert's weights are decoded and
 // streamed once for all of its rows. Per row the arithmetic is the M = 1 kernel's (same k order, same split-group sums), so a row's
 // result does not depend on the other rows. Block = 128 columns x (SK = 2 k-split waves) x 4 column waves, as there.
 //   grid (N / 128, SKG, max_groups); blocks of a group past the plan's n_groups return at once.
-template <int KB, int K, int N, int n_split, int SK, int SKG, int U, size_t w_per, size_t svh_per>
+template <int KB, int K, int N, int n_split, int SK, int SKG, int U, size_t w_per, size_t svh_per, int MAX_MT = 1>
 __global__ __launch_bounds__(256) void GroupedGemmTrellisMRKernel(
     const unsigned short* __restrict__ A0_base, const unsigned short* __restrict__ A1_base,
     const unsigned* __restrict__ W_base, const float* __restrict__ svh_base, const int32_t* __restrict__ plan,
     uint16_t* __restrict__ Cv_base, float* __restrict__ ws_base, unsigned* __restrict__ tickets_base, float out_scale) {
   static_assert(SK == 2, "the in-block k-split sum below adds exactly two waves");
+  static_assert(MAX_MT == 1 || SKG == 1, "MAX_MT > 1 is only supported at SKG == 1");
   constexpr int WV = 4;
   constexpr int NP = 1;
-  constexpr int MT = 1;
   constexpr int BLK = 64 * KB;
   constexpr int Wc = WV * NP * 32;  // 128
   constexpr int kt_total = K / 16;
@@ -668,6 +826,36 @@ __global__ __launch_bounds__(256) void GroupedGemmTrellisMRKernel(
   unsigned* tickets = tickets_base + (size_t)g * (N / 128);
 
   const unsigned short* A_part = ((n0 >= n_split && A1_base != nullptr) ? A1_base : A0_base) + (size_t)p0 * K;
+
+  if constexpr (SKG == 1) {
+    if constexpr (MAX_MT == 1) {
+      GroupedTrellisSkg1RunMt<KB, K, N, SK, U, 1>(A_part, W, svh, Cv, red, nrows, n0, kt0, pair0, col_local, ksplit,
+                                                  wave, lane, out_scale);
+    } else if constexpr (MAX_MT == 2) {
+      if (nrows <= 16) {
+        GroupedTrellisSkg1RunMt<KB, K, N, SK, U, 1>(A_part, W, svh, Cv, red, nrows, n0, kt0, pair0, col_local, ksplit,
+                                                    wave, lane, out_scale);
+      } else {
+        GroupedTrellisSkg1RunMt<KB, K, N, SK, U, 2>(A_part, W, svh, Cv, red, nrows, n0, kt0, pair0, col_local, ksplit,
+                                                    wave, lane, out_scale);
+      }
+    } else {
+      if (nrows <= 16) {
+        GroupedTrellisSkg1RunMt<KB, K, N, SK, U, 1>(A_part, W, svh, Cv, red, nrows, n0, kt0, pair0, col_local, ksplit,
+                                                    wave, lane, out_scale);
+      } else if (nrows <= 32) {
+        GroupedTrellisSkg1RunMt<KB, K, N, SK, U, 2>(A_part, W, svh, Cv, red, nrows, n0, kt0, pair0, col_local, ksplit,
+                                                    wave, lane, out_scale);
+      } else if (nrows <= 48) {
+        GroupedTrellisSkg1RunMt<KB, K, N, SK, U, 3>(A_part, W, svh, Cv, red, nrows, n0, kt0, pair0, col_local, ksplit,
+                                                    wave, lane, out_scale);
+      } else {
+        GroupedTrellisSkg1RunMt<KB, K, N, SK, U, 4>(A_part, W, svh, Cv, red, nrows, n0, kt0, pair0, col_local, ksplit,
+                                                    wave, lane, out_scale);
+      }
+    }
+    return;
+  }
 
   v8f acc[2];
   acc[0] = (v8f)(0.f);
@@ -772,25 +960,13 @@ __global__ __launch_bounds__(256) void GroupedGemmTrellisMRKernel(
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const int row = 8 * half + i;
-      red[(ksplit * 16 + row) * Wc + pair_col + 16 * t + c] = acc[0][i];
-      red[(ksplit * 16 + row) * Wc + pair_col + 16 * t + 8 + c] = acc[1][i];
+      if (row < nrows) {
+        red[(ksplit * 16 + row) * Wc + pair_col + 16 * t + c] = acc[0][i];
+        red[(ksplit * 16 + row) * Wc + pair_col + 16 * t + 8 + c] = acc[1][i];
+      }
     }
   }
   r4d_tq_sync_lds();
-
-  if constexpr (SKG == 1) {
-    for (int r = wave; r < nrows; r += 8) {
-      float v[4], sv[4];
-#pragma unroll
-      for (int q = 0; q < 4; ++q) {
-        const int col = lane + 32 * q;
-        v[q] = red[(0 * 16 + r) * Wc + col] + red[(1 * 16 + r) * Wc + col];
-        sv[q] = svh[n0 + col];
-      }
-      r4d_tq_finish(v, lane, sv, Cv + (size_t)r * N, n0, out_scale);
-    }
-    return;
-  }
 
   for (int idx = tid; idx < nrows * Wc; idx += nthreads) {
     const int r = idx / Wc, col = idx - r * Wc;
@@ -1226,14 +1402,21 @@ hipError_t GroupedMoeDecodeCombine(const uint16_t* yp, const float* weights_sort
 // ------------------------------------------------------------------------------------------------
 // M-row launchers (qwen3_5_moe geometry)
 // ------------------------------------------------------------------------------------------------
-hipError_t GroupedMoePlanLarge(const int32_t* ids, int32_t* plan, int32_t* counts, int rows, int top_k, int experts, void* stream) {
+hipError_t GroupedMoePlanLargeGrouped(const int32_t* ids, int32_t* plan, int32_t* counts, int rows, int top_k, int experts,
+                                      int group_rows, void* stream) {
   if (rows <= 0) return hipSuccess;
   if (top_k < 1 || top_k > 16 || experts < 1 || experts > 1024 || rows * top_k > kMoePlanMaxPairs) return hipErrorInvalidValue;
+  if (group_rows != 16 && group_rows != 32 && group_rows != 64) return hipErrorInvalidValue;
   const int n = rows * top_k;
   const auto st = static_cast<hipStream_t>(stream);
   hipLaunchKernelGGL(MoePlanCountKernel, dim3(static_cast<unsigned>(experts)), dim3(256), 0, st, ids, counts, n);
-  hipLaunchKernelGGL(MoePlanBuildKernel, dim3(static_cast<unsigned>(experts)), dim3(256), 0, st, ids, counts, plan, n, top_k, experts);
+  hipLaunchKernelGGL(MoePlanBuildKernel, dim3(static_cast<unsigned>(experts)), dim3(256), 0, st, ids, counts, plan, n, top_k,
+                     experts, group_rows);
   return hipGetLastError();
+}
+
+hipError_t GroupedMoePlanLarge(const int32_t* ids, int32_t* plan, int32_t* counts, int rows, int top_k, int experts, void* stream) {
+  return GroupedMoePlanLargeGrouped(ids, plan, counts, rows, top_k, experts, 16, stream);
 }
 
 hipError_t GroupedMoePlanRows(const int32_t* ids, int32_t* plan, int rows, int top_k, void* stream) {
@@ -1361,52 +1544,63 @@ hipError_t GroupedTrellisGemvDownQ35Tp2Rows(int kb, const uint16_t* in_a0, const
 namespace {
 constexpr int kQ4Hidden = 2048;
 
-template <int I, int KB, int SKG>
+template <int I, int KB, int SKG, int MAX_MT = 1>
 hipError_t LaunchGuQ4Rows(const uint16_t* in_a0, const uint16_t* in_a1, const int32_t* plan, const uint32_t* all_w,
                           const float* all_svh, uint16_t* out_c, float* ws, unsigned* all_tickets, int max_groups, hipStream_t st) {
   constexpr int N = 2 * I;
   const float out_scale = static_cast<float>(1.0 / std::sqrt(128.0));
   const size_t smem = 2 * 16 * 128 * sizeof(float);
   constexpr size_t w_per = static_cast<size_t>(N) * kQ4Hidden * KB / 32;
-  hipLaunchKernelGGL((GroupedGemmTrellisMRKernel<KB, kQ4Hidden, N, I, 2, SKG, 2, w_per, static_cast<size_t>(N)>),
+  hipLaunchKernelGGL((GroupedGemmTrellisMRKernel<KB, kQ4Hidden, N, I, 2, SKG, 2, w_per, static_cast<size_t>(N), MAX_MT>),
                      dim3(N / 128, SKG, static_cast<unsigned>(max_groups)), dim3(256), smem, st, (const unsigned short*)in_a0,
                      (const unsigned short*)in_a1, all_w, all_svh, plan, out_c, ws, all_tickets, out_scale);
   return hipGetLastError();
 }
 
-template <int I, int KB, int SKG>
+template <int I, int KB, int SKG, int MAX_MT = 1>
 hipError_t LaunchDownQ4Rows(const uint16_t* in_a0, const int32_t* plan, const uint32_t* all_w_down, const float* all_svh_down,
                             uint16_t* out_yp, float* ws, unsigned* all_tickets_down, int max_groups, hipStream_t st) {
   constexpr int N = kQ4Hidden;
   const float out_scale = static_cast<float>(1.0 / std::sqrt(128.0));
   const size_t smem = 2 * 16 * 128 * sizeof(float);
   constexpr size_t w_per = static_cast<size_t>(N) * I * KB / 32;
-  hipLaunchKernelGGL((GroupedGemmTrellisMRKernel<KB, I, N, N, 2, SKG, 2, w_per, static_cast<size_t>(N)>),
+  hipLaunchKernelGGL((GroupedGemmTrellisMRKernel<KB, I, N, N, 2, SKG, 2, w_per, static_cast<size_t>(N), MAX_MT>),
                      dim3(N / 128, SKG, static_cast<unsigned>(max_groups)), dim3(256), smem, st, (const unsigned short*)in_a0,
                      nullptr, all_w_down, all_svh_down, plan, out_yp, ws, all_tickets_down, out_scale);
   return hipGetLastError();
 }
 
 template <int I, int KB>
-hipError_t DispatchQ4Rows(bool gate_up, int skg, const uint16_t* a0, const uint16_t* a1, const int32_t* plan, const uint32_t* w,
-                          const float* svh, uint16_t* out, float* ws, unsigned* tickets, int max_groups, hipStream_t st) {
+hipError_t DispatchQ4Rows(bool gate_up, int skg, int group_rows, const uint16_t* a0, const uint16_t* a1, const int32_t* plan,
+                          const uint32_t* w, const float* svh, uint16_t* out, float* ws, unsigned* tickets, int max_groups,
+                          hipStream_t st) {
   if (gate_up) {
-    if (skg == 1) return LaunchGuQ4Rows<I, KB, 1>(a0, a1, plan, w, svh, out, ws, tickets, max_groups, st);
-    if (skg == 4) return LaunchGuQ4Rows<I, KB, 4>(a0, a1, plan, w, svh, out, ws, tickets, max_groups, st);
+    if (skg == 1) {
+      if (group_rows == 64) return LaunchGuQ4Rows<I, KB, 1, 4>(a0, a1, plan, w, svh, out, ws, tickets, max_groups, st);
+      if (group_rows == 32) return LaunchGuQ4Rows<I, KB, 1, 2>(a0, a1, plan, w, svh, out, ws, tickets, max_groups, st);
+      if (group_rows == 16) return LaunchGuQ4Rows<I, KB, 1, 1>(a0, a1, plan, w, svh, out, ws, tickets, max_groups, st);
+      return hipErrorInvalidValue;
+    }
+    if (skg == 4 && group_rows == 16) return LaunchGuQ4Rows<I, KB, 4, 1>(a0, a1, plan, w, svh, out, ws, tickets, max_groups, st);
   } else {
-    if (skg == 1) return LaunchDownQ4Rows<I, KB, 1>(a0, plan, w, svh, out, ws, tickets, max_groups, st);
-    if (skg == 4) return LaunchDownQ4Rows<I, KB, 4>(a0, plan, w, svh, out, ws, tickets, max_groups, st);
+    if (skg == 1) {
+      if (group_rows == 64) return LaunchDownQ4Rows<I, KB, 1, 4>(a0, plan, w, svh, out, ws, tickets, max_groups, st);
+      if (group_rows == 32) return LaunchDownQ4Rows<I, KB, 1, 2>(a0, plan, w, svh, out, ws, tickets, max_groups, st);
+      if (group_rows == 16) return LaunchDownQ4Rows<I, KB, 1, 1>(a0, plan, w, svh, out, ws, tickets, max_groups, st);
+      return hipErrorInvalidValue;
+    }
+    if (skg == 4 && group_rows == 16) return LaunchDownQ4Rows<I, KB, 4, 1>(a0, plan, w, svh, out, ws, tickets, max_groups, st);
   }
   return hipErrorInvalidValue;
 }
 
 template <int I>
-hipError_t DispatchQ4RowsKb(int kb, bool gate_up, int skg, const uint16_t* a0, const uint16_t* a1, const int32_t* plan,
-                            const uint32_t* w, const float* svh, uint16_t* out, float* ws, unsigned* tickets, int max_groups,
-                            hipStream_t st) {
-  if (kb == 3) return DispatchQ4Rows<I, 3>(gate_up, skg, a0, a1, plan, w, svh, out, ws, tickets, max_groups, st);
-  if (kb == 4) return DispatchQ4Rows<I, 4>(gate_up, skg, a0, a1, plan, w, svh, out, ws, tickets, max_groups, st);
-  if (kb == 5) return DispatchQ4Rows<I, 5>(gate_up, skg, a0, a1, plan, w, svh, out, ws, tickets, max_groups, st);
+hipError_t DispatchQ4RowsKb(int kb, bool gate_up, int skg, int group_rows, const uint16_t* a0, const uint16_t* a1,
+                            const int32_t* plan, const uint32_t* w, const float* svh, uint16_t* out, float* ws,
+                            unsigned* tickets, int max_groups, hipStream_t st) {
+  if (kb == 3) return DispatchQ4Rows<I, 3>(gate_up, skg, group_rows, a0, a1, plan, w, svh, out, ws, tickets, max_groups, st);
+  if (kb == 4) return DispatchQ4Rows<I, 4>(gate_up, skg, group_rows, a0, a1, plan, w, svh, out, ws, tickets, max_groups, st);
+  if (kb == 5) return DispatchQ4Rows<I, 5>(gate_up, skg, group_rows, a0, a1, plan, w, svh, out, ws, tickets, max_groups, st);
   return hipErrorInvalidValue;
 }
 }  // namespace
@@ -1415,20 +1609,30 @@ hipError_t GroupedTrellisInputGateUpQ4MoeRows(const uint16_t* x, const int32_t* 
                                               uint16_t* out_a1, int n_pairs, void* stream) {
   if (n_pairs <= 0) return hipSuccess;
   const float scale = static_cast<float>(1.0 / std::sqrt(128.0));
-  hipLaunchKernelGGL(GroupedTrellisInputGateUpRowsKernel<kQ4Hidden>, dim3(kQ4Hidden / 128, static_cast<unsigned>(n_pairs)),
-                     dim3(32), 0, static_cast<hipStream_t>(stream), x, plan, all_suh, out_a0, out_a1, scale);
+  const auto st = static_cast<hipStream_t>(stream);
+  if (n_pairs >= 32) {
+    hipLaunchKernelGGL((GroupedTrellisInputGateUpRowsKernel<kQ4Hidden, 8>),
+                       dim3(kQ4Hidden / 128 / 8, static_cast<unsigned>(n_pairs)), dim3(256), 0, st, x, plan, all_suh,
+                       out_a0, out_a1, scale);
+  } else {
+    hipLaunchKernelGGL((GroupedTrellisInputGateUpRowsKernel<kQ4Hidden, 1>),
+                       dim3(kQ4Hidden / 128, static_cast<unsigned>(n_pairs)), dim3(32), 0, st, x, plan, all_suh,
+                       out_a0, out_a1, scale);
+  }
   return hipGetLastError();
 }
 
 hipError_t GroupedTrellisGemmQ4MoeRows(int inter, int kb, bool gate_up, const uint16_t* in_a0, const uint16_t* in_a1,
                                        const int32_t* plan, const uint32_t* all_w, const float* all_svh, uint16_t* out, float* ws,
-                                       unsigned* all_tickets, int max_groups, int skg, void* stream) {
+                                       unsigned* all_tickets, int max_groups, int skg, void* stream, int group_rows) {
   if (max_groups <= 0) return hipSuccess;
   const auto st = static_cast<hipStream_t>(stream);
   if (inter == 512)
-    return DispatchQ4RowsKb<512>(kb, gate_up, skg, in_a0, in_a1, plan, all_w, all_svh, out, ws, all_tickets, max_groups, st);
+    return DispatchQ4RowsKb<512>(kb, gate_up, skg, group_rows, in_a0, in_a1, plan, all_w, all_svh, out, ws, all_tickets,
+                                 max_groups, st);
   if (inter == 256)
-    return DispatchQ4RowsKb<256>(kb, gate_up, skg, in_a0, in_a1, plan, all_w, all_svh, out, ws, all_tickets, max_groups, st);
+    return DispatchQ4RowsKb<256>(kb, gate_up, skg, group_rows, in_a0, in_a1, plan, all_w, all_svh, out, ws, all_tickets,
+                                 max_groups, st);
   return hipErrorInvalidValue;
 }
 
@@ -1438,11 +1642,21 @@ hipError_t GroupedSiluMulTrellisInputDownQ4MoeRows(int inter, const uint16_t* gu
   const float scale = static_cast<float>(1.0 / std::sqrt(128.0));
   const auto st = static_cast<hipStream_t>(stream);
   if (inter == 512) {
-    hipLaunchKernelGGL(GroupedSiluMulTrellisInputDownRowsKernel<512>, dim3(512 / 128, static_cast<unsigned>(n_pairs)), dim3(32), 0,
-                       st, gu, plan, all_suh_down, out_a0, scale);
+    if (n_pairs >= 64) {
+      hipLaunchKernelGGL((GroupedSiluMulTrellisInputDownRowsKernel<512, 4>), dim3(1, static_cast<unsigned>(n_pairs)),
+                         dim3(128), 0, st, gu, plan, all_suh_down, out_a0, scale);
+    } else {
+      hipLaunchKernelGGL((GroupedSiluMulTrellisInputDownRowsKernel<512, 1>), dim3(512 / 128, static_cast<unsigned>(n_pairs)),
+                         dim3(32), 0, st, gu, plan, all_suh_down, out_a0, scale);
+    }
   } else if (inter == 256) {
-    hipLaunchKernelGGL(GroupedSiluMulTrellisInputDownRowsKernel<256>, dim3(256 / 128, static_cast<unsigned>(n_pairs)), dim3(32), 0,
-                       st, gu, plan, all_suh_down, out_a0, scale);
+    if (n_pairs >= 128) {
+      hipLaunchKernelGGL((GroupedSiluMulTrellisInputDownRowsKernel<256, 2>), dim3(1, static_cast<unsigned>(n_pairs)),
+                         dim3(64), 0, st, gu, plan, all_suh_down, out_a0, scale);
+    } else {
+      hipLaunchKernelGGL((GroupedSiluMulTrellisInputDownRowsKernel<256, 1>), dim3(256 / 128, static_cast<unsigned>(n_pairs)),
+                         dim3(32), 0, st, gu, plan, all_suh_down, out_a0, scale);
+    }
   } else {
     return hipErrorInvalidValue;
   }

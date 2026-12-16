@@ -182,6 +182,9 @@ hipError_t GroupedMoePlanRows(const int32_t* ids, int32_t* plan, int rows, int t
 // A group is at most 16 pairs, so an expert with more is split into consecutive groups (each re-reads the expert's weights): the number of groups
 // is at most min(pairs, pairs / 16 + experts) -- pass that as `max_groups` to the GEMM launchers. `counts` is caller scratch: int32 [experts].
 hipError_t GroupedMoePlanLarge(const int32_t* ids, int32_t* plan, int32_t* counts, int rows, int top_k, int experts, void* stream);
+// Grouped variant allowing group_rows in {16, 32, 64} (multi-M-tile packing for Trellis prefill; max_groups = min(pairs, pairs / group_rows + experts)).
+hipError_t GroupedMoePlanLargeGrouped(const int32_t* ids, int32_t* plan, int32_t* counts, int rows, int top_k, int experts,
+                                      int group_rows, void* stream);
 // x [rows, 3072] bf16 -> A0 / A1 [pairs, 3072] fp16 (row p: the sorted pair p's token transformed with its expert's sign vectors).
 hipError_t GroupedTrellisInputGateUpQ35Rows(const uint16_t* x, const int32_t* plan, const float* all_suh, uint16_t* out_a0,
                                             uint16_t* out_a1, int n_pairs, void* stream);
@@ -214,9 +217,10 @@ hipError_t GroupedTrellisGemvDownQ35Tp2Rows(int kb, const uint16_t* in_a0, const
 hipError_t GroupedTrellisInputGateUpQ4MoeRows(const uint16_t* x, const int32_t* plan, const float* all_suh, uint16_t* out_a0,
                                               uint16_t* out_a1, int n_pairs, void* stream);
 // gate_up: A0 / A1 [pairs, 2048] -> out [pairs, 2 * inter] bf16; down: A0 [pairs, inter] -> out [pairs, 2048] bf16.
+// When skg == 1, group_rows may be 16, 32, or 64 (matching GroupedMoePlanLargeGrouped).
 hipError_t GroupedTrellisGemmQ4MoeRows(int inter, int kb, bool gate_up, const uint16_t* in_a0, const uint16_t* in_a1,
                                        const int32_t* plan, const uint32_t* all_w, const float* all_svh, uint16_t* out, float* ws,
-                                       unsigned* all_tickets, int max_groups, int skg, void* stream);
+                                       unsigned* all_tickets, int max_groups, int skg, void* stream, int group_rows = 16);
 // gu [pairs, 2 * inter] bf16 -> out_a0 [pairs, inter] fp16 (silu rounded to bf16 first, like HF).
 hipError_t GroupedSiluMulTrellisInputDownQ4MoeRows(int inter, const uint16_t* gu, const int32_t* plan, const float* all_suh_down,
                                                    uint16_t* out_a0, int n_pairs, void* stream);

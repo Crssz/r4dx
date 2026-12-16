@@ -24,10 +24,12 @@
 #include <string>
 #include <vector>
 
+#include "gdn_state.h"
 #include "linear.h"
 #include "q4moe_test_util.h"
 #include "r4dx/core/arena.hpp"
 #include "r4dx/core/device_buffer.hpp"
+#include "r4dx/core/tp_alloc_guard.hpp"
 #include "r4dx/platform.hpp"
 #include "r4dx/core/dtype.hpp"
 #include "r4dx/core/error.hpp"
@@ -347,6 +349,95 @@ void TestGroupedMoe2048(int gu_bits, int dn_bits) {
         "GroupedMoe2048 (" + std::to_string(gu_bits) + "/" + std::to_string(dn_bits) + ") matches host-routed MoE");
 }
 
+void TestGroupedMoeRowsMultiTile(int kI, int gu_bits, int dn_bits) {
+  std::printf("\n== TestGroupedMoeRowsMultiTile (I=%d, %d-bit / %d-bit) ==\n", kI, gu_bits, dn_bits);
+  constexpr int kE = 16, kTopK = 8, kH = 2048, kRows = 80;
+  constexpr int kPairs = kRows * kTopK;  // 640 > kTqSkgPairs -> skg = 1
+  std::mt19937 rng(700 + kI + gu_bits * 10 + dn_bits);
+
+  const size_t gu_per = static_cast<size_t>(2 * kI) * kH * gu_bits / 32;
+  const size_t dn_per = static_cast<size_t>(kH) * kI * dn_bits / 32;
+  std::vector<uint32_t> gu_w(kE * gu_per), dn_w(kE * dn_per);
+  for (auto& w : gu_w) w = static_cast<uint32_t>(rng());
+  for (auto& w : dn_w) w = static_cast<uint32_t>(rng());
+  std::uniform_int_distribution<int> coin(0, 1);
+  std::uniform_real_distribution<float> sc(0.02f, 0.06f);
+  std::vector<float> gu_suh(static_cast<size_t>(kE) * 2 * kH), gu_svh(static_cast<size_t>(kE) * 2 * kI);
+  std::vector<float> dn_suh(static_cast<size_t>(kE) * kI), dn_svh(static_cast<size_t>(kE) * kH);
+  for (auto& v : gu_suh) v = coin(rng) ? 1.0f : -1.0f;
+  for (auto& v : dn_suh) v = coin(rng) ? 1.0f : -1.0f;
+  for (auto& v : gu_svh) v = sc(rng);
+  for (auto& v : dn_svh) v = sc(rng);
+
+  auto d_guw = Upload(gu_w), d_dnw = Upload(dn_w);
+  auto d_gusuh = Upload(gu_suh), d_gusvh = Upload(gu_svh), d_dnsuh = Upload(dn_suh), d_dnsvh = Upload(dn_svh);
+  auto d_x = Upload(RandBf16(static_cast<size_t>(kRows) * kH, rng, 0.5f));
+
+  // Skewed counts across experts hitting <=16, 17..32, 33..48, 49..64, and >64 pairs:
+  std::vector<int32_t> h_ids(kPairs);
+  std::vector<float> h_wts(kPairs);
+  for (int t = 0; t < kRows; ++t) {
+    for (int j = 0; j < kTopK; ++j) {
+      int e = (j == 0) ? 0 :                  // 80 pairs (>64)
+              (j == 1 && t < 55) ? 1 :        // 55 pairs (49..64)
+              (j == 2 && t < 40) ? 2 :        // 40 pairs (33..48)
+              (j == 3 && t < 24) ? 3 :        // 24 pairs (17..32)
+              (4 + ((t * kTopK + j) % (kE - 4)));
+      h_ids[t * kTopK + j] = e;
+      h_wts[t * kTopK + j] = 1.0f / kTopK;
+    }
+  }
+  auto d_ids = Upload(h_ids);
+  auto d_wts = Upload(h_wts);
+
+  core::Stream stream;
+  const hipStream_t s = stream.get();
+  core::DeviceBuffer<int32_t> plan(kMoePlanInts), counts(kE);
+  core::DeviceBuffer<uint16_t> a0(kPairs * kH), a1(kPairs * kH), guo(kPairs * 2 * kI), a0d(kPairs * kI), yp(kPairs * kH),
+      y_out(kRows * kH);
+
+  std::vector<uint16_t> ref;
+  for (int grp : {16, 32, 64}) {
+    const int max_groups = std::min(kPairs, kPairs / grp + kE);
+    R4DX_HIP_CHECK(GroupedMoePlanLargeGrouped(d_ids.data(), plan.data(), counts.data(), kRows, kTopK, kE, grp, s));
+    R4DX_HIP_CHECK(GroupedTrellisInputGateUpQ4MoeRows(d_x.data(), plan.data(), d_gusuh.data(), a0.data(), a1.data(), kPairs, s));
+    R4DX_HIP_CHECK(GroupedTrellisGemmQ4MoeRows(kI, gu_bits, true, a0.data(), a1.data(), plan.data(), d_guw.data(), d_gusvh.data(),
+                                               guo.data(), nullptr, nullptr, max_groups, 1, s, grp));
+    R4DX_HIP_CHECK(GroupedSiluMulTrellisInputDownQ4MoeRows(kI, guo.data(), plan.data(), d_dnsuh.data(), a0d.data(), kPairs, s));
+    R4DX_HIP_CHECK(GroupedTrellisGemmQ4MoeRows(kI, dn_bits, false, a0d.data(), nullptr, plan.data(), d_dnw.data(), d_dnsvh.data(),
+                                               yp.data(), nullptr, nullptr, max_groups, 1, s, grp));
+    R4DX_HIP_CHECK(GroupedMoeCombineRowsRouterOrder(yp.data(), d_wts.data(), plan.data(), nullptr, nullptr,
+                                                    y_out.data(), kRows, kTopK, kH, s));
+    stream.Synchronize();
+    auto cur = y_out.CopyToHost();
+    if (grp == 16) {
+      ref = std::move(cur);
+    } else {
+      Check(cur == ref, "GroupedMoeRows I=" + std::to_string(kI) + " (" + std::to_string(gu_bits) + "/" +
+                            std::to_string(dn_bits) + ") group_rows=" + std::to_string(grp) +
+                            " vs 16 is bit-identical");
+    }
+  }
+}
+
+void TestGdnPrewarm512NoCollectiveAlloc() {
+  std::printf("\n== TestGdnPrewarm512NoCollectiveAlloc ==\n");
+  r4dx::model::GdnControlCache control;
+  control.Prewarm(512, 0, 1);
+  control.Prewarm(6, 0, 6);
+  const uint64_t before = r4dx::core::g_tp_collective_allocs.load();
+  {
+    r4dx::core::TpCollectiveScope scope;
+    (void)control.CuPair(512);
+    (void)control.CuPair(256);
+    (void)control.SidxBase(0, 6);
+    (void)control.CacheIdx(0);
+    (void)control.HasInitTrue();
+  }
+  const uint64_t after = r4dx::core::g_tp_collective_allocs.load();
+  Check(after == before, "GdnControlCache::Prewarm(512) performs 0 collective device allocations");
+}
+
 }  // namespace
 
 int main() {
@@ -363,6 +454,10 @@ int main() {
     TestQsaGqa8();
     TestGroupedMoe2048(4, 4);
     TestGroupedMoe2048(3, 4);
+    TestGroupedMoeRowsMultiTile(512, 4, 4);
+    TestGroupedMoeRowsMultiTile(256, 4, 4);
+    TestGroupedMoeRowsMultiTile(512, 3, 4);
+    TestGdnPrewarm512NoCollectiveAlloc();
     r4dx::test_q4moe::RunMiniQwen4MoeE2E(tmp.p, g_failures);
 
     if (g_failures != 0) {

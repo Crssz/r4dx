@@ -1514,8 +1514,9 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     Impl* mp = &m;
     m.pf_mark_fn = [mp](const char* phase) { mp->PfMark(phase); };
   }
-  // Prewarm GDN control cache so it never calls hipMalloc during stream capture
-  m.control.Prewarm(std::min<int64_t>(m.opt.max_rows, 256), 0, 1);
+  // Prewarm GDN control cache across all chunk sizes and decode windows so it never calls hipMalloc during stream capture or TP collectives
+  m.control.Prewarm(m.opt.max_rows, 0, 1);
+  if (m.spec_window > 1) m.control.Prewarm(m.spec_window, 0, m.spec_window);
 
   // The arena: the largest block's demand, plus room for the ApplyLinear scratch of its (up to 64-row) chunks that the
   // sizes above leave out (trellis: the transformed A and the split-group partials; a handful of GEMMs per block).
@@ -2415,15 +2416,17 @@ void Qwen4MoeStage::Impl::RunMoeExpertsTrellis(LayerRt& L, const uint16_t* xr, i
   const int E = static_cast<int>(cfg.num_experts);
   const int pairs = r * top_k;
   const bool small = r <= qwen4moe::kMoeRowsMax && pairs <= qwen4moe::kMoePlanDecodePairs;
+  const int skg = pairs <= kTqSkgPairs ? 4 : 1;
+  const int group_rows = (!small && skg == 1) ? 64 : 16;
   if (small) {
     qwen4moe::Check(kCtx, qwen4moe::GroupedMoePlanRows(w4moe_ids.data(), w4moe_plan.data(), r, top_k, s), "trellis plan rows");
   } else {
     qwen4moe::Check(kCtx,
-                    qwen4moe::GroupedMoePlanLarge(w4moe_ids.data(), w4moe_plan.data(), w4moe_counts.data(), r, top_k, E, s),
+                    qwen4moe::GroupedMoePlanLargeGrouped(w4moe_ids.data(), w4moe_plan.data(), w4moe_counts.data(), r, top_k,
+                                                           E, group_rows, s),
                     "trellis plan large");
   }
-  const int max_groups = small ? std::min(E, pairs) : std::min(pairs, pairs / 16 + E);
-  const int skg = pairs <= kTqSkgPairs ? 4 : 1;
+  const int max_groups = small ? std::min(E, pairs) : std::min(pairs, pairs / group_rows + E);
   PfMark("moe.plan");
   const int32_t* plan = w4moe_plan.data();
   uint16_t* const gu = w4moe_gu.data();
@@ -2434,7 +2437,7 @@ void Qwen4MoeStage::Impl::RunMoeExpertsTrellis(LayerRt& L, const uint16_t* xr, i
   qwen4moe::Check(kCtx,
                   qwen4moe::GroupedTrellisGemmQ4MoeRows(I, tp.gate_up_bits, /*gate_up=*/true, tq_a0.data(), tq_a1.data(), plan,
                                                         tp.gate_up_w, tp.gate_up_svh, gu, tq_ws.data(), tq_tickets.data(),
-                                                        max_groups, skg, s),
+                                                        max_groups, skg, s, group_rows),
                   "trellis gate_up GEMM");
   PfMark("moe.gate_up");
   qwen4moe::Check(kCtx,
@@ -2443,7 +2446,8 @@ void Qwen4MoeStage::Impl::RunMoeExpertsTrellis(LayerRt& L, const uint16_t* xr, i
   PfMark("moe.silu");
   qwen4moe::Check(kCtx,
                   qwen4moe::GroupedTrellisGemmQ4MoeRows(I, tp.down_bits, /*gate_up=*/false, tq_a0d.data(), nullptr, plan, tp.down_w,
-                                                        tp.down_svh, yp, tq_ws.data(), tq_tickets.data(), max_groups, skg, s),
+                                                        tp.down_svh, yp, tq_ws.data(), tq_tickets.data(), max_groups, skg, s,
+                                                        group_rows),
                   "trellis down GEMM");
   PfMark("moe.down");
   qwen4moe::Check(kCtx,

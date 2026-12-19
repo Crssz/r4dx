@@ -152,6 +152,66 @@ bool Mxfp8RowFits(int64_t K, const LinearTuning& t) { return W8a16RowFits(K, 32,
 LinearTuning FallbackTuning(Layout layout, int64_t N, int64_t K, int64_t M, int variant) {
   if (layout == Layout::kW8a16) return W8a16FallbackTuning(N, K, M, variant);
   if (layout == Layout::kMxfp8) return Mxfp8FallbackTuning(N, K, M);
+  if (layout == Layout::kW4a4) {
+    // w4a4: the kernel's own knobs are (skw, skg) -- SK carries skw, SKG the K split across the
+    // grid (no w4a4 tuning table exists yet, so this fallback is the whole policy). skw defaults
+    // to the largest of {8, 4, 2} dividing K / 32 and leaving at least U = 4 K=32 blocks per
+    // slice (the M = 256 launch's step; the M = 128 launch needs 2, so 4 covers both); skg
+    // defaults to 1. WV / MB / NPW / NT are the kernel's own workgroup shape and never read.
+    if (K <= 0 || N <= 0 || K % 128 != 0 || N % 128 != 0) {
+      throw std::runtime_error("r4dx::model::PickTuning: w4a4 [" + std::to_string(N) + ", " +
+                               std::to_string(K) + "] is not whole 128-blocks");
+    }
+    // Measured default (12,636-tok prefill medians, alternating A/B, same session): SKW 4 over 8
+    // is +2.8% (4535 vs 4413 tok/s), SKG 2 x SKW 4 is +3.1% (4510 vs 4372) -- the narrower slice
+    // halves the block to 16 waves and 32 KiB LDS (2 resident blocks per CU instead of 1 at
+    // SKW 8's 64 KiB), and the K split doubles the grid for narrow linears. So skw is the
+    // largest of {4, 2} (never 8) and skg prefers 2, each halved only until the kernel's own
+    // check holds ((K / 32) % (skw * skg) == 0 with at least U = 4 K=32 blocks per slice -- U
+    // is 4 at M = 256, 2 at M = 128, so 4 covers both launches). Small-K linears keep their old
+    // pick exactly: K = 512 (K / 32 = 16, the experts-as-dense down linears) stays (skw 4,
+    // skg 1, since 16 / 8 < 4), K = 256 (hc low-rank) stays (2, 1), K = 640 stays (4, 1) --
+    // only shapes the old rule gave skw 8 (K / 32 >= 32) change, to (4, 2).
+    int skw = 4;
+    while (skw > 2 && ((K / 32) % skw != 0 || (K / 32) / skw < 4)) skw >>= 1;
+    if (skw == 1 || (K / 32) % skw != 0 || (K / 32) / skw < 4) {
+      throw std::runtime_error("r4dx::model::PickTuning: w4a4 K=" + std::to_string(K) +
+                               " has no legal skw (K / 32 = " + std::to_string(K / 32) +
+                               " divisible by 2 or 4 with at least 4 K=32 blocks per slice)");
+    }
+    int skg = 2;
+    while (skg > 1 && ((K / 32) % (skw * skg) != 0 || (K / 32) / (skw * skg) < 4)) skg >>= 1;
+    // R4DX_W4A4_SKW / R4DX_W4A4_SKG (the prefill sweep tool and a user knob): each names one of
+    // the kernel's legal sets (skw {2, 4, 8}, skg {1, 2, 4, 8}). An unset, unparsable or
+    // out-of-set value is ignored (that knob keeps its default), never a crash; a pair that
+    // fails the kernel's own check ((K / 32) % (skw * skg) == 0 with at least U = 4 K=32 blocks
+    // per slice) is ignored as a whole (both defaults kept).
+    const auto parse_knob = [](const char* name, const int* legal, int n) {
+      const char* e = std::getenv(name);
+      if (e == nullptr || *e == '\0') return 0;
+      char* end = nullptr;
+      const long v = std::strtol(e, &end, 10);
+      if (end == e || *end != '\0') return 0;
+      for (int i = 0; i < n; ++i) {
+        if (v == legal[i]) return static_cast<int>(v);
+      }
+      return 0;
+    };
+    static const int kSkwLegal[] = {2, 4, 8};
+    static const int kSkgLegal[] = {1, 2, 4, 8};
+    if (const int env_skw = parse_knob("R4DX_W4A4_SKW", kSkwLegal, 3)) skw = env_skw;
+    if (const int env_skg = parse_knob("R4DX_W4A4_SKG", kSkgLegal, 4)) skg = env_skg;
+    if ((K / 32) % (skw * skg) != 0 || (K / 32) / (skw * skg) < 4) {
+      // The requested pair fails the kernel's check: ignore it as a whole (both defaults kept).
+      skw = 4;
+      while (skw > 2 && ((K / 32) % skw != 0 || (K / 32) / skw < 4)) skw >>= 1;
+      skg = 2;
+      while (skg > 1 && ((K / 32) % (skw * skg) != 0 || (K / 32) / (skw * skg) < 4)) skg >>= 1;
+    }
+    LinearTuning t{/*WV=*/1, /*SK=*/skw, /*MB=*/1, /*NPW=*/1, /*NT=*/1};
+    t.SKG = skg;
+    return t;
+  }
   if (layout == Layout::kTrellis) {
     if (K <= 0 || N <= 0 || K % 128 != 0 || N % 128 != 0) {
       throw std::runtime_error("r4dx::model::PickTuning: trellis [" + std::to_string(N) + ", " +
@@ -512,6 +572,10 @@ int EpilogueForLayout(Layout layout) {
       return r4dx_epilogue_none;
     case Layout::kMxfp8:
       // the same in-kernel bf16 -> f16 conversion (mxfp8_gemm.h).
+      return r4dx_epilogue_none;
+    case Layout::kW4a4:
+      // the w4a4 GEMM quantizes its activation input itself (r4d_w4a4_quant_act, ApplyLinear runs it),
+      // so no producer epilogue format matches -- nothing to fuse.
       return r4dx_epilogue_none;
   }
   return r4dx_epilogue_none;
@@ -1102,6 +1166,61 @@ void ApplyLinear(hipStream_t stream, core::Arena& arena, const QuantLinear& w, c
   }
 }
 
+void ApplyLinearW4a4Pair(hipStream_t stream, core::Arena& arena, const QuantLinear& w0,
+                         const QuantLinear& w1, const uint16_t* x, uint16_t* y0, uint16_t* y1,
+                         int64_t M) {
+  const hipStream_t s = stream;
+  const bool fused = M >= 1 && M < 128 && w0.layout == Layout::kW4a4 && w1.layout == Layout::kW4a4 &&
+                     w0.K == w1.K && w0.K % 128 == 0 && !w0.w4a4_wq.empty() &&
+                     !w0.w4a4_wsz.empty() && !w1.w4a4_wq.empty() && !w1.w4a4_wsz.empty();
+  if (!fused) {
+    ApplyLinear(s, arena, w0, x, y0, M);
+    ApplyLinear(s, arena, w1, x, y1, M);
+    return;
+  }
+  const int64_t K = w0.K;
+  const int mi = static_cast<int>(M), ki = static_cast<int>(K);
+  const int rb = (mi + 15) / 16;   // row tiles: A4 pads rows to 16 (fragments are per tile)
+  const size_t mark = arena.Mark();
+  uint32_t* da4 =
+      arena.Alloc<uint32_t>(static_cast<size_t>(rb) * 16 * static_cast<size_t>(ki) / 8,
+                            /*align_bytes=*/16);
+  float* dsa = arena.Alloc<float>(static_cast<size_t>(ki / 128) * static_cast<size_t>(mi),
+                                  /*align_bytes=*/16);
+  core::r4d::W4a4QuantAct(x, da4, dsa, mi, ki, mi, s);
+  const QuantLinear* ws[2] = {&w0, &w1};
+  uint16_t* ys[2] = {y0, y1};
+  // One zeroed tickets buffer for both GEMMs (one memset launch, not two): the two launches' tiles
+  // are disjoint (ticket offsets t0), and each launch leaves its own tickets zero again.
+  const int n0 = static_cast<int>(ws[0]->N), n1 = static_cast<int>(ws[1]->N);
+  const size_t t0 = core::r4d::GemmW4a4DecodeTicketsBytes(mi, n0) / sizeof(unsigned);
+  const size_t t1 = core::r4d::GemmW4a4DecodeTicketsBytes(mi, n1) / sizeof(unsigned);
+  unsigned* dtickets_all = arena.Alloc<unsigned>(t0 + t1, /*align_bytes=*/16);
+  R4DX_HIP_CHECK(hipMemsetAsync(dtickets_all, 0, (t0 + t1) * sizeof(unsigned), s));
+  for (int p = 0; p < 2; ++p) {
+    const QuantLinear& w = *ws[p];
+    const int ni = static_cast<int>(w.N);
+    const float* svh;
+    if (!w.w4a4_svh.empty()) {
+      svh = w.w4a4_svh.data();
+    } else {
+      // Fallback for a QuantLinear built by hand (no container load): svh = 1.
+      std::vector<float> svh_host(static_cast<size_t>(ni), 1.0f);
+      float* dst = arena.Alloc<float>(static_cast<size_t>(ni), /*align_bytes=*/16);
+      R4DX_HIP_CHECK(hipMemcpyAsync(dst, svh_host.data(), static_cast<size_t>(ni) * sizeof(float),
+                                    hipMemcpyHostToDevice, s));
+      svh = dst;
+    }
+    float* dws = arena.Alloc<float>(
+        core::r4d::GemmW4a4DecodeWsBytes(mi, ki, ni) / sizeof(float),
+        /*align_bytes=*/16);
+    unsigned* dtickets = dtickets_all + (p == 0 ? 0 : t0);
+    core::r4d::GemmW4a4Decode(w.w4a4_wq.data(), w.w4a4_wsz.data(), svh, da4, dsa, ys[p], dws,
+                              dtickets, mi, ki, ni, mi, s);
+  }
+  arena.Rewind(mark);
+}
+
 static void ApplyLinearUnrotated(hipStream_t stream, core::Arena& arena, const QuantLinear& w, const uint16_t* x,
                                  uint16_t* y, int64_t M, const PreQuantizedActivation* pre,
                                  bool temporal_weight_loads) {
@@ -1343,6 +1462,92 @@ static void ApplyLinearUnrotated(hipStream_t stream, core::Arena& arena, const Q
                                    /*U=*/4, out_scale, plan.SKW, s);
       return;
     }
+  }
+
+  // w4a4: the int4 x int4 prefill linear. The stored weights carry the output-side fold
+  // (Q' = (1/128) * H_N(diag(1/svh) * W) -- quant_w4a4.hpp), the container carries the svh
+  // as .w4a4.svh, and the epilogue runs with that svh and out_scale = 1.0 (the fold carries
+  // 1/128). A hand-built QuantLinear without w4a4_svh falls back to a device 1.0f[N] buffer
+  // -- only that case, every loaded linear carries the vector. The kernel takes M = 128 or 256 rows, so
+  // a call runs one launch per <= 256-row chunk, padded to 128 rows when narrower: the producer
+  // quantizes the chunk's m rows (SA's row stride is the padded launch's M; the padded rows' SA is
+  // never read meaningfully -- their C rows go to arena scratch and are discarded). The tickets are
+  // this call's own, zeroed once (the kernel's last block per 128-group resets them, the trellis
+  // protocol, one stream).
+  if (w.layout == Layout::kW4a4) {
+    if (w.w4a4_wq.empty() || w.w4a4_wsz.empty()) {
+      throw std::runtime_error("r4dx::model::ApplyLinear: w4a4 weight [" + std::to_string(N) + ", " +
+                               std::to_string(K) + "] is not a loaded one (w4a4_wq / w4a4_wsz)");
+    }
+    if (K % 128 != 0 || N % 128 != 0) {
+      throw std::runtime_error("r4dx::model::ApplyLinear: w4a4 [" + std::to_string(N) + ", " +
+                               std::to_string(K) + "] is not whole 128-blocks");
+    }
+    const float* svh;
+    if (!w.w4a4_svh.empty()) {
+      svh = w.w4a4_svh.data();
+    } else {
+      // Fallback for a QuantLinear built by hand (no container load): svh = 1.
+      std::vector<float> svh_host(static_cast<size_t>(N), 1.0f);
+      float* dst = arena.Alloc<float>(static_cast<size_t>(N), /*align_bytes=*/16);
+      R4DX_HIP_CHECK(hipMemcpyAsync(dst, svh_host.data(), static_cast<size_t>(N) * sizeof(float),
+                                    hipMemcpyHostToDevice, s));
+      svh = dst;
+    }
+    unsigned* tickets = arena.Alloc<unsigned>(static_cast<size_t>(N / 128), /*align_bytes=*/16);
+    R4DX_HIP_CHECK(hipMemsetAsync(tickets, 0, static_cast<size_t>(N / 128) * sizeof(unsigned), s));
+    for (int64_t m0 = 0; m0 < M; m0 += 256) {
+      const int64_t m = std::min<int64_t>(256, M - m0);
+      const int ml = m <= 128 ? 128 : 256;   // the kernel's M (padded)
+      const size_t mark = arena.Mark();
+    if (m < 128) {
+      // Small-M rows (decode and spec-verify windows are m <= ~17): the bf16 input is quantized
+      // ONCE per chunk (r4d_w4a4_quant_act over the m rows -- no per-(tile, split) redundant
+      // re-quantization), then the dense decode GEMM reads the A4/SA fragments directly: one
+      // workgroup per (128-col tile, K split, 16-row block), no 128-row padded prefill launch.
+      // The K splits (picked inside from the shape) meet in ws through the call's own zeroed
+      // tickets, the same protocol as the m256 path's ws/tickets below. m >= 128 keeps the
+      // padded m256 path below byte for byte.
+      const int mi = static_cast<int>(m), ki = static_cast<int>(K), ni = static_cast<int>(N);
+      const int rb = (mi + 15) / 16;   // row tiles: A4 pads rows to 16 (fragments are per tile)
+      uint32_t* da4 =
+          arena.Alloc<uint32_t>(static_cast<size_t>(rb) * 16 * static_cast<size_t>(ki) / 8,
+                                /*align_bytes=*/16);
+      float* dsa = arena.Alloc<float>(static_cast<size_t>(ki / 128) * static_cast<size_t>(mi),
+                                      /*align_bytes=*/16);
+      core::r4d::W4a4QuantAct(x + m0 * K, da4, dsa, mi, ki, mi, s);
+      float* dws = arena.Alloc<float>(
+          core::r4d::GemmW4a4DecodeWsBytes(mi, ki, ni) / sizeof(float),
+          /*align_bytes=*/16);
+      unsigned* dtickets = arena.Alloc<unsigned>(
+          core::r4d::GemmW4a4DecodeTicketsBytes(mi, ni) / sizeof(unsigned),
+          /*align_bytes=*/16);
+      R4DX_HIP_CHECK(hipMemsetAsync(dtickets, 0,
+                                    core::r4d::GemmW4a4DecodeTicketsBytes(mi, ni), s));
+      core::r4d::GemmW4a4Decode(w.w4a4_wq.data(), w.w4a4_wsz.data(), svh, da4, dsa, y + m0 * N,
+                                dws, dtickets, mi, ki, ni, mi, s);
+      arena.Rewind(mark);
+      continue;
+    }
+      const LinearTuning t = PickTuning(Layout::kW4a4, N, K, std::min<int64_t>(m, kMaxChunkM), 0);
+      uint32_t* a4 = arena.Alloc<uint32_t>(static_cast<size_t>(ml) * static_cast<size_t>(K) / 8,
+                                           /*align_bytes=*/16);
+      float* sa = arena.Alloc<float>(static_cast<size_t>(K / 128) * ml, /*align_bytes=*/16);
+      core::r4d::W4a4QuantAct(x + m0 * K, a4, sa, static_cast<int>(m), static_cast<int>(K), ml, s);
+      float* ws = arena.Alloc<float>(
+          core::r4d::GemmW4a4NtM256WsBytes(ml, static_cast<int>(N), t.SKG) / sizeof(float),
+          /*align_bytes=*/16);
+      uint16_t* c = m == ml ? y + m0 * N : arena.Alloc<uint16_t>(static_cast<size_t>(ml) * N, 16);
+      core::r4d::GemmW4a4NtM256(a4, sa, nullptr, nullptr, static_cast<int>(N), w.w4a4_wq.data(),
+                                w.w4a4_wsz.data(), svh, c, ws, tickets, ml, static_cast<int>(K),
+                                static_cast<int>(N), t.SK, t.SKG, 1.0f, s);
+      if (c != y + m0 * N) {
+        R4DX_HIP_CHECK(hipMemcpyAsync(y + m0 * N, c, static_cast<size_t>(m) * N * sizeof(uint16_t),
+                                      hipMemcpyDeviceToDevice, s));
+      }
+      arena.Rewind(mark);
+    }
+    return;
   }
 
   // Per-chunk activation-quant scratch, sized for the largest chunk (<=64 rows) and reused across

@@ -208,6 +208,13 @@ Qwen4MoeLayerRefs LayerRefsFromWeights(const qwen4moe::LayerWeights& lw, int64_t
     r.moe.trellis_ptrs.down_suh = mw.down_store.trellis_suh.data();
     r.moe.trellis_ptrs.down_svh = mw.down_store.trellis_svh.data();
     r.moe.trellis_ptrs.down_bits = mw.down_store.bits;
+  } else if (mw.gate_up_store.layout == Layout::kW4a4 && mw.down_store.layout == Layout::kW4a4) {
+    r.moe.w4a4_ptrs.gate_up_wq = mw.gate_up_store.w4a4_wq.data();
+    r.moe.w4a4_ptrs.gate_up_wsz = mw.gate_up_store.w4a4_wsz.data();
+    r.moe.w4a4_ptrs.gate_up_svh = mw.gate_up_store.w4a4_svh.data();
+    r.moe.w4a4_ptrs.down_wq = mw.down_store.w4a4_wq.data();
+    r.moe.w4a4_ptrs.down_wsz = mw.down_store.w4a4_wsz.data();
+    r.moe.w4a4_ptrs.down_svh = mw.down_store.w4a4_svh.data();
   } else if (mw.gate_up_store.layout == Layout::kW4a16 && mw.down_store.layout == Layout::kW4a16) {
     r.moe.w4a16_ptrs.gate_up_wq = mw.gate_up_store.wq.data();
     r.moe.w4a16_ptrs.gate_up_wsz = mw.gate_up_store.wsz.data();
@@ -2264,8 +2271,10 @@ void Qwen4MoeModel::Reset() {  DrainNgram();
     stages_[s]->Reset();
   }
   if (ngram_ids_) ngram_ids_->Reset();
-  ngram_serial_ = 0;
-  ngram_buf_serial_[0] = ngram_buf_serial_[1] = 0;
+  // ngram_serial_ / ngram_buf_serial_ stay monotonic across Reset (serial 0 is
+  // the never-published initial value; the first real serial is 1), so a rank
+  // still blocked in WaitPublished for a pre-Reset serial is satisfied by the
+  // post-Reset Publish. See Qwen4MoeNgramShare::Reset.
   if (ngram_share_) ngram_share_->Reset();  // idempotent: both ranks call it inside one command
   pos_ = 0;
   lookup_hist_.clear();

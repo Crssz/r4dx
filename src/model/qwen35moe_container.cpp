@@ -96,6 +96,13 @@ Bytes LinearBytes(const SafetensorsReader& r, const LinearLoadMeta& meta, const 
     b.device = static_cast<int64_t>(SpanOf(r, base + ".w4a16.wq") + SpanOf(r, wsz));
     return b;
   }
+  if (t.layout == Layout::kW4a4) {
+    // w4a4: .w4a4.wq uint32[N*K/8] + .w4a4.wsz uint32[N*K/128] + .w4a4.svh fp32[N]; no
+    // tickets (the GEMM's tickets are the linear's own arena scratch, ApplyLinear's w4a4 case).
+    b.device = static_cast<int64_t>(SpanOf(r, base + ".w4a4.wq") + SpanOf(r, base + ".w4a4.wsz") +
+                                    SpanOf(r, base + ".w4a4.svh"));
+    return b;
+  }
   const TrellisLinearSpec& ts = TrellisFor(meta, base);
   CheckTrellisShape(r, base, ts, N, K, meta.path);
   b.device = static_cast<int64_t>(SpanOf(r, base + ".trellis.w") + 2 * SpanOf(r, base + ".trellis.suh") +
@@ -630,6 +637,9 @@ void Qwen35MoeContainer::ForEachBuffer(Fn&& fn) const {
     fn(q.bf16_w);
     fn(q.wq);
     fn(q.w4a16_wsz);
+    fn(q.w4a4_wq);
+    fn(q.w4a4_wsz);
+    fn(q.w4a4_svh);
     fn(q.trellis_w);
     fn(q.trellis_suh);
     fn(q.trellis_svh);
@@ -641,6 +651,9 @@ void Qwen35MoeContainer::ForEachBuffer(Fn&& fn) const {
     fn(s.bf16_w);
     fn(s.wq);
     fn(s.wsz);
+    fn(s.w4a4_wq);
+    fn(s.w4a4_wsz);
+    fn(s.w4a4_svh);
     fn(s.trellis_w);
     fn(s.trellis_suh);
     fn(s.trellis_svh);

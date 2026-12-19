@@ -443,6 +443,57 @@ const char* r4d_gemm_trellis_nt_m256_check(int M, int K, int N, int n_split, int
                                            int SKG, int U, int skw);
 size_t r4d_gemm_trellis_nt_m256_ws_bytes(int M, int N, int SKG);   // SKG * M * N * 4
 
+// ---- w4a4: int4 weights x int4 activations (r4d_gemm_w4a4_nt_m256.hip) ------------------
+// The same trellis linear C = bf16( (FWHT128(A @ Q) * svh) * out_scale ) for M = 256 (or 128) rows in ONE
+// launch, with v_wmma_i32_16x16x32_iu4 (K = 32 per WMMA): the weights are the container's B.w4a4.wq /
+// B.w4a4.wsz (uint32[N*K/8] fragment-map nibbles, the 0..15 code q stored as q ^ 8 -- the iu4 WMMA
+// reads nibbles two's-complement signed, so hardware sees q - 8 -- and uint32[N*K/128]
+// group-128 dwords f16(scale) | f16(zp - 8) << 16 in (row-tile, group, row-in-tile) order), the
+// activations are int4 in the same fragment map over rows (nibble = q & 15, q the symmetric [-8, 7]
+// code of the runtime per-(row, 128 k) quantizer s = amax / 8) with the scales SA fp32 [K/128][M]. The
+// kernel's per-K=32-block epilogue is out += acc * (sa * sw) - zoff * rowQA * (sa * sw) in fp32 (acc the
+// int32 WMMA sum, rowQA the block's activation-code row sum), then the stock SK / SKG reduction, FWHT,
+// svh, out_scale and one bf16 rounding. skw / skg slice K as r4d_gemm_trellis_nt_m256's; the legal
+// (M, K, N, n_split, skw, skg) are exactly r4d_gemm_w4a4_nt_m256_check's.
+void r4d_gemm_w4a4_nt_m256(int64_t a4_0, int64_t sa_0, int64_t a4_1, int64_t sa_1, int n_split, int64_t wq,
+                           int64_t wsz, int64_t svh, int64_t c, int64_t ws, int64_t tickets, int M, int K,
+                           int N, int skw, int skg, float out_scale, int64_t stream);
+// nullptr when the launch is legal, else a message (valid until this thread's next call).
+const char* r4d_gemm_w4a4_nt_m256_check(int M, int K, int N, int n_split, int skw, int skg);
+size_t r4d_gemm_w4a4_nt_m256_ws_bytes(int M, int N, int SKG);   // SKG * M * N * 4
+
+// ---- w4a4: the activation producer (r4d_gemm_w4a4_nt_m256.hip) -------------------------------------------------
+// bf16 [M][K] (X) -> the GEMM's A4 / SA: one wave per (row, 128-k block), s = amax / 8 per (row, 128 k)
+// (1 for an all-zero block), the code q = clamp(rint(x / s), -8, 7); A4 the nibble q & 15 in the
+// fragment map above, SA fp32 [K/128][sa_stride] (sa_stride the SA row stride -- the launch's M when a
+// chunk is padded to the kernel's 128 / 256 rows; the producer writes the first M rows).
+void r4d_w4a4_quant_act(int64_t x, int64_t a4, int64_t sa, int M, int K, int sa_stride, int64_t stream);
+// ---- w4a4: dense small-M decode GEMM (r4d_gemm_w4a4_nt_m256.hip) ------------------
+// The w4a4 linear C = bf16((FWHT128(X @ Q) * svh)) for M < 128 rows in ONE launch, the decode-side
+// companion of r4d_gemm_w4a4_nt_m256: the same weight contract (.w4a4.wq / .w4a4.wsz, the LAYOUT
+// comment in that file) and the same per-128-group epilogue (acc_int the iu4 WMMA int32 sum over
+// the group's four K=32 blocks, out += sw*sa*acc_int - sw*sa*zoff*qa_sum in fp32, then FWHT-128,
+// svh, out_scale 1.0 and one bf16 rounding). The activation arrives PRE-QUANTIZED: a4 / sa are one
+// r4d_w4a4_quant_act launch over the M rows (fragment-map nibbles + fp32 [K/128][sa_stride] scales,
+// symmetric [-8, 7]; only rows < M are read). M >= 1, any M; K % 128 == 0; N % 128 == 0;
+// sa_stride >= M; c bf16 [M][N]. One workgroup per (128-col N tile, K split, 16-row block of M):
+// the K splits (S, picked inside from the shape -- the smallest of {1, 2, 4, 8, 16} dividing K/128
+// with at least 128 workgroups, else the largest valid one) run their groups sequentially and meet
+// in ws, the last split per tile finishing it (the MoE decode's ticket protocol). ws is fp32
+// r4d_gemm_w4a4_decode_ws_bytes(M, K, N) (S x R x (N/128) x 16 x 128, R = ceil(M/16)); tickets is
+// u32 R x (N/128) (r4d_gemm_w4a4_decode_tickets_bytes), zero before the call -- a launch that
+// completes leaves them zero again. M <= 0 launches nothing; anything else illegal throws.
+void r4d_gemm_w4a4_decode(int64_t wq, int64_t wsz, int64_t svh, int64_t a4, int64_t sa, int64_t c,
+                         int64_t ws, int64_t tickets, int M, int K, int N, int sa_stride,
+                         int64_t stream);
+// S x R x (N/128) x 16 x 128 fp32 (S the entry's split pick for this shape, R = ceil(M/16)).
+size_t r4d_gemm_w4a4_decode_ws_bytes(int M, int K, int N);
+// R x (N/128) u32, one linear's tickets.
+size_t r4d_gemm_w4a4_decode_tickets_bytes(int M, int N);
+// nullptr when the launch is legal (M >= 1, K and N multiples of 128), else a message (valid until
+// this thread's next call) naming the first rule it breaks.
+const char* r4d_gemm_w4a4_decode_check(int M, int K, int N);
+
 // ---- weight fake-quant (r4dx R4DX_FAKEQ_W, docs/int8-prefill.md): a MEASUREMENT hook -----------------
 // "What would int8 WEIGHTS cost in prefill?", answered before an int8 x int8 GEMM exists: the `_wq`
 // entries below are r4d_gemm_trellis_nt_m64 / _raw / r4d_gemm_trellis_nt_m256 with every decoded weight

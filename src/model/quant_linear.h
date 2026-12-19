@@ -23,7 +23,7 @@ namespace r4dx::model {
 // TP part serialisation) and predate the retirement of the mxfp4 (1) and w4a8 (3) layouts, so
 // they are pinned explicitly: kBf16 = 0, kW4a16 = 2, kTrellis = 4, kW8a16 = 5 (docs/w8a16.md 6.1;
 // it does not reuse the retired 1 or 3), kMxfp8 = 6 (docs/inkling2-plan.md 4.1). Do not renumber.
-enum class Layout { kBf16 = 0, kW4a16 = 2, kTrellis = 4, kW8a16 = 5, kMxfp8 = 6 };
+enum class Layout { kBf16 = 0, kW4a16 = 2, kTrellis = 4, kW8a16 = 5, kMxfp8 = 6, kW4a4 = 7 };
 
 const char* LayoutName(Layout l);
 Layout LayoutFromName(const std::string& name);  // throws on an unrecognized name
@@ -171,6 +171,17 @@ struct QuantLinear {
   //     "Tensor parallel". Nothing else reads it.
   bool trellis_tp_shard = false;
 
+  // layout == kW4a4 (w4a4 contract): raw int4 nibbles in the iu4 K=32 WMMA fragment order,
+  // uint32[N*K/8]; the nibble value is the asymmetric quantizer's 0..15 code q, stored as q ^ 8 --
+  // the iu4 WMMA reads nibbles two's-complement signed (measured on gfx1201), so the hardware sees
+  // q - 8. Scales uint32[N*K/128], group 128 fixed: low16 = f16 scale, high16 = f16(zp-8).
+  //   w4a4_svh: fp32[N], the svh in container row order (the stored weights carry
+  //   the output-side fold -- Q' = (1/128) * H_N(diag(1/svh) * W) -- and the kernel's FWHT128/svh epilogue
+  //   runs with THIS vector and out_scale 1.0). Empty only for a hand-built QuantLinear; every
+  //   loaded w4a4 linear carries it (HasLayout requires .w4a4.svh).
+  core::DeviceBuffer<uint32_t> w4a4_wq;
+  core::DeviceBuffer<uint32_t> w4a4_wsz;
+  core::DeviceBuffer<float> w4a4_svh;
   // layout == kW8a16 (docs/w8a16.md 3.1-3.2): separate from w4a16's `wq` so no code path keyed on
   // `wq` changes meaning.
   //   w8_wq: the offset-binary int8 codes in the kernel's fragment order, uint8[N*K].

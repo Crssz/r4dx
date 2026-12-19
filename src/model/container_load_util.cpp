@@ -536,6 +536,33 @@ QuantLinear LoadQuantLinear(const SafetensorsReader& r, const LinearLoadMeta& me
       q.w4a16_wsz = UploadRawU32(r, wsz);
       break;
     }
+    case Layout::kW4a4: {
+      // w4a4 contract: raw int4 nibbles in the iu4 K=32 fragment order, uint32[N*K/8]; scales
+      // uint32[N*K/128] at group 128 (low16 f16 scale, high16 f16(zp-8)). Sized before a byte
+      // uploads, like every other layout's check.
+      const uint64_t wq_bytes = r.Meta(base + ".w4a4.wq").end - r.Meta(base + ".w4a4.wq").begin;
+      if (wq_bytes != static_cast<uint64_t>(N) * K / 2)
+        throw std::runtime_error("r4dx::model::Container: w4a4 linear '" + base + "' [" +
+                                 std::to_string(N) + ", " + std::to_string(K) + "]: '" + base +
+                                 ".w4a4.wq' is " + std::to_string(wq_bytes) + " bytes, expected " +
+                                 std::to_string(static_cast<uint64_t>(N) * K / 2) + "'");
+      const uint64_t wsz_bytes = r.Meta(base + ".w4a4.wsz").end - r.Meta(base + ".w4a4.wsz").begin;
+      if (wsz_bytes != static_cast<uint64_t>(N) * K / 32)
+        throw std::runtime_error("r4dx::model::Container: w4a4 linear '" + base + "' [" +
+                                 std::to_string(N) + ", " + std::to_string(K) + "]: '" + base +
+                                 ".w4a4.wsz' is " + std::to_string(wsz_bytes) + " bytes, expected " +
+                                 std::to_string(static_cast<uint64_t>(N) * K / 32) + "'");
+      const uint64_t svh_bytes = r.Meta(base + ".w4a4.svh").end - r.Meta(base + ".w4a4.svh").begin;
+      if (svh_bytes != static_cast<uint64_t>(N) * 4)
+        throw std::runtime_error("r4dx::model::Container: w4a4 linear '" + base + "' [" +
+                                 std::to_string(N) + ", " + std::to_string(K) + "]: '" + base +
+                                 ".w4a4.svh' is " + std::to_string(svh_bytes) + " bytes, expected " +
+                                 std::to_string(static_cast<uint64_t>(N) * 4) + "'");
+      q.w4a4_wq = UploadRawU32(r, base + ".w4a4.wq");
+      q.w4a4_wsz = UploadRawU32(r, base + ".w4a4.wsz");
+      q.w4a4_svh = UploadRawF32(r, base + ".w4a4.svh");
+      break;
+    }
     case Layout::kTrellis: {
       // docs/trellis-kernel.md 5.1: the pair-grid words as stored, suh / svh widened to fp32.
       const TrellisLinearSpec& t = TrellisFor(meta, base);
@@ -590,6 +617,10 @@ bool HasLayout(const SafetensorsReader& r, const LinearLoadMeta& meta, const std
     case Layout::kTrellis:
       return meta.trellis && meta.trellis->Find(base) != nullptr && r.Has(base + ".trellis.w") &&
              r.Has(base + ".trellis.suh") && r.Has(base + ".trellis.svh");
+    case Layout::kW4a4:
+      // All three tensors (wq, wsz and the epilogue's svh); a base without them
+      // takes the bf16 fallback like any other.
+      return r.Has(base + ".w4a4.wq") && r.Has(base + ".w4a4.wsz") && r.Has(base + ".w4a4.svh");
     case Layout::kW8a16:
       // Both tensors (docs/w8a16.md 6.1); a base without them -- a `--keep-bf16` linear of a mixed
       // container -- takes the bf16 fallback like any other layout's.

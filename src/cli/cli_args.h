@@ -3,6 +3,7 @@
 // executable. Header-only: this is a couple dozen lines of string parsing, not worth a .cpp.
 #pragma once
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -490,7 +491,7 @@ inline CliArgs ParseArgs(int argc, char** argv) {
         "--dialect must be 'auto', 'qwen35', 'gemma4', 'lfm2', 'qwen4_moe', 'nanbeige' or 'inkling2'");
   }
   // --layout: auto/five current layouts/nvfp4 alias; the retired mxfp4 / w4a8 names reach LayoutFromName for its own message.
-  if (a.layout != "auto" && a.layout != "bf16" && a.layout != "w4a16" && a.layout != "trellis" && a.layout != "w8a16" &&
+  if (a.layout != "auto" && a.layout != "bf16" && a.layout != "w4a16" && a.layout != "w4a4" && a.layout != "trellis" && a.layout != "w8a16" &&
       a.layout != "mxfp8" && a.layout != "nvfp4" && a.layout != "mxfp4" && a.layout != "w4a8") {
     throw CliUsageError(
         "--layout must be 'auto', 'w4a16', 'bf16', 'trellis', 'w8a16', 'mxfp8' or 'nvfp4' (mxfp8/nvfp4: inkling2_loop only)");

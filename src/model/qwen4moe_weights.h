@@ -65,6 +65,9 @@ struct ExpertClassStorage {
   core::DeviceBuffer<uint32_t> trellis_w;  // kTrellis: E * N * K * bits / 32
   core::DeviceBuffer<float> trellis_suh;   // kTrellis: E * parts * K
   core::DeviceBuffer<float> trellis_svh;   // kTrellis: E * N
+  core::DeviceBuffer<uint32_t> w4a4_wq;    // kW4a4: E * N * K / 8 (the iu4 fragment-map nibbles)
+  core::DeviceBuffer<uint32_t> w4a4_wsz;   // kW4a4: E * N * K / 128 (group-128 scale / zoff dwords)
+  core::DeviceBuffer<float> w4a4_svh;      // kW4a4: E * N (the epilogue's trellis svh, row order)
   core::DeviceBuffer<uint8_t> mx_wq;       // kMxfp8: E * N * K (e4m3 codes, mxfp8_gemm.h order)
   core::DeviceBuffer<uint8_t> mx_ws;       // kMxfp8: E * N * K / 32 (E8M0 bytes)
   core::DeviceBuffer<uint64_t> mx_wq_ptrs;  // kMxfp8: [E] device pointers into mx_wq (the grouped kernels' tables)

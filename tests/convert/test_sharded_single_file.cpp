@@ -11,6 +11,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "r4dx_convert/safetensors_reader.hpp"
 
@@ -80,7 +83,12 @@ bool Throws(Fn fn) {
 
 int main() {
   using r4dx_convert::ShardedModel;
-  const fs::path root = fs::temp_directory_path() / ("r4dx_sharded_single_" + std::to_string(::GetCurrentProcessId()));
+#ifdef _WIN32
+  const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+  const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+  const fs::path root = fs::temp_directory_path() / ("r4dx_sharded_single_" + std::to_string(pid));
   { std::error_code ec; fs::remove_all(root, ec); }
 
   // ---- single file, no index ----

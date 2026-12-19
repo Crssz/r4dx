@@ -66,10 +66,13 @@ namespace r4dx::model {
 // after the follower copied the chunk that last used it (WaitConsumed).
 class Qwen4MoeNgramShare {
  public:
+  // Serials stay monotonic across Qwen4MoeModel::Reset (the ranks cross Reset
+  // asynchronously; zeroing published_/consumed_ could strand a follower in
+  // WaitPublished for a pre-Reset serial). Only the failure flag is cleared.
   void Reset() {
     std::lock_guard<std::mutex> lk(mu_);
-    published_ = consumed_ = 0;
     failed_ = false;
+    cv_.notify_all();
   }
   void Fail() {
     {
@@ -485,7 +488,7 @@ class Qwen4MoeModel {
   std::shared_ptr<Qwen4MoeNgramShare> ngram_share_;
   bool ngram_follower_ = false;
   core::TpComm* ngram_comm_ = nullptr;
-  uint64_t ngram_serial_ = 0;         // PrepChunkHost calls that took the n-gram path since Reset (same on both ranks)
+  uint64_t ngram_serial_ = 0;         // PrepChunkHost calls that took the n-gram path, for the model's lifetime (same on both ranks)
   uint64_t ngram_buf_serial_[2] = {0, 0};  // leader: serial of the chunk whose rows were last submitted into each buffer
   std::optional<qwen4moe::NgramCachedReader::Handle> ngram_pending_;
   double ngram_wait_ms_ = 0;

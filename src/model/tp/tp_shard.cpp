@@ -22,7 +22,7 @@ bool HasLayoutSuffix(const std::string& base) {
   const size_t prev = base.rfind('.', last - 1);
   const size_t begin = prev == std::string::npos ? 0 : prev + 1;
   const std::string layout = base.substr(begin, last - begin);
-  return layout == "bf16" || layout == "w4a16" || layout == "w4a8" || layout == "mxfp4" ||
+  return layout == "bf16" || layout == "w4a16" || layout == "w4a4" || layout == "w4a8" || layout == "mxfp4" ||
          layout == "trellis" || layout == "w8a16" || layout == "mxfp8";
 }
 

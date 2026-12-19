@@ -43,6 +43,7 @@
 #include "r4dx/model/qwen4moe/moe_kernels.h"
 #include "r4dx/model/qwen4moe/moe_trellis_grouped.h"
 #include "r4dx/model/qwen4moe/moe_w4a16_grouped.h"
+#include "r4dx/model/qwen4moe/moe_w4a4_decode.h"
 #include "r4dx/model/qwen4moe/ple_layer.h"
 #include "r4dx/model/qwen4moe/qsa.h"
 #include "r4dx/model/qwen4moe/rank_edit.h"
@@ -88,6 +89,15 @@ bool TrellisRowsSupported(const Qwen4MoeConfig& cfg, const Qwen4MoeMoeTrellisPoi
          p.down_suh != nullptr && p.down_svh != nullptr && bits_ok(p.gate_up_bits) && bits_ok(p.down_bits) &&
          cfg.hidden_size == 2048 && (cfg.moe_intermediate_size == 512 || cfg.moe_intermediate_size == 256) &&
          cfg.num_experts_per_tok >= 1 && cfg.num_experts_per_tok <= 16 && cfg.num_experts <= 1024;
+}
+
+// w4a4 experts: r4d_moe_w4a4_decode serves every row count with groups of <= 16
+// rows (its tile rows), K and N whole 128-blocks, skg in {1, 2, 4}. The plan always groups by 16.
+bool W4a4RowsSupported(const Qwen4MoeConfig& cfg, const Qwen4MoeMoeW4a4Pointers& p) {
+  return p.gate_up_wq != nullptr && p.gate_up_wsz != nullptr && p.down_wq != nullptr &&
+         p.down_wsz != nullptr && (cfg.hidden_size % 128) == 0 &&
+         (cfg.moe_intermediate_size % 128) == 0 && cfg.num_experts_per_tok >= 1 &&
+         cfg.num_experts_per_tok <= 16 && cfg.num_experts <= 1024;
 }
 
 bool GroupedW4a16Supported(const Qwen4MoeConfig& cfg, const Qwen4MoeMoeW4a16Pointers& p) {
@@ -249,6 +259,7 @@ struct LayerRt {
   bool grouped_w8 = false;  // with grouped_w4a16: plain W8A16 experts (GroupedW8a16Supported)
   bool grouped_iqr = false;  // with grouped_w4a16: IQR experts (iqrmad / rotated w8a16 + bf16 outliers), docs/qwen4moe-iqr.md
   bool grouped_tq = false;   // with grouped_w4a16: trellis experts through the M-row kernels (TrellisRowsSupported)
+  bool grouped_w4a4 = false;  // with grouped_w4a16: w4a4 experts through r4d_moe_w4a4_decode (W4a4RowsSupported)
   // The router, shared gate_proj, shared up_proj and shared_gate weights stacked along N ([E | si | si | 16] rows, the last
   // block zero-padded): one GEMM over the same x for multi-row chunks (OPT-IN, R4DX_Q4_MOE_CAT=1: the wider GEMM picks other split-K / tiles, so it is NOT bit-exact; 32k KL 9e-3 vs the baseline, gate 1e-3). Empty (N == 0) = off.
   QuantLinear moe_cat;
@@ -473,9 +484,14 @@ struct Qwen4MoeStage::Impl {
   void RunMoeExpertsIqr(LayerRt& L, const uint16_t* xr, int r, const uint16_t* sgl, int64_t gate_ld, uint16_t* blkr);
   // trellis experts (hidden 2048), every row count through the M-row kernels (docs/qwen4moe-trellis425.md)
   core::DeviceBuffer<uint16_t> tq_a0, tq_a1, tq_a0d;  // fp16 transformed inputs: kPairs * hidden (x2), kPairs * moe_inter
+  core::DeviceBuffer<uint32_t> tq_a4_gu, tq_a4_down;  // w4a4 grouped A4: the quant_act fragment maps over kPairs rows
+  core::DeviceBuffer<float> tq_sa_gu, tq_sa_down;     // w4a4 grouped SA: [K/128][kPairs] scales of the same launches
   core::DeviceBuffer<float> tq_ws;                   // split-group sums (skg 4): kTqSkgPairs * 4 * 16 * max(2 * inter, hidden)
   core::DeviceBuffer<uint32_t> tq_tickets;           // kTqSkgPairs * max(2 * inter, hidden) / 128, zeroed once
-  void RunMoeExpertsTrellis(LayerRt& L, const uint16_t* xr, int r, const uint16_t* sgl, int64_t gate_ld, uint16_t* blkr);
+  void RunMoeExpertsTrellis(LayerRt& L, const uint16_t* xr, int r, const uint16_t* sgl, int64_t gate_ld,
+                            uint16_t* blkr);
+  void RunMoeExpertsW4a4(LayerRt& L, const uint16_t* xr, int r, const uint16_t* sgl, int64_t gate_ld,
+                         uint16_t* blkr);
 
   void RunMoeGroupedDecode(LayerRt& L);
   void RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t row0 = 0);
@@ -1156,6 +1172,10 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     L->grouped_tq = TrellisRowsSupported(cfg, e.trellis_ptrs);
     L->grouped = !L->grouped_tq && GroupedDecodeSupported(cfg, e.trellis_ptrs);
     L->grouped_w4a16 = L->grouped_tq || (!L->grouped && GroupedW4a16Supported(cfg, e.w4a16_ptrs));
+    if (!L->grouped && !L->grouped_w4a16 && W4a4RowsSupported(cfg, e.w4a4_ptrs)) {
+      L->grouped_w4a16 = true;  // the same router / shared expert / chunking path, w4a4 expert GEMMs
+      L->grouped_w4a4 = true;
+    }
     if (!L->grouped && !L->grouped_w4a16 && GroupedMxfp8Supported(cfg, e.mxfp8_ptrs)) {
       L->grouped_w4a16 = true;  // the same router / shared expert / chunking path, MXFP8 expert GEMMs
       L->grouped_mx = true;
@@ -1460,13 +1480,25 @@ Qwen4MoeStage::Qwen4MoeStage(const Qwen4MoeStageOptions& options, std::vector<Qw
     m.w4moe_weights = core::DeviceBuffer<float>(kPairs);
     const bool any_tq = std::any_of(m.layers.begin(), m.layers.end(), [](const auto& lp) { return lp->grouped_tq; }) ||
                         (m.mtp_layer && m.mtp_layer->grouped_tq);
-    if (kRows > 1 || any_tq) m.w4moe_plan = core::DeviceBuffer<int32_t>(static_cast<size_t>(qwen4moe::kMoePlanInts));
-    if (any_tq) {
+    const bool any_w4a4 = std::any_of(m.layers.begin(), m.layers.end(), [](const auto& lp) { return lp->grouped_w4a4; }) ||
+                          (m.mtp_layer && m.mtp_layer->grouped_w4a4);
+    if (kRows > 1 || any_tq || any_w4a4)
+      m.w4moe_plan = core::DeviceBuffer<int32_t>(static_cast<size_t>(qwen4moe::kMoePlanInts));
+    if (any_tq || any_w4a4) {
       const size_t H = static_cast<size_t>(m.hidden), I = static_cast<size_t>(cfg.moe_intermediate_size);
       const size_t nmax = std::max(2 * I, H);
       m.tq_a0 = core::DeviceBuffer<uint16_t>(kPairs * H);
       m.tq_a1 = core::DeviceBuffer<uint16_t>(kPairs * H);
       m.tq_a0d = core::DeviceBuffer<uint16_t>(kPairs * I);
+      if (any_w4a4) {
+        // One quant_act launch per expert GEMM covers all kPairs rows: A4 is the fragment map
+        // (row tiles of 16, 64 words per (tile, K=32 block)), SA the [K/128][kPairs] scales.
+        const size_t tiles = (kPairs + 15) / 16;
+        m.tq_a4_gu = core::DeviceBuffer<uint32_t>(tiles * (H / 32) * 64);
+        m.tq_sa_gu = core::DeviceBuffer<float>((H / 128) * kPairs);
+        m.tq_a4_down = core::DeviceBuffer<uint32_t>(tiles * (I / 32) * 64);
+        m.tq_sa_down = core::DeviceBuffer<float>((I / 128) * kPairs);
+      }
       m.tq_ws = core::DeviceBuffer<float>(static_cast<size_t>(kTqSkgPairs) * 4 * 16 * nmax);
       m.tq_tickets = core::DeviceBuffer<uint32_t>(static_cast<size_t>(kTqSkgPairs) * nmax / 128);
       m.tq_tickets.Zero();
@@ -2055,6 +2087,10 @@ void Qwen4MoeStage::Impl::RunMoeGroupedW4a16(LayerRt& L, int64_t rows, int64_t r
     RunMoeExpertsIqr(L, xr, r, sgl, gate_ld, blkr);
     return;
   }
+  if (L.grouped_w4a4) {
+    RunMoeExpertsW4a4(L, xr, r, sgl, gate_ld, blkr);
+    return;
+  }
   if (L.grouped_tq) {
     RunMoeExpertsTrellis(L, xr, r, sgl, gate_ld, blkr);
     return;
@@ -2454,6 +2490,77 @@ void Qwen4MoeStage::Impl::RunMoeExpertsTrellis(LayerRt& L, const uint16_t* xr, i
                   qwen4moe::GroupedW4a16CombineRows(yp, plan + qwen4moe::kMoePlanPosOfSrc, w4moe_weights.data(),
                                                    w4moe_shared_y.data(), sgl, blkr, r, top_k, H, s, gate_ld),
                   "trellis moe combine");
+  PfMark("moe.combine");
+}
+
+// w4a4: the routed experts of a w4a4 layer, after RunMoeGroupedW4a16's router / shared
+// expert. The input transform is the plain row gather (r4d_moe_w4a4_gather) into the bf16 pair rows,
+// then ONE r4d_w4a4_quant_act launch per expert GEMM over those rows (the kernels read A4/SA, never
+// bf16 -- no per-(tile, split) activation re-quantization); silu_mul's plain bf16 output feeds the
+// down quantizer -- no input rotation. The plan always groups
+// by 16 (the kernel's tile rows). tq_a0 / tq_a0d are the bf16 pair rows (the quantizers' inputs);
+// tq_a4_gu / tq_sa_gu and tq_a4_down / tq_sa_down the once-quantized expert inputs; tq_ws /
+// tq_tickets are the trellis path's buffers (a model is one layout, and the ws / ticket bounds are
+// the same: max_groups * skg * N * 16 floats, max_groups * N / 128 tickets).
+void Qwen4MoeStage::Impl::RunMoeExpertsW4a4(LayerRt& L, const uint16_t* xr, int r, const uint16_t* sgl,
+                                            int64_t gate_ld, uint16_t* blkr) {
+  if (ProfSkip("experts")) return;
+  const hipStream_t s = stream.get();
+  const Qwen4MoeMoeW4a4Pointers& tp = L.moe_refs->w4a4_ptrs;
+  const int top_k = static_cast<int>(cfg.num_experts_per_tok);
+  const int H = static_cast<int>(cfg.hidden_size);
+  const int I = static_cast<int>(cfg.moe_intermediate_size);
+  const int E = static_cast<int>(cfg.num_experts);
+  const int pairs = r * top_k;
+  const bool small = r <= qwen4moe::kMoeRowsMax && pairs <= qwen4moe::kMoePlanDecodePairs;
+  const int group_rows = 16;
+  if (small) {
+    qwen4moe::Check(kCtx, qwen4moe::GroupedMoePlanRows(w4moe_ids.data(), w4moe_plan.data(), r, top_k, s),
+                    "w4a4 plan rows");
+  } else {
+    qwen4moe::Check(kCtx,
+                    qwen4moe::GroupedMoePlanLargeGrouped(w4moe_ids.data(), w4moe_plan.data(), w4moe_counts.data(), r,
+                                                         top_k, E, group_rows, s),
+                    "w4a4 plan large");
+  }
+  const int max_groups = small ? std::min(E, pairs) : std::min(pairs, pairs / group_rows + E);
+  // Per-GEMM skg: gate_up keeps the trellis rule (4 up to kTqSkgPairs pairs, else 1); the down GEMM
+  // drops to 1 once its grid is already wide ((N/128) tiles x groups >= 128 workgroups at full K),
+  // skipping the ws / ticket finish for a K/128-per-split job. The kernel refuses
+  // K % (128 * skg) != 0; under TP the down GEMM's K is the rank-local intermediate size (256 at
+  // TP2), so each GEMM's skg must divide its own K.
+  int skg_gu = pairs <= kTqSkgPairs ? 4 : 1;
+  while (skg_gu > 1 && (H % (128 * skg_gu)) != 0) skg_gu >>= 1;
+  int skg_down = (H / 128) * max_groups >= 128 ? 1 : (pairs <= kTqSkgPairs ? 4 : 1);
+  while (skg_down > 1 && (I % (128 * skg_down)) != 0) skg_down >>= 1;
+  PfMark("moe.plan");
+  const int32_t* plan = w4moe_plan.data();
+  uint16_t* const gu = w4moe_gu.data();
+  uint16_t* const yp = w4moe_yp.data();
+  qwen4moe::Check(kCtx, qwen4moe::r4d_moe_w4a4_gather(xr, plan, tq_a0.data(), pairs, H, s), "w4a4 gather");
+  core::r4d::W4a4QuantAct(tq_a0.data(), tq_a4_gu.data(), tq_sa_gu.data(), pairs, H, pairs, s);
+  PfMark("moe.quant_gu");
+  qwen4moe::Check(kCtx,
+                  qwen4moe::r4d_moe_w4a4_decode(tp.gate_up_wq, tp.gate_up_wsz, tp.gate_up_svh,
+                                                tq_a4_gu.data(), tq_sa_gu.data(), plan, gu, tq_ws.data(),
+                                                tq_tickets.data(), pairs, H, 2 * I, skg_gu, s),
+                  "w4a4 gate_up GEMM");
+  PfMark("moe.gate_up");
+  qwen4moe::Check(kCtx, q4x_moe_silu_mul_bf16(gu, gu + I, tq_a0d.data(), pairs, I, 2 * I, 2 * I, s),
+                  "w4a4 silu_mul");
+  PfMark("moe.silu");
+  core::r4d::W4a4QuantAct(tq_a0d.data(), tq_a4_down.data(), tq_sa_down.data(), pairs, I, pairs, s);
+  PfMark("moe.quant_down");
+  qwen4moe::Check(kCtx,
+                  qwen4moe::r4d_moe_w4a4_decode(tp.down_wq, tp.down_wsz, tp.down_svh, tq_a4_down.data(),
+                                                tq_sa_down.data(), plan, yp, tq_ws.data(), tq_tickets.data(),
+                                                pairs, I, H, skg_down, s),
+                  "w4a4 down GEMM");
+  PfMark("moe.down");
+  qwen4moe::Check(kCtx,
+                  qwen4moe::GroupedW4a16CombineRows(yp, plan + qwen4moe::kMoePlanPosOfSrc, w4moe_weights.data(),
+                                                   w4moe_shared_y.data(), sgl, blkr, r, top_k, H, s, gate_ld),
+                  "w4a4 moe combine");
   PfMark("moe.combine");
 }
 

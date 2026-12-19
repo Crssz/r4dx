@@ -1,6 +1,6 @@
 // r4dx_convert::linear_layouts -- plans and emits the `.{layout}` tensor family
 // (docs/container-format.md "Quantized layout tensors") for one linear weight `W[N,K]`: `bf16`
-// always, plus `w4a16` when the run requested it.
+// always, plus `w4a16` (and `w4a4`, the int4 x int4 iu4-WMMA layout) when the run requested them.
 //
 // Two free functions mirroring ContainerWriter's two phases: PlanLinearLayouts() registers every
 // output tensor's name/shape/byte-size (pure function of N,K -- no data needed, so the whole
@@ -21,6 +21,7 @@
 #include "r4dx_convert/quant_ldlq.hpp"
 #include "r4dx_convert/quant_mxfp8.hpp"
 #include "r4dx_convert/quant_search.hpp"
+#include "r4dx_convert/quant_w4a4.hpp"
 #include "r4dx_convert/tensor_codec.hpp"
 
 namespace r4dx_convert {
@@ -36,6 +37,12 @@ struct LayoutSet {
   // scale tensor (W4a16WszName) and must be listed in __metadata__.quant.w4a16.groups. Ignored
   // when `w4a16` is false.
   int w4a16_group = kW4A16Group;
+  // The w4a4 layout (quant_w4a4.hpp): int4 weights x int4 activations on the
+  // gfx12 iu4 K=32 WMMA, `<base>.w4a4.wq` / `.w4a4.wsz` / `.w4a4.svh`, group FIXED at kW4A4Group (128) -- no
+  // per-tensor group, no name rename. The stored nibble is q ^ 8 (the two's-complement
+  // representation of q - 8, which the iu4 WMMA reads back), wsz dword = f16(scale) | f16(zp-8)<<16. Ignored when `w4a4` is false.
+  bool w4a4 = false;
+  int w4a4_group = kW4A4Group;
   // The w8a16 layout (docs/w8a16.md): symmetric int8, f16 group scale, `<base>.w8a16.wq` / `.ws`.
   // `w8a16_group` is run-wide (--w8a16-group), 64 or 128; ignored when `w8a16` is false.
   bool w8a16 = false;
@@ -106,6 +113,11 @@ inline std::vector<std::string> LinearLayoutTensorNames(const std::string& base,
     n.push_back(base + ".w4a16.wq");
     n.push_back(W4a16WszName(base, layouts.w4a16_group));
   }
+  if (layouts.w4a4) {
+    n.push_back(base + ".w4a4.wq");
+    n.push_back(base + ".w4a4.wsz");
+    n.push_back(base + ".w4a4.svh");
+  }
   if (layouts.w8a16) {
     n.push_back(base + w8a16::kWqSuffix);
     n.push_back(base + w8a16::kWsSuffix);
@@ -134,6 +146,7 @@ inline std::string LayoutSetId(const LayoutSet& ls) {
   auto add = [&](const std::string& t) { s += (s.empty() ? "" : "+") + t; };
   if (ls.bf16) add("bf16");
   if (ls.w4a16) add("w4a16.g" + std::to_string(ls.w4a16_group));
+  if (ls.w4a4) add("w4a4.g" + std::to_string(ls.w4a4_group));
   if (ls.w8a16) add(w8a16::kLayoutIdPrefix + std::to_string(ls.w8a16_group));
   if (ls.mxfp8) add(mxfp8::kLayoutId);
   if (ls.trellis) add("trellis.k" + std::to_string(ls.trellis_bits));
@@ -158,6 +171,12 @@ inline bool ParseLayoutSetId(const std::string& id, LayoutSet* out) {
         ls.w4a16 = true;
         ls.w4a16_group = std::stoi(t.substr(7));
         if (ls.w4a16_group != kW4A16Group && !IsW4A16GroupSupported(ls.w4a16_group)) return false;
+      } else if (t.compare(0, 6, "w4a4.g") == 0 && t.size() > 6 && t.size() <= 10) {
+        for (size_t i = 6; i < t.size(); ++i)
+          if (t[i] < '0' || t[i] > '9') return false;
+        ls.w4a4 = true;
+        ls.w4a4_group = std::stoi(t.substr(6));
+        if (ls.w4a4_group != kW4A4Group) return false;  // w4a4's group is fixed at 128
       } else if (t.compare(0, 7, w8a16::kLayoutIdPrefix) == 0 && t.size() > 7 && t.size() <= 10) {
         for (size_t i = 7; i < t.size(); ++i)
           if (t[i] < '0' || t[i] > '9') return false;
@@ -179,7 +198,7 @@ inline bool ParseLayoutSetId(const std::string& id, LayoutSet* out) {
   // Canonical only: the fixed order, each layout once, no empty token, no leading zeros.
   if (LayoutSetId(ls) != id) return false;
   // Trellis is exclusive (TrellisLayoutSet): "bf16+trellis.k4" is not a set this converter writes.
-  if (ls.trellis && (ls.bf16 || ls.w4a16 || ls.w8a16 || ls.mxfp8)) return false;
+  if (ls.trellis && (ls.bf16 || ls.w4a16 || ls.w4a4 || ls.w8a16 || ls.mxfp8)) return false;
   *out = ls;
   return true;
 }
@@ -194,6 +213,7 @@ inline uint64_t LinearLayoutBytes(int N, int K, const LayoutSet& layouts) {
   uint64_t bytes = 0;
   if (layouts.bf16) bytes += NK * 2;
   if (layouts.w4a16) bytes += NK / 2 + NK / layouts.w4a16_group * 4;
+  if (layouts.w4a4) bytes += NK / 2 + NK / layouts.w4a4_group * 4 + static_cast<uint64_t>(N) * 4;
   if (layouts.w8a16) bytes += NK + NK / layouts.w8a16_group * 2;
   if (layouts.mxfp8) bytes += NK + NK / mxfp8::kGroup;
   if (layouts.trellis) {
@@ -225,6 +245,12 @@ struct QuantOptions {
   // factor lives in r4dx_convert::HessianStore's cache (src/convert/main.cpp's --ldlq), and must
   // outlive the EmitLinearLayouts call. bf16 emission is unaffected.
   const LdlqFactor* ldlq = nullptr;
+  // The w4a4 output rotation (quant_w4a4.hpp's contract): `w4a4_svh` the svh, fp32[N], or null
+  // for 1.0[N]. Non-owning, only read when `layouts.w4a4`, and must outlive the
+  // EmitLinearLayouts call. It feeds FoldW4a4Rotation (the fold runs on
+  // Q' = (1/128) * H_N(diag(1/svh) * W) before the quantizer) and the emitted
+  // `<base>.w4a4.svh`; without it the fold uses svh = 1 and svh is 1.0[N].
+  const float* w4a4_svh = nullptr;
 };
 
 // The trellis layout's shape rules (docs/trellis-kernel.md 2.1, 2.4, 2.5): KB in {3, 4, 5}; K, N and
@@ -235,7 +261,7 @@ inline void CheckTrellisLayout(const std::string& base, int64_t N, int64_t K, co
     throw std::runtime_error("r4dx_convert: trellis linear " + base + " [" + std::to_string(N) +
                              "," + std::to_string(K) + "]: " + why);
   };
-  if (ls.bf16 || ls.w4a16 || ls.w8a16 || ls.mxfp8)
+  if (ls.bf16 || ls.w4a16 || ls.w4a4 || ls.w8a16 || ls.mxfp8)
     fail("a trellis linear is written in the trellis layout only (docs/trellis-kernel.md 3.4; "
          "no w8a16 next to trellis, docs/w8a16.md 5.2)");
   if (ls.trellis_bits != 3 && ls.trellis_bits != 4 && ls.trellis_bits != 5)
@@ -280,6 +306,17 @@ inline void PlanLinearLayouts(ContainerWriter& writer, const std::string& base, 
     // PackW4Nibbles' 64-K block: implied by the line above for any group >= 64, NOT for 32.
     RequireDivisible(K, 64, "K", base.c_str());
   }
+  if (layouts.w4a4) {
+    // w4a4's group is fixed at 128 (quant_w4a4.hpp): N % 128 (the FWHT128 output blocks; implies
+    // N % 16, the WMMA's 16-row tiles / lanes), K % 128 (the group; implies K % 32, the iu4
+    // fragment's K).
+    if (layouts.w4a4_group != kW4A4Group)
+      throw std::runtime_error("r4dx_convert: w4a4 group " + std::to_string(layouts.w4a4_group) +
+                               " for " + base + " is not the fixed w4a4 group (" +
+                               std::to_string(kW4A4Group) + ")");
+    RequireDivisible(N, kW4A4Group, "N", base.c_str());
+    RequireDivisible(K, kW4A4Group, "K", base.c_str());
+  }
   if (layouts.w8a16) {
     // docs/w8a16.md 3.3: N % 16, K % G (implies K % 32 for G in {64, 128}).
     if (!IsW8A16GroupSupported(layouts.w8a16_group))
@@ -301,6 +338,17 @@ inline void PlanLinearLayouts(ContainerWriter& writer, const std::string& base, 
                 static_cast<uint64_t>(N) * K / 2);
     writer.Plan(W4a16WszName(base, g16), {static_cast<int64_t>(N) * K / g16, 4},
                 static_cast<uint64_t>(N) * K / g16 * 4);
+  }
+  if (layouts.w4a4) {
+    // uint32[N*K/8] dwords -- N*K/8 dwords are N*K/2 BYTES (4 bits per weight, like w4a16's wq);
+    // the header's dtype is U8, so the planned shape is the BYTE count, as w4a16's wq.
+    writer.Plan(base + ".w4a4.wq", {static_cast<int64_t>(N) * K / 2},
+                static_cast<uint64_t>(N) * K / 2);
+    writer.Plan(base + ".w4a4.wsz", {static_cast<int64_t>(N) * K / kW4A4Group, 4},
+                static_cast<uint64_t>(N) * K / kW4A4Group * 4);
+    // The w4a4 epilogue's svh: fp32[N] in container row order (the kernel's FWHT128/svh stage
+    // reads it; out_scale stays 1.0 -- the output-side fold carries 1/128).
+    writer.Plan(base + ".w4a4.svh", {static_cast<int64_t>(N), 4}, static_cast<uint64_t>(N) * 4);
   }
   if (layouts.w8a16) {
     const int64_t NK = static_cast<int64_t>(N) * K;
@@ -345,7 +393,7 @@ inline void EmitLinearLayouts(ContainerWriter& writer, const std::string& base,
   // A factor for a different K would read U out of bounds (or, worse, in bounds with the wrong
   // stride). The CLI already checks the manifest's K during planning; this is the backstop for any
   // other caller.
-  if (ldlq != nullptr && layouts.w4a16 && ldlq->K != K) {
+  if (ldlq != nullptr && (layouts.w4a16 || layouts.w4a4) && ldlq->K != K) {
     throw std::runtime_error("EmitLinearLayouts: '" + base + "' has K=" + std::to_string(K) +
                              " but its LDLQ factor was built for K=" + std::to_string(ldlq->K));
   }
@@ -373,6 +421,35 @@ inline void EmitLinearLayouts(ContainerWriter& writer, const std::string& base,
     auto wsz = PackW4A16Scales(scale, zero, N, K, g16);
     writer.WriteTensor(base + ".w4a16.wq", wq.data(), wq.size() * 4);
     writer.WriteTensor(W4a16WszName(base, g16), wsz.data(), wsz.size() * 4);
+  }
+  if (layouts.w4a4) {
+    // Group fixed at 128 (PlanLinearLayouts checked it); the grid is QuantizeInt4Asymmetric's at
+    // that group, the packers quant_w4a4.hpp's (stored nibble = q ^ 8, the iu4 WMMA's two's-complement
+    // read; wsz zoff = zp - 8). The output-side fold runs FIRST: the quantizer rounds
+    // Q' = (1/128) * H_N(diag(1/svh) * W), not W (quant_w4a4.hpp's contract), so every quantizer
+    // path below sees the folded weight.
+    const int g4 = layouts.w4a4_group;
+    std::vector<float> qp;
+    FoldW4a4Rotation(w.data(), N, K, opts.w4a4_svh, qp, nthreads);
+    std::vector<uint8_t> q, zero;
+    std::vector<float> scale;
+    if (ldlq != nullptr)
+      QuantizeInt4AsymmetricLdlq(qp.data(), N, K, g4, *ldlq, nthreads, q, scale, zero);
+    else if (search)
+      QuantizeInt4AsymmetricSearch(qp.data(), N, K, g4, opts.importance, nthreads, q, scale, zero);
+    else
+      QuantizeW4A4(qp.data(), N, K, nthreads, q, scale, zero);
+    auto wq = PackW4A4Nibbles(q, N, K, nthreads);
+    auto wsz = PackW4A4Scales(scale, zero, N, K);
+    writer.WriteTensor(base + ".w4a4.wq", wq.data(), wq.size() * 4);
+    writer.WriteTensor(base + ".w4a4.wsz", wsz.data(), wsz.size() * 4);
+    std::vector<float> svh;
+    if (opts.w4a4_svh != nullptr) {
+      svh.assign(opts.w4a4_svh, opts.w4a4_svh + N);
+    } else {
+      svh.assign(static_cast<size_t>(N), 1.0f);
+    }
+    writer.WriteTensor(base + ".w4a4.svh", svh.data(), svh.size() * 4);
   }
   if (layouts.w8a16) {
     const int g8 = layouts.w8a16_group;

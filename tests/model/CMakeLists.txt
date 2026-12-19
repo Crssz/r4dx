@@ -257,6 +257,15 @@ target_link_libraries(tool_sampled_bench PRIVATE r4dx_model r4dx_convert r4dx_co
 add_executable(test_tf_truncate test_tf_truncate.cpp)
 target_link_libraries(test_tf_truncate PRIVATE r4dx_model r4dx_convert r4dx_core r4d_core)
 add_test(NAME test_tf_truncate COMMAND test_tf_truncate)
+# test_moe_w4a4_decode_emu: pure CPU (no HIP call, no device, no container) -- the w4a4 decode kernel's
+# SOURCE (src/model/qwen4moe/kernels/moe_trellis_decode_w4a4.hip) compiled as plain C++ (R4DX_W4A4_EMU,
+# moe_w4a4_host_emu.h: one OS thread per GPU thread, a software iu4 K=32 WMMA in the contract's fragment
+# map) against the contract's exact fp64 reference and the fp32 epilogue mirror, bit for bit; the M = 1
+# and M = 16 row-batching cases, a two-group batch and the skg > 1 ticket path. The include dir is the
+# whole coupling: the shim header lives here, the kernel source is included by relative path.
+add_executable(test_moe_w4a4_decode_emu test_moe_w4a4_decode_emu.cpp)
+target_include_directories(test_moe_w4a4_decode_emu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_moe_w4a4_decode_emu COMMAND test_moe_w4a4_decode_emu)
 add_executable(tool_teacher_forced_logprobs tool_teacher_forced_logprobs.cpp)
 target_link_libraries(tool_teacher_forced_logprobs PRIVATE r4dx_model r4dx_convert r4dx_core r4d_core)
 

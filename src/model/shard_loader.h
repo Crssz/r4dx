@@ -178,6 +178,25 @@ class ShardLoader {
                                      shape(tp::Part::kW4a16Wsz, w4a16_.KernelGroup(base)), rule,
                                      rows, cols);
         break;
+      case Layout::kW4a4: {
+        // w4a4: wq slices exactly as w4a16's (tile-major nibbles, whole tiles / K blocks; the
+        // 32-K fragment blocks are contiguous within a tile at 64-K granularity too), wsz as
+        // w4a16's wsz at the fixed group 128 ((t,g,r) dwords), svh is an fp32[N] row vector:
+        // cut by the rank's rows on a row split, replicated otherwise (a column split needs
+        // every output row's svh; the FWHT epilogue is over the full N there).
+        q.w4a4_wq = Part<uint32_t>(base + ".w4a4.wq", shape(tp::Part::kW4Wq, 0), rule, rows, cols);
+        q.w4a4_wsz =
+            Part<uint32_t>(base + ".w4a4.wsz", shape(tp::Part::kW4a16Wsz, 128), rule, rows, cols);
+        tp::PartShape svh_shape;
+        svh_shape.part = tp::Part::kElem;
+        svh_shape.N = N;
+        svh_shape.row_bytes = 4;
+        q.w4a4_svh = rule.split == tp::Split::kRows
+                         ? Part<float>(base + ".w4a4.svh", svh_shape, rule, rows, cols)
+                         : Upload<float>(base + ".w4a4.svh",
+                                         {tp::ByteRun{0, Span(base + ".w4a4.svh")}}, false);
+        break;
+      }
       case Layout::kTrellis:
         TrellisSlice(q, base, rule, rows, cols, N, K);
         break;

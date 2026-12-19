@@ -116,6 +116,13 @@ Bytes LinearBytes(const SafetensorsReader& r, const LinearLoadMeta& meta, const 
     b.device = static_cast<int64_t>(nk + nk / static_cast<uint64_t>(meta.w8a16->group) * 2);
     return b;
   }
+  if (t.layout == Layout::kW4a4) {
+    // w4a4: .w4a4.wq uint32[N*K/8] + .w4a4.wsz uint32[N*K/128] + .w4a4.svh fp32[N]; no
+    // tickets (the GEMM's tickets are the linear's own arena scratch, ApplyLinear's w4a4 case).
+    b.device = static_cast<int64_t>(SpanOf(r, base + ".w4a4.wq") + SpanOf(r, base + ".w4a4.wsz") +
+                                    SpanOf(r, base + ".w4a4.svh"));
+    return b;
+  }
   const TrellisLinearSpec& ts = TrellisFor(meta, base);
   CheckTrellisShape(r, base, ts, N, K, meta.path);
   b.device = static_cast<int64_t>(SpanOf(r, base + ".trellis.w") + 2 * SpanOf(r, base + ".trellis.suh") +
@@ -414,7 +421,8 @@ Qwen4MoeContainerInfo Qwen4MoeContainer::Inspect(const std::string& path, std::o
                        reader.Has("layers.0.moe.experts.0.gate_up.w8a16.wq");
   info.body_layout = body ? *body : (info.has_trellis ? Layout::kTrellis : (auto_w8 ? Layout::kW8a16 : Layout::kBf16));
   info.head_layout = head ? (*head == Layout::kTrellis ? Layout::kW4a16 : *head)
-                          : (reader.Has("lm_head.w4a16.wq")   ? Layout::kW4a16
+                          : (reader.Has("lm_head.w4a4.wq")    ? Layout::kW4a4
+                            : reader.Has("lm_head.w4a16.wq")   ? Layout::kW4a16
                              : reader.Has("lm_head.w8a16.wq") ? Layout::kW8a16  // --lm-head w8a16 (trellis45)
                              : reader.Has("lm_head.mxfp8.wq") ? Layout::kMxfp8  // docs/qwen4moe-fp8.md
                                                               : Layout::kBf16);
@@ -927,6 +935,50 @@ void LoadExpertClass(const SafetensorsReader& r, const LinearLoadMeta& meta, Lay
       R4DX_HIP_CHECK(hipMemcpy(st.mx_ws_ptrs.data(), hs.data(), hs.size() * 8, hipMemcpyHostToDevice));
       break;
     }
+    case Layout::kW4a4: {
+      // w4a4: .w4a4.wq uint32[N*K/8] (the iu4 fragment-map nibbles) and .w4a4.wsz
+      // uint32[N*K/128] (group-128 f16 scale | f16(zp-8) << 16), all E experts back to back; the
+      // per-expert QuantLinear views are what the decode kernel's wq / wsz arguments take.
+      const size_t wq_per = nk / 8;
+      const size_t wsz_per = nk / 128;
+      st.w4a4_wq = core::DeviceBuffer<uint32_t>(static_cast<size_t>(E) * wq_per);
+      st.w4a4_wsz = core::DeviceBuffer<uint32_t>(static_cast<size_t>(E) * wsz_per);
+      st.w4a4_svh = core::DeviceBuffer<float>(static_cast<size_t>(E) * static_cast<size_t>(N));
+      for (int64_t e = 0; e < E; ++e) {
+        tier_of(e);
+        const std::string base = base_of(e);
+        const uint64_t wq_bytes = r.Meta(base + ".w4a4.wq").end - r.Meta(base + ".w4a4.wq").begin;
+        if (wq_bytes != wq_per * 4) {
+          throw std::runtime_error(kWho + "'" + base + ".w4a4.wq' is " + std::to_string(wq_bytes) +
+                                   " bytes, expected " + std::to_string(wq_per * 4) + "'");
+        }
+        const uint64_t wsz_bytes = r.Meta(base + ".w4a4.wsz").end - r.Meta(base + ".w4a4.wsz").begin;
+        if (wsz_bytes != wsz_per * 4) {
+          throw std::runtime_error(kWho + "'" + base + ".w4a4.wsz' is " + std::to_string(wsz_bytes) +
+                                   " bytes, expected " + std::to_string(wsz_per * 4) + "'");
+        }
+        const uint64_t svh_bytes = r.Meta(base + ".w4a4.svh").end - r.Meta(base + ".w4a4.svh").begin;
+        if (svh_bytes != static_cast<uint64_t>(N) * 4) {
+          throw std::runtime_error(kWho + "'" + base + ".w4a4.svh' is " + std::to_string(svh_bytes) +
+                                   " bytes, expected " + std::to_string(static_cast<uint64_t>(N) * 4) + "'");
+        }
+        uint32_t* dq = st.w4a4_wq.data() + static_cast<size_t>(e) * wq_per;
+        uint32_t* ds = st.w4a4_wsz.data() + static_cast<size_t>(e) * wsz_per;
+        float* dv = st.w4a4_svh.data() + static_cast<size_t>(e) * static_cast<size_t>(N);
+        CopyToDevice(dq, r.Data(base + ".w4a4.wq"), wq_per * 4);
+        CopyToDevice(ds, r.Data(base + ".w4a4.wsz"), wsz_per * 4);
+        CopyToDevice(dv, r.Data(base + ".w4a4.svh"), static_cast<size_t>(N) * 4);
+        QuantLinear q;
+        q.layout = Layout::kW4a4;
+        q.N = N;
+        q.K = K;
+        q.w4a4_wq = core::DeviceBuffer<uint32_t>::View(dq, wq_per);
+        q.w4a4_wsz = core::DeviceBuffer<uint32_t>::View(ds, wsz_per);
+        q.w4a4_svh = core::DeviceBuffer<float>::View(dv, static_cast<size_t>(N));
+        experts[static_cast<size_t>(e)].*member = std::move(q);
+      }
+      break;
+    }
     case Layout::kTrellis: {
       const TrellisLinearSpec& ts0 = TrellisFor(meta, base_of(0));
       const size_t parts = static_cast<size_t>(ts0.Parts());
@@ -1294,6 +1346,9 @@ void Qwen4MoeContainer::ForEachBuffer(Fn&& fn) const {
     fn(q.bf16_w);
     fn(q.wq);
     fn(q.w4a16_wsz);
+    fn(q.w4a4_wq);
+    fn(q.w4a4_wsz);
+    fn(q.w4a4_svh);
     fn(q.trellis_w);
     fn(q.trellis_suh);
     fn(q.trellis_svh);
@@ -1315,6 +1370,9 @@ void Qwen4MoeContainer::ForEachBuffer(Fn&& fn) const {
     fn(s.bf16_w);
     fn(s.wq);
     fn(s.wsz);
+    fn(s.w4a4_wq);
+    fn(s.w4a4_wsz);
+    fn(s.w4a4_svh);
     fn(s.trellis_w);
     fn(s.trellis_suh);
     fn(s.trellis_svh);

@@ -217,6 +217,51 @@ void LoadExpertClassSharded(const SafetensorsReader& r, const LinearLoadMeta& me
       }
       break;
     }
+    case Layout::kW4a4: {
+      // w4a4 experts: wq / wsz slice with the same plans as w4a16's (tile-major nibbles and
+      // (t,g,r) scale dwords at group 128); svh is fp32[N] per expert, cut by the rank's rows
+      // on a row split (gate_up: [gate slice; up slice] in RankRows order, matching the local
+      // [2*I] layout the grouped kernel + silu_mul expect) and replicated on a column split
+      // (down: full N on every rank, partial sums all-reduced by the stage).
+      const std::vector<tp::ByteRun> pq = plan_of(shape(tp::Part::kW4Wq, 0)),
+                                     pz = plan_of(shape(tp::Part::kW4a16Wsz, 128));
+      tp::PartShape svh_shape;
+      svh_shape.part = tp::Part::kElem;
+      svh_shape.N = N;
+      svh_shape.row_bytes = 4;
+      const std::vector<tp::ByteRun> pv =
+          rule.split == tp::Split::kRows ? tp::PlanRows(svh_shape, rows)
+                                         : std::vector<tp::ByteRun>{tp::ByteRun{0, static_cast<uint64_t>(N) * 4}};
+      const size_t perq = RunsBytes(pq), perz = RunsBytes(pz), perv = RunsBytes(pv);
+      std::vector<uint8_t> hq(static_cast<size_t>(E) * perq), hz(static_cast<size_t>(E) * perz),
+          hv(static_cast<size_t>(E) * perv);
+      for (int64_t e = 0; e < E; ++e) {
+        const std::string base = ExpertBase(prefix, e, cls);
+        GatherInto(r, base + ".w4a4.wq", pq, hq.data() + static_cast<size_t>(e) * perq);
+        GatherInto(r, base + ".w4a4.wsz", pz, hz.data() + static_cast<size_t>(e) * perz);
+        GatherInto(r, base + ".w4a4.svh", pv, hv.data() + static_cast<size_t>(e) * perv);
+      }
+      st.w4a4_wq = core::DeviceBuffer<uint32_t>(hq.size() / 4);
+      st.w4a4_wsz = core::DeviceBuffer<uint32_t>(hz.size() / 4);
+      st.w4a4_svh = core::DeviceBuffer<float>(hv.size() / 4);
+      CopyToDevice(st.w4a4_wq.data(), hq.data(), hq.size());
+      CopyToDevice(st.w4a4_wsz.data(), hz.data(), hz.size());
+      CopyToDevice(st.w4a4_svh.data(), hv.data(), hv.size());
+      for (int64_t e = 0; e < E; ++e) {
+        QuantLinear q;
+        q.layout = Layout::kW4a4;
+        q.N = rn;
+        q.K = rk;
+        q.w4a4_wq = core::DeviceBuffer<uint32_t>::View(st.w4a4_wq.data() + static_cast<size_t>(e) * (perq / 4),
+                                                       perq / 4);
+        q.w4a4_wsz = core::DeviceBuffer<uint32_t>::View(st.w4a4_wsz.data() + static_cast<size_t>(e) * (perz / 4),
+                                                        perz / 4);
+        q.w4a4_svh = core::DeviceBuffer<float>::View(st.w4a4_svh.data() + static_cast<size_t>(e) * (perv / 4),
+                                                     perv / 4);
+        experts[static_cast<size_t>(e)].*member = std::move(q);
+      }
+      break;
+    }
     case Layout::kW8a16: {
       if (!meta.w8a16) {
         throw std::runtime_error(kWho + prefix + "class " + cls + ": w8a16 experts without __metadata__.quant.w8a16");

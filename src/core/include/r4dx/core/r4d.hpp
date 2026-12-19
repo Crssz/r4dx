@@ -440,6 +440,64 @@ inline size_t GemmTrellisM256WsBytes(int M, int N, int SKG) {
   return r4d_gemm_trellis_nt_m256_ws_bytes(M, N, SKG);
 }
 
+// ---- w4a4 (r4d.h "w4a4: int4 weights x int4 activations") -------------------------------
+// The activation producer: bf16 [M][K] -> A4 (the GEMM's fragment-map nibbles, q + 8) + SA fp32
+// [K/128][sa_stride] (s = amax / 8 per (row, 128 k), 1 for an all-zero block). sa_stride is the SA row
+// stride -- the launch's M when a chunk is padded to the kernel's 128 / 256 rows.
+inline void W4a4QuantAct(const void* x, void* a4, void* sa, int M, int K, int sa_stride, hipStream_t stream) {
+  r4d_w4a4_quant_act(reinterpret_cast<int64_t>(x), reinterpret_cast<int64_t>(a4),
+                     reinterpret_cast<int64_t>(sa), M, K, sa_stride, reinterpret_cast<int64_t>(stream));
+}
+// The w4a4 prefill GEMM: M = 128 or 256 rows in ONE launch (a4_1 / sa_1 null for a one-part linear,
+// then n_split = N). ws (GemmW4a4NtM256WsBytes) and the linear's own zeroed tickets are always required.
+inline void GemmW4a4NtM256(const void* a4_0, const void* sa_0, const void* a4_1, const void* sa_1, int n_split,
+                           const void* wq, const void* wsz, const void* svh, void* c, void* ws, void* tickets,
+                           int M, int K, int N, int skw, int skg, float out_scale, hipStream_t stream) {
+  r4d_gemm_w4a4_nt_m256(reinterpret_cast<int64_t>(a4_0), reinterpret_cast<int64_t>(sa_0),
+                        reinterpret_cast<int64_t>(a4_1), reinterpret_cast<int64_t>(sa_1), n_split,
+                        reinterpret_cast<int64_t>(wq), reinterpret_cast<int64_t>(wsz),
+                        reinterpret_cast<int64_t>(svh), reinterpret_cast<int64_t>(c),
+                        reinterpret_cast<int64_t>(ws), reinterpret_cast<int64_t>(tickets), M, K, N, skw,
+                        skg, out_scale, reinterpret_cast<int64_t>(stream));
+}
+// nullptr when the launch is legal, else the message naming the first rule it breaks.
+inline const char* GemmW4a4NtM256Check(int M, int K, int N, int n_split, int skw, int skg) {
+  return r4d_gemm_w4a4_nt_m256_check(M, K, N, n_split, skw, skg);
+}
+// SKG * M * N fp32.
+inline size_t GemmW4a4NtM256WsBytes(int M, int N, int SKG) { return r4d_gemm_w4a4_nt_m256_ws_bytes(M, N, SKG); }
+// The dense small-M w4a4 decode GEMM (r4d.h "w4a4: dense small-M decode GEMM"): the w4a4 linear for
+// M < 128 rows in ONE launch -- the decode-side companion of GemmW4a4NtM256, same weights
+// (.w4a4.wq / .w4a4.wsz), same svh (fp32 [N]), same epilogue (FWHT-128, svh, out_scale 1.0, one bf16
+// rounding). The activation arrives pre-quantized: a4 / sa are one W4a4QuantAct launch over the M
+// rows (fragment-map nibbles + fp32 [K/128][sa_stride] scales, sa_stride >= M; only rows < M are
+// read), c bf16 [M][N]. The K splits picked inside from the shape meet in ws (fp32,
+// GemmW4a4DecodeWsBytes) through the linear's own zeroed tickets (u32, GemmW4a4DecodeTicketsBytes;
+// a launch that completes leaves them zero again). M <= 0 launches nothing; anything else illegal
+// throws.
+inline void GemmW4a4Decode(const void* wq, const void* wsz, const void* svh, const void* a4,
+                           const void* sa, void* c, void* ws, void* tickets, int M, int K, int N,
+                           int sa_stride, hipStream_t stream) {
+  r4d_gemm_w4a4_decode(reinterpret_cast<int64_t>(wq), reinterpret_cast<int64_t>(wsz),
+                       reinterpret_cast<int64_t>(svh), reinterpret_cast<int64_t>(a4),
+                       reinterpret_cast<int64_t>(sa), reinterpret_cast<int64_t>(c),
+                       reinterpret_cast<int64_t>(ws), reinterpret_cast<int64_t>(tickets), M, K, N,
+                       sa_stride, reinterpret_cast<int64_t>(stream));
+}
+// S x R x (N/128) x 16 x 128 fp32 (S the entry's split pick for this shape, R = ceil(M/16)).
+inline size_t GemmW4a4DecodeWsBytes(int M, int K, int N) {
+  return r4d_gemm_w4a4_decode_ws_bytes(M, K, N);
+}
+// R x (N/128) u32, one linear's tickets.
+inline size_t GemmW4a4DecodeTicketsBytes(int M, int N) {
+  return r4d_gemm_w4a4_decode_tickets_bytes(M, N);
+}
+// nullptr when the launch is legal, else the message naming the first rule it breaks (valid until
+// this thread's next call).
+inline const char* GemmW4a4DecodeCheck(int M, int K, int N) {
+  return r4d_gemm_w4a4_decode_check(M, K, N);
+}
+
 // The int8 x int8 trellis prefill GEMM (r4d.h "int8 x int8 trellis prefill GEMM", R4DX_PREFILL_INT8,
 // docs/int8-prefill.md "Production path"). TrellisI8WscaleCount floats are the weight-scale table of one trellis
 // linear ([K / 128][N] fp32), built once from its words; TrellisI8QuantAct quantizes a transformed activation

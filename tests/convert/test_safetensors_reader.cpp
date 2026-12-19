@@ -14,6 +14,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "r4dx_convert/safetensors_reader.hpp"
 
@@ -73,7 +76,12 @@ void CaseThrows(const fs::path& path, const std::string& label, const std::strin
 }  // namespace
 
 int main() {
-  const fs::path root = fs::temp_directory_path() / ("r4dx_safetensors_reader_" + std::to_string(::GetCurrentProcessId()));
+#ifdef _WIN32
+  const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+  const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+  const fs::path root = fs::temp_directory_path() / ("r4dx_safetensors_reader_" + std::to_string(pid));
   { std::error_code ec; fs::remove_all(root, ec); }
   fs::create_directories(root);
   const fs::path p = root / "t.safetensors";

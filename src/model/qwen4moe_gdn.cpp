@@ -204,8 +204,19 @@ void Qwen4MoeGdn::Forward(hipStream_t s, core::Arena& arena, GdnStateManager& st
   ScopedW4a16WideRows wide(call.is_prefill && T > 64 && !Legacy() ? 1024 : 0);
   // ---- projections ------------------------------------------------------------------------------------------------
   // decode: [qkv | z] and [a | b] as one GEMV each, at the split-K the separate launches pick (bit-identical)
+  // Task 3: qkv + z share one activation quant when both take the w4a4 decode path (same x, one
+  // quant_act + two GEMMs via ApplyLinearW4a4Pair, which falls back to the two separate projections
+  // itself when the pair is not a w4a4 decode pair). Either way both projections are done here, so
+  // the later separate z projection is skipped.
   const bool fuse_qkvz = T == 1 && !call.is_prefill && qkvz_.N > 0;
   const bool fuse_ab = T == 1 && !call.is_prefill && ab_w_.size() > 0;
+  // R4DX_Q4_W4A4_PAIR=0 keeps the two separate in_proj projections (in-session A/B escape hatch).
+  static const bool pair_off = [] {
+    const char* e = std::getenv("R4DX_Q4_W4A4_PAIR");
+    return e != nullptr && e[0] == '0';
+  }();
+  const bool pair_qkvz = !pair_off && !fuse_qkvz && T >= 1 && T < 128;
+  uint16_t* z_pair = pair_qkvz ? arena.Alloc<uint16_t>(static_cast<size_t>(T * value_dim_)) : nullptr;
   uint16_t* mixed_qkv = arena.Alloc<uint16_t>(static_cast<size_t>(T * (conv_dim_ + (fuse_qkvz ? value_dim_ : 0))));
   if (fuse_qkvz && qkvz_.layout == Layout::kW8a16) {
     const LinearTuning tq = PickTuning(Layout::kW8a16, conv_dim_, hidden_, 1, qkvz_.w8a16_group);
@@ -220,6 +231,8 @@ void Qwen4MoeGdn::Forward(hipStream_t s, core::Arena& arena, GdnStateManager& st
                        reinterpret_cast<int64_t>(qkvz_.mx_ws.data()), reinterpret_cast<int64_t>(mixed_qkv), 1,
                        static_cast<int>(hidden_), static_cast<int>(qkvz_.N), tq.WV, tq.SK, tq.MB, tq.NPW, tq.NT,
                        reinterpret_cast<int64_t>(s));
+  } else if (pair_qkvz) {
+    ApplyLinearW4a4Pair(s, arena, *w_.in_proj_qkv, *w_.in_proj_z, x, mixed_qkv, z_pair, T);
   } else {
     qwen4moe::ApplyBf16Linear(s, arena, *w_.in_proj_qkv, x, mixed_qkv, T);
   }
@@ -243,8 +256,10 @@ void Qwen4MoeGdn::Forward(hipStream_t s, core::Arena& arena, GdnStateManager& st
                              Hi, 4, 4, 1, s);
   }
   if (call.mark != nullptr) (*call.mark)("gdn.ab");
-  uint16_t* z_buf = fuse_qkvz ? mixed_qkv + conv_dim_ : arena.Alloc<uint16_t>(static_cast<size_t>(T * value_dim_));
-  if (!fuse_qkvz) qwen4moe::ApplyBf16Linear(s, arena, *w_.in_proj_z, x, z_buf, T);
+  uint16_t* z_buf =
+      fuse_qkvz ? mixed_qkv + conv_dim_
+                : (pair_qkvz ? z_pair : arena.Alloc<uint16_t>(static_cast<size_t>(T * value_dim_)));
+  if (!fuse_qkvz && !pair_qkvz) qwen4moe::ApplyBf16Linear(s, arena, *w_.in_proj_z, x, z_buf, T);
 
   if (call.mark != nullptr) (*call.mark)("gdn.z");
   // ---- the GDN core -----------------------------------------------------------------------------------------------

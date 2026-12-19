@@ -1,8 +1,8 @@
 # third_party/CMakeLists.txt
 #
-# r4d_core: a static library built from the 19 HIP translation units of the vendored libr4d
-# (third_party/libr4d: attention, GDN, the bf16 / w4a16 / trellis GEMMs, the DFlash conv, the kernel
-# registry).
+# r4d_core: a static library built from the 20 HIP translation units of the vendored libr4d
+# (third_party/libr4d: attention, GDN, the bf16 / w4a16 / trellis / w4a4 GEMMs, the DFlash conv, the
+# kernel registry).
 #
 # CMake's HIP language support fights clang-cl on this toolchain, so each unit is compiled by
 # driving hipcc.exe directly through add_custom_command, and the resulting .obj files are handed to
@@ -34,7 +34,7 @@ if(EXISTS "${R4D_DEVICE_LIB_PATH}")
   list(APPEND R4D_BASE_FLAGS --rocm-device-lib-path=${R4D_DEVICE_LIB_PATH})
 endif()
 
-# unit -> extra per-unit flags, for the 19 units r4dx links (the two `_wq` units are R4DX_FAKEQ_W's,
+# unit -> extra per-unit flags, for the 20 units r4dx links (the two `_wq` units are R4DX_FAKEQ_W's,
 # docs/int8-prefill.md: the trellis GEMMs with the decoded weights rounded to int8, a unit of their own so
 # the shipped trellis units compile exactly as before; r4d_gemm_trellis_nt_i8 is R4DX_PREFILL_INT8's int8 x int8
 # GEMM, a unit of its own for the same reason; r4d_gdn_chunk_scan_stable_* is the span-safe GDN chunk scan, the
@@ -55,6 +55,7 @@ set(R4D_UNITS
   r4d_gdn_gated_rmsnorm_h128_bf16
   r4d_gemm_bf16_nt_m64
   r4d_gemm_w4a16_nt_m64
+  r4d_gemm_w4a4_nt_m256
   r4d_gemm_trellis_nt_m64
   r4d_gemm_trellis_nt_m256
   r4d_gemm_trellis_nt_m64_wq

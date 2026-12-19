@@ -195,6 +195,17 @@ void ApplyLinear(hipStream_t stream, core::Arena& arena, const QuantLinear& w, c
                   uint16_t* y, int64_t M, const PreQuantizedActivation* pre = nullptr,
                   bool temporal_weight_loads = false);
 
+// Two w4a4 linears sharing one input (the GDN in_proj_qkv + in_proj_z decode pair): one activation
+// quant (r4d_w4a4_quant_act over the M rows), then one decode GEMM per linear over the shared
+// A4/SA fragments. Bit-identical to two ApplyLinear calls (same quantizer, same per-linear GEMM
+// and epilogue) with one quant_act launch instead of two. Takes the fused path only when both
+// linears are loaded w4a4 weights with the same K and 1 <= M < 128 (the decode GEMM's range);
+// otherwise (prefill chunks, other layouts) it IS two ApplyLinear calls, so every caller can use
+// it unconditionally. y0 / y1 are the linears' bf16 [M, N0] / [M, N1] outputs.
+void ApplyLinearW4a4Pair(hipStream_t stream, core::Arena& arena, const QuantLinear& w0,
+                         const QuantLinear& w1, const uint16_t* x, uint16_t* y0, uint16_t* y1,
+                         int64_t M);
+
 // ---- the M = 256 trellis GEMM (docs/trellis-m256.md; R4DX_PREFILL_CHUNK=256) ----------------------
 // Rows of the wide launch: a 256-row call to ApplyLinear may run ONE launch of libr4d's
 // r4d_gemm_trellis_nt_m256 instead of four 64-row ones, with the same bytes (the kernel reproduces,

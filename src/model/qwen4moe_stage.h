@@ -89,6 +89,17 @@ struct Qwen4MoeMoeW4a16Pointers {
   int down_group = 0;
 };
 
+// w4a4: the expert class's contiguous buffers (r4d_moe_w4a4_decode's wq / wsz / svh;
+// svh is [E*N] fp32, the epilogue's svh per expert in container row order).
+struct Qwen4MoeMoeW4a4Pointers {
+  const uint32_t* gate_up_wq = nullptr;
+  const uint32_t* gate_up_wsz = nullptr;
+  const float* gate_up_svh = nullptr;
+  const uint32_t* down_wq = nullptr;
+  const uint32_t* down_wsz = nullptr;
+  const float* down_svh = nullptr;
+};
+
 // docs/qwen4moe-fp8.md: the [E] device pointer tables of an MXFP8 expert class (mxfp8_gemm.h's grouped MoE kernels).
 struct Qwen4MoeMoeMxfp8Pointers {
   const uint64_t* gate_up_wq = nullptr;
@@ -126,6 +137,7 @@ struct Qwen4MoeMoeRefs {
   std::vector<const QuantLinear*> expert_gate_up;     // [experts]: [2 * inter, hidden]
   std::vector<const QuantLinear*> expert_down;        // [experts]: [hidden, inter]
   Qwen4MoeMoeTrellisPointers trellis_ptrs;
+  Qwen4MoeMoeW4a4Pointers w4a4_ptrs;
   Qwen4MoeMoeW4a16Pointers w4a16_ptrs;
   Qwen4MoeMoeMxfp8Pointers mxfp8_ptrs;
   Qwen4MoeMoeW8a16Pointers w8a16_ptrs;

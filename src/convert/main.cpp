@@ -3,7 +3,7 @@
 // project. Usage:
 //
 //   r4dx-convert --input <HF checkpoint dir> --output <container path>
-//                [--layouts w4a16|w8a16] [--lm-head 4bit+bf16|w8a16|bf16] [--w8a16-group 64|128]
+//                [--layouts w4a16|w4a4|w8a16] [--lm-head 4bit+bf16|w8a16|bf16] [--w8a16-group 64|128]
 //                (w8a16, docs/w8a16.md: symmetric int8, f16 group scale, RTN only; an all-w8a16 run is
 //                 `--layouts w8a16 --no-bf16`, its head defaults to w8a16 unless --lm-head says otherwise;
 //                 refuses --quant search/--imatrix/--ldlq/--trellis-from/--reuse-tensors-from)
@@ -273,6 +273,7 @@
 #include "r4dx_convert/keep_bf16.hpp"
 #include "r4dx_convert/kv_calib.hpp"
 #include "r4dx_convert/linear_layouts.hpp"
+#include "r4dx_convert/w4a4_rotate.hpp"
 #include "r4dx_convert/npz_reader.hpp"
 #include "r4dx_convert/quant_ldlq.hpp"
 #include "r4dx_convert/reuse_guard.hpp"
@@ -353,8 +354,13 @@ void ValidateKernelRuleGroups(const r4dx_convert::W4a16GroupRules& rules) {
 //
 // `w8a16_group` > 0 adds the `quant.w8a16` block (docs/w8a16.md 3.1; only when some linear is w8a16, so
 // every other container's header is unchanged).
+//
+// `w4a4_block` adds the `quant.w4a4` block (only when some linear is ACTUALLY
+// w4a4, same rule). The stored nibble is q ^ 8 -- the two's-complement representation of
+// q - 8, which the iu4 WMMA reads back.
 nlohmann::json BuildQuantMetadata(const nlohmann::json& w4a16_groups = nlohmann::json::object(),
-                                  int w8a16_group = 0, bool mxfp8_block = false) {
+                                  int w8a16_group = 0, bool mxfp8_block = false,
+                                  bool w4a4_block = false) {
   nlohmann::json q = {
       {"w4a16",
        {{"group", r4dx_convert::kW4A16Group},
@@ -363,6 +369,12 @@ nlohmann::json BuildQuantMetadata(const nlohmann::json& w4a16_groups = nlohmann:
         {"fragment_permutation", "wmma16x16x16_lane16_koff_0_8_1_9_2_10_3_11"}}},
   };
   if (!w4a16_groups.empty()) q["w4a16"]["groups"] = w4a16_groups;
+  if (w4a4_block) {
+    q["w4a4"] = {{"group", r4dx_convert::kW4A4Group},
+                 {"zero_mode", "free_0_15"},
+                 {"nibble_encoding", "twos_complement_q_minus_8"},
+                 {"fragment_permutation", "wmma_iu4_16x16x32_lane16_k32_reg_k3_nibble_k20"}};
+  }
   if (w8a16_group > 0) {
     namespace w8 = r4dx_convert::w8a16;
     q[w8::kMetaBlockKey] = {{"version", w8::kMetaVersion},
@@ -383,7 +395,7 @@ nlohmann::json BuildQuantMetadata(const nlohmann::json& w4a16_groups = nlohmann:
   return q;
 }
 
-// Parses a comma/plus-separated list of layout tokens ("w4a16", "bf16", "4bit" meaning the
+// Parses a comma/plus-separated list of layout tokens ("w4a16", "w4a4", "bf16", "4bit" meaning the
 // quantized layout (w4a16), and "none"/"" meaning bf16 only). The retired "mxfp4" / "w4a8" tokens
 // and any unknown token are a hard error -- silently ignoring a typo'd --layouts value would produce a container missing a
 // layout the caller thinks it asked for.
@@ -403,14 +415,15 @@ LayoutSet ParseLayoutList(const std::string& spec, bool bf16_default_on) {
   if (!cur.empty()) tokens.push_back(cur);
   for (auto& t : tokens) {
     if (t == "w4a16") ls.w4a16 = true;
+    else if (t == "w4a4") ls.w4a4 = true;
     else if (t == "w8a16") ls.w8a16 = true;
     else if (t == "mxfp8") ls.mxfp8 = true;  // inkling2_loop only (RunConvert refuses it elsewhere)
     else if (t == "bf16") ls.bf16 = true;
     else if (t == "4bit") { ls.w4a16 = true; }
     else if (t == "none" || t.empty()) { /* no-op */ }
     else if (t == "mxfp4" || t == "w4a8")
-      throw std::runtime_error("layout token '" + t + "' was retired (supported: w4a16, w8a16, bf16, "
-                               "trellis via --trellis-from)");
+      throw std::runtime_error("layout token '" + t + "' was retired (supported: w4a16, w4a4, w8a16, "
+                               "bf16, trellis via --trellis-from)");
     else throw std::runtime_error("unknown layout token: " + t);
   }
   return ls;
@@ -529,6 +542,11 @@ struct AppArgs {
 
   // --ngram-sidecar (qwen4_moe only, required there): the n-gram table's sidecar file.
   std::string ngram_sidecar;
+  // --w4a4-rotate-from: a trellis oracle (directory or its weights_override.json) whose per-linear
+  // svh feeds the w4a4 output-rotation fold and the emitted .w4a4.svh (svh only; suh has no role
+  // with a plain activation producer). Empty = no rotation
+  // source (the fold still carries H_N and 1/128; svh is 1.0[N]).
+  std::string w4a4_rotate_from;
   // --gguf-source (qwen4_moe only): a llama.cpp `qwen4exp` GGUF that supplies every text / lm_head / mtp tensor
   // (qwen4moe_gguf_source.hpp); --input still names the HF directory (config.json, index, model.visual.* shards).
   std::string gguf_source;
@@ -662,6 +680,7 @@ AppArgs ParseArgs(int argc, char** argv) {
     else if (arg == "--record-reuse-guard") a.record_reuse_guard = true;
     else if (arg == "--trellis-from") a.trellis.from = next(i);
     else if (arg == "--ngram-sidecar") a.ngram_sidecar = next(i);
+    else if (arg == "--w4a4-rotate-from") a.w4a4_rotate_from = next(i);
     else if (arg == "--gguf-source") a.gguf_source = next(i);
     else if (arg == "--plan-only") a.plan_only = true;
     else if (arg == "--trellis-manifest-sha256") {
@@ -874,13 +893,15 @@ class ImatrixSource {
 };
 
 // LDLQ and --quant search/--imatrix drive the 4-bit grid only: a w8a16 linear is always plain RTN
-// (docs/w8a16.md 5.1, 5.3), so it does NOT count here.
-bool HasQuantizedLayout(const LayoutSet& ls) { return ls.w4a16; }
+// (docs/w8a16.md 5.1, 5.3), so it does NOT count here. w4a4 is a 4-bit grid (group 128, divides
+// the LDLQ block), so it counts.
+bool HasQuantizedLayout(const LayoutSet& ls) { return ls.w4a16 || ls.w4a4; }
 
 // The w8a16 flag interplay (docs/w8a16.md 5.1, 6.3 row 6). `any_w8a16` = some layout set of this run
-// (body or head) carries w8a16, `any_w4a16` likewise for w4a16. Everything that would otherwise be
-// silently ignored for a w8a16 linear is refused, so a log never claims a container that is not.
-void CheckW8a16Flags(const AppArgs& a, bool any_w8a16, bool any_w4a16, bool trellis) {
+// (body or head) carries w8a16, `any_4bit` likewise for a 4-bit layout (w4a16 or w4a4). Everything
+// that would otherwise be silently ignored for a w8a16 linear is refused, so a log never claims a
+// container that is not.
+void CheckW8a16Flags(const AppArgs& a, bool any_w8a16, bool any_4bit, bool trellis) {
   if (!any_w8a16) {
     if (a.w8a16_group_explicit)
       throw std::runtime_error("--w8a16-group needs w8a16 in --layouts or --lm-head");
@@ -889,7 +910,7 @@ void CheckW8a16Flags(const AppArgs& a, bool any_w8a16, bool any_w4a16, bool trel
   if (trellis)
     throw std::runtime_error("w8a16 cannot be combined with --trellis-from (no mixed trellis + w8a16 "
                              "container in v1, docs/w8a16.md 5.2)");
-  if (!any_w4a16 && (a.quant != "rtn" || !a.imatrix.empty()))
+  if (!any_4bit && (a.quant != "rtn" || !a.imatrix.empty()))
     throw std::runtime_error("--quant search / --imatrix do not apply to w8a16 (RTN only); they would "
                              "be silently ignored (docs/w8a16.md 5.1)");
   if (!a.ldlq.empty() || !a.hessian_dir.empty())
@@ -897,7 +918,7 @@ void CheckW8a16Flags(const AppArgs& a, bool any_w8a16, bool any_w4a16, bool trel
                              "grid is deferred (docs/w8a16.md 5.3)");
   if (a.record_reuse_guard || !a.reuse_from.empty())
     throw std::runtime_error("--record-reuse-guard / --reuse-tensors-from do not support w8a16 in v1 "
-                             "(the guard records bf16/w4a16 layout sets only)");
+                             "(the guard records bf16/w4a16/w4a4 layout sets only)");
 }
 
 double SecondsBetween(std::chrono::steady_clock::time_point a,
@@ -1016,6 +1037,7 @@ class LdlqSource {
       }
     };
     require_group(ls.w4a16, ls.w4a16_group, "w4a16");
+    require_group(ls.w4a4, ls.w4a4_group, "w4a4");
     // The file itself (header, size, K/rows vs the manifest), each distinct file once.
     store_->CheckFile(container_base);
     if (rms) {
@@ -1635,9 +1657,15 @@ void CheckReuseBaseline(r4dx_convert::BaselineContainer& b, const nlohmann::json
   // already implies it; checked explicitly because the copy trusts it).
   nlohmann::json q = md.contains("quant") ? md["quant"] : nlohmann::json();
   if (q.is_object() && q.contains("w4a16") && q["w4a16"].is_object()) q["w4a16"].erase("groups");
-  if (q != BuildQuantMetadata())
+  // The w4a4 block is run-wide and constant (group 128), like the w4a16 one: compare it against
+  // what this build writes for a w4a4 run rather than dropping it, so a w4a4 baseline reuses only
+  // against a w4a4-compatible header.
+  const bool base_w4a4 = q.is_object() && q.contains("w4a4");
+  if (base_w4a4) q.erase("w4a4");
+  const nlohmann::json expected = BuildQuantMetadata(nlohmann::json::object(), 0, false, base_w4a4);
+  if (q != expected)
     throw std::runtime_error(who + ": the baseline's __metadata__.quant " + q.dump() +
-                             " differs from this build's " + BuildQuantMetadata().dump());
+                             " differs from this build's " + expected.dump());
   // Last (it reads the whole file): the bytes are still the ones its conversion wrote and digested.
   b.VerifyData(bg.at(r4dx_convert::kReuseDataKey).get<std::string>(), threads);
 }
@@ -2044,7 +2072,8 @@ int RunConvert(const AppArgs& args) {
   LayoutSet lm_head_layouts = ParseLayoutList(lm_head_spec, /*bf16_default_on=*/false);
   layouts.w8a16_group = args.w8a16_group;
   lm_head_layouts.w8a16_group = args.w8a16_group;
-  CheckW8a16Flags(args, layouts.w8a16 || lm_head_layouts.w8a16, layouts.w4a16 || lm_head_layouts.w4a16,
+  CheckW8a16Flags(args, layouts.w8a16 || lm_head_layouts.w8a16,
+                  layouts.w4a16 || layouts.w4a4 || lm_head_layouts.w4a16 || lm_head_layouts.w4a4,
                   !args.trellis.from.empty() && !is_qwen4);  // qwen4_moe: trellis experts next to w8a16 dense (trellis425)
   r4dx_convert::W8a16RunTally().groups = 0;
   r4dx_convert::W8a16RunTally().zero_groups = 0;
@@ -2070,9 +2099,9 @@ int RunConvert(const AppArgs& args) {
   shared_layouts.w8a16_group = args.w8a16_group;
   if (has_shared_layouts && args.no_bf16) shared_layouts.bf16 = false;
   if (has_shared_layouts && shared_layouts.w8a16)
-    CheckW8a16Flags(args, true, shared_layouts.w4a16 || layouts.w4a16 || lm_head_layouts.w4a16, !args.trellis.from.empty() && !is_qwen4);
+    CheckW8a16Flags(args, true, shared_layouts.w4a16 || shared_layouts.w4a4 || layouts.w4a16 || layouts.w4a4 || lm_head_layouts.w4a16 || lm_head_layouts.w4a4, !args.trellis.from.empty() && !is_qwen4);
   if (has_dense_layouts && dense_layouts.w8a16)
-    CheckW8a16Flags(args, true, dense_layouts.w4a16 || layouts.w4a16 || lm_head_layouts.w4a16, !args.trellis.from.empty() && !is_qwen4);
+    CheckW8a16Flags(args, true, dense_layouts.w4a16 || dense_layouts.w4a4 || layouts.w4a16 || layouts.w4a4 || lm_head_layouts.w4a16 || lm_head_layouts.w4a4, !args.trellis.from.empty() && !is_qwen4);
   if (is_inkling2) {
     // One body layout per container: mxfp8 (`--layouts mxfp8 --no-bf16`) or dequantized bf16 (`--layouts bf16`). The
     // default --layouts (w4a16) and a bf16 companion next to mxfp8 (which would double a 27 GB container) are refused.
@@ -2165,6 +2194,12 @@ int RunConvert(const AppArgs& args) {
               << trellis_opt.rotation.dump() << " (trellis_quant.py --rotation)\n";
   }
   r4dx_convert::trellis::TrellisSource trellis(trellis_opt, config_text);
+  // --w4a4-rotate-from (quant_w4a4.hpp's contract): the trellis oracle's svh for the
+  // w4a4 output-side fold. Built before add_linear / emit_linear, which capture it.
+  r4dx_convert::W4a4RotationSource w4a4_rot(args.w4a4_rotate_from);
+  if (w4a4_rot.Enabled())
+    std::cout << "[r4dx-convert] w4a4-rotate-from=" << args.w4a4_rotate_from
+              << ": every w4a4 linear folds the oracle's svh into its weights and emits its svh\n";
   if (trellis.Enabled()) {
     std::cout << "[r4dx-convert] trellis-from=" << trellis.ManifestPath() << " (sha256 "
               << trellis.ManifestSha256() << ", " << (trellis.IsMix() ? "mix" : "quantize-model")
@@ -2385,12 +2420,16 @@ int RunConvert(const AppArgs& args) {
   // `fold.kind == kNone` (always, without --rotate) both paths are exactly the pre-rotation code.
   // `use_rms` (the caller's, like `use_ldlq`; only ever true for a rotated in-projection): round
   // against Q^T H_rms Q from the base's "rms_keys" file instead of dividing the norm out of H.
-  auto emit_linear = [&writer, &imatrix, &ldlq, &rot, quant_mode, threads](
+  auto emit_linear = [&writer, &imatrix, &ldlq, &rot, &w4a4_rot, quant_mode, threads](
                          const std::string& container_base, const std::vector<float>& w, int64_t N,
                          int64_t K, const LayoutSet& ls, bool use_ldlq, bool use_rms,
                          const LinearFold& fold, const std::vector<float>& norm) {
     if (!use_ldlq) {
       r4dx_convert::QuantOptions opts = imatrix.For(container_base, K);
+      if (ls.w4a4)
+        if (const r4dx_convert::W4a4Rotation* d = w4a4_rot.Find(container_base)) {
+          opts.w4a4_svh = d->svh.data();
+        }
       std::vector<float> rotated_importance;  // must outlive EmitLinearLayouts (opts points at it)
       if (fold.RotatesInput() && !opts.importance.empty()) {
         rotated_importance = rot.Importance(fold, norm, opts.importance, K);
@@ -2411,6 +2450,10 @@ int RunConvert(const AppArgs& args) {
     r4dx_convert::QuantOptions opts;
     opts.mode = quant_mode;  // ignored once opts.ldlq is set; kept so the struct reads truthfully
     opts.ldlq = &f;
+    if (ls.w4a4)
+      if (const r4dx_convert::W4a4Rotation* d = w4a4_rot.Find(container_base)) {
+        opts.w4a4_svh = d->svh.data();
+      }
     r4dx_convert::EmitLinearLayouts(writer, container_base, w, static_cast<int>(N),
                                      static_cast<int>(K), ls, threads, opts);
     const auto t2 = std::chrono::steady_clock::now();
@@ -2472,6 +2515,18 @@ int RunConvert(const AppArgs& args) {
       for (const auto& n : hf_names) verify_folds[n] = {fold, norm};
     }
     const LayoutSet ls = kept ? r4dx_convert::KeptBf16LayoutSet() : requested;
+    // --w4a4-rotate-from: resolve this linear's oracle svh NOW (single-threaded, here), so
+    // the emit jobs only look it up. A base the manifest does not cover is a warning, not a failure:
+    // the fold's H_N and 1/128 are unconditional, svh falls back to 1.0[N].
+    if (ls.w4a4 && w4a4_rot.Enabled()) {
+      w4a4_rot.Resolve(container_base, hf_names);
+      if (w4a4_rot.Find(container_base) == nullptr) {
+        static std::set<std::string> warned;
+        if (warned.insert(container_base).second)
+          std::cerr << "[r4dx-convert] WARNING: --w4a4-rotate-from manifest does not cover '"
+                    << container_base << "': folding with svh = 1\n";
+      }
+    }
     const bool ldlq_matched = ldlq.Matches(container_base);
     const bool use_ldlq = ldlq_matched && HasQuantizedLayout(ls);
     // A rotated in-projection rounds against the weightless rms Hessian when hessian.json has one
@@ -3405,6 +3460,12 @@ int RunConvert(const AppArgs& args) {
   // header byte for byte.
   bool any_w8a16 = false;
   for (const auto& kv : linear_layouts) any_w8a16 = any_w8a16 || kv.second.w8a16;
+  // w4a4: same rule for the quant.w4a4 block and the KL-report slot below.
+  bool any_w4a4 = false;
+  for (const auto& kv : linear_layouts) any_w4a4 = any_w4a4 || kv.second.w4a4;
+  if (any_w4a4)
+    metadata["quant_summary"]["w4a4.kl"] =
+        "KL report slot: filled by the calibration step (no quality gate; w4a4 contract)";
   if (any_w8a16) {
     for (auto& item : metadata["quant_summary"].items()) {
       if (!item.value().is_string()) continue;
@@ -3414,7 +3475,7 @@ int RunConvert(const AppArgs& args) {
       item.value() = s;
     }
   }
-  metadata["quant"] = BuildQuantMetadata(w4a16_groups.GroupsJson(), any_w8a16 ? args.w8a16_group : 0, any_mxfp8);
+  metadata["quant"] = BuildQuantMetadata(w4a16_groups.GroupsJson(), any_w8a16 ? args.w8a16_group : 0, any_mxfp8, any_w4a4);
   if (trellis.Enabled()) metadata["quant"]["trellis"] = trellis.QuantMetadata();
   metadata["model_config"] = config;
   metadata["r4dx_convert_run"] = {
@@ -3744,7 +3805,7 @@ int RunSelftest(const AppArgs& args) {
   LayoutSet parsed = ParseLayoutList(args.layouts_spec, /*bf16_default_on=*/true);
   if (args.no_bf16) parsed.bf16 = false;
   parsed.w8a16_group = args.w8a16_group;
-  CheckW8a16Flags(args, parsed.w8a16, parsed.w4a16, /*trellis=*/false);
+  CheckW8a16Flags(args, parsed.w8a16, parsed.w4a16 || parsed.w4a4, /*trellis=*/false);
   r4dx_convert::W8a16RunTally().groups = 0;
   r4dx_convert::W8a16RunTally().zero_groups = 0;
   const LayoutSet requested = w4a16_groups.Apply("selftest", parsed);
@@ -3800,7 +3861,8 @@ int RunSelftest(const AppArgs& args) {
   metadata["r4dx_format_version"] = "1";
   metadata["model_id"] = "selftest";
   metadata["produced_by"] = "r4dx-convert --selftest";
-  metadata["quant"] = BuildQuantMetadata(w4a16_groups.GroupsJson(), layouts.w8a16 ? layouts.w8a16_group : 0);
+  metadata["quant"] = BuildQuantMetadata(w4a16_groups.GroupsJson(), layouts.w8a16 ? layouts.w8a16_group : 0,
+                                         false, layouts.w4a4);
   // Only with rules, as in RunConvert (the selftest has no r4dx_convert_run block otherwise).
   if (w4a16_groups.Enabled()) {
     metadata["r4dx_convert_run"] = {{"w4a16_group_rules", w4a16_groups.RulesJson()},

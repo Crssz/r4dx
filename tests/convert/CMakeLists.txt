@@ -261,6 +261,21 @@ if(TARGET r4dx-convert)
 endif()
 add_test(NAME convert_w4a16_groups COMMAND convert_w4a16_groups)
 
+# w4a4 (quant_w4a4.hpp): the asymmetric per-(row,128) grid, the iu4 K=32 fragment
+# nibble map (stored nibble = q ^ 8), the wsz f16(scale)|f16(zp-8)<<16 encoding in (t,g,r)
+# order, layout-set ids, byte accounting, emission, LDLQ at group 128, the refusals, and -- when
+# r4dx-convert is built -- the exe's --selftest --layouts w4a4 on the fixture. CPU-only.
+add_executable(convert_w4a4 test_w4a4.cpp)
+target_link_libraries(convert_w4a4 PRIVATE r4dx_convert)
+target_compile_definitions(convert_w4a4 PRIVATE
+  R4DX_CONVERT_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+if(TARGET r4dx-convert)
+  target_compile_definitions(convert_w4a4 PRIVATE
+    R4DX_CONVERT_EXE="$<TARGET_FILE:r4dx-convert>")
+  add_dependencies(convert_w4a4 r4dx-convert)
+endif()
+add_test(NAME convert_w4a4 COMMAND convert_w4a4)
+
 # w8a16 (docs/w8a16.md; quant_int8.hpp, linear_layouts.hpp): the symmetric-int8 quantizer and the
 # kernel-order packer byte-exact against tools/convert_ref/w8_ref.py fixtures (G 64 / 128), the RTN
 # error bounds on Gaussian / dead / tiny-amax rows, the CPU reference dequant (DequantW8a16).

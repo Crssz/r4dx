@@ -84,6 +84,11 @@ set(R4DX_KERNEL_TESTS
   # table, one-hot rows of the rounded Q' through every instantiation, the M = 256 kernel against four
   # 64-row launches, the whole linear. Skips (77) only without a HIP device; needs no golden data.
   test_fake_quant_w
+  # The dense small-M w4a4 decode GEMM (r4d_gemm_w4a4_decode, wired into ApplyLinear for m < 128):
+  # against the exact fp64 contract chain on converter-packed weights (FoldW4a4Rotation with svh = 1
+  # or a non-trivial svh), every element within 2 bf16 ulp, plus the refusals. Skips (77) only
+  # without a HIP device; needs no golden data.
+  test_gemm_w4a4_decode_gpu
   # Gemma 4 device pieces (docs/gemma4-plan.md 3.4 / 3.5, task M1-15; the GPU step is M1-16:
   #   ctest -R "rope_proportional|rmsnorm_noscale|gelu_mul|postnorm|softcap|embed_scaled").
   # CPU references live in gemma_ref.hpp; always-on GPU tests, no golden data.
@@ -139,7 +144,10 @@ set_tests_properties(test_rope_neox test_topk16 test_dflash_attn test_dflash_con
 set_tests_properties(test_argmax_multi PROPERTIES SKIP_RETURN_CODE 77)
 # test_attn_precore compares against r4dx_model_attn_split_qg_bf16, which lives in r4dx_model_attention.
 target_link_libraries(test_attn_precore PRIVATE r4dx_model_attention)
-set_tests_properties(test_trellis_decode test_trellis_input test_trellis_gemm test_trellis_m256 test_trellis_i8_gemm test_trellis_input_i8 test_fake_quant_act test_fake_quant_w PROPERTIES SKIP_RETURN_CODE 77)
+set_tests_properties(test_trellis_decode test_trellis_input test_trellis_gemm test_trellis_m256 test_trellis_i8_gemm test_trellis_input_i8 test_fake_quant_act test_fake_quant_w test_gemm_w4a4_decode_gpu PROPERTIES SKIP_RETURN_CODE 77)
+# test_gemm_w4a4_decode_gpu builds its weights with the converter's header-only packers
+# (src/convert/include/r4dx_convert/quant_w4a4.hpp); no converter library needed.
+target_include_directories(test_gemm_w4a4_decode_gpu PRIVATE "${CMAKE_SOURCE_DIR}/src/convert/include")
 
 # `/EHc-` -- required for the precondition checks in test_dflash_attn.cpp and test_dflash_conv.cpp
 # to be able to CATCH anything at all.
@@ -301,6 +309,22 @@ else()
   target_compile_options(test_int8_gemm_proto_emu PRIVATE -mf16c -mavx2 -mfma -Wno-pass-failed)
 endif()
 set_tests_properties(test_int8_gemm_proto_emu PROPERTIES TIMEOUT 1200)
+
+# test_gemm_w4a4_emu: pure CPU too -- the w4a4 prefill GEMM's kernel SOURCE (libr4d's
+# r4d_gemm_w4a4_nt_m256.hip, the production unit's own file) compiled as plain C++ (W4A4_EMU,
+# w4a4_host_emu.h: one OS thread per GPU thread, barriers, a software iu4 WMMA of the contract's fragment
+# map) and run against exact references: the fragment-map bijections, the kernel's fp32 epilogue chain
+# mirrored byte for byte, and an exact fp64 reference of the w4a4 contract formulas.
+add_executable(test_gemm_w4a4_emu test_gemm_w4a4_emu.cpp)
+target_include_directories(test_gemm_w4a4_emu PRIVATE "${CMAKE_SOURCE_DIR}/third_party/libr4d" "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME test_gemm_w4a4_emu COMMAND test_gemm_w4a4_emu)
+if(MSVC)
+  target_compile_options(test_gemm_w4a4_emu PRIVATE /clang:-mf16c /clang:-mavx2 /clang:-mfma /clang:-ffp-contract=off
+                                  /clang:-Wno-pass-failed /D_CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(test_gemm_w4a4_emu PRIVATE -mf16c -mavx2 -mfma -ffp-contract=off -Wno-pass-failed)
+endif()
+set_tests_properties(test_gemm_w4a4_emu PROPERTIES TIMEOUT 1200)
 
 # test_gemma_resid_f32_cpu: pure CPU -- the fp32-residual contract (post-norm/add/layer_scalar in fp32, exact embed scale,
 # rotated-stream round trip) against the fp64 references in gemma_ref.hpp / rotation_ref.hpp.

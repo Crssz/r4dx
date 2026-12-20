@@ -14,8 +14,11 @@
 #include <type_traits>
 
 #include "dflash_draft_weights.h"
+#include "fake_quant_act.h"  // R4DX_FAKEQ_ACT (the int8 GEMM would quantize twice)
+#include "fake_quant_w.h"    // R4DX_FAKEQ_W (same)
 #include "kernels/model_kernels.h"
 #include "linear.h"
+#include "prefill_int8.h"  // R4DX_PREFILL_INT8 (super-chunks run the int8 trellis GEMM)
 #include "profile_span.h"
 #include "r4dx/core/error.hpp"
 #include "r4dx/kernels/kernels.h"
@@ -219,6 +222,37 @@ GlimmerModel GlimmerModel::Load(const GlimmerModelOptions& opts) {
     for (size_t i = 0; i < dc.target_layers.size(); ++i) std::cerr << (i ? "," : "") << dc.target_layers[i];
     std::cerr << "])\n";
   }
+  // R4DX_PREFILL_INT8 (prefill_int8.h; ON by default): 256-row super-chunks run the int8 trellis GEMM.
+  // No ModelOptions override on this arch (env only); 64-row chunks and tails always run f16.
+  m.prefill_int8_ = false;
+  {
+    const char* why = nullptr;
+    PrefillInt8Inputs i8_in;
+    i8_in.requested = PrefillInt8Request();
+    i8_in.wide = m.max_chunk_ == 256;
+    i8_in.tp_world = opts.tp_world;
+    i8_in.tp2_enabled = ResolvePrefillInt8Tp2(-1);
+    i8_in.has_trellis = m.container_.HasTrellis();
+    i8_in.rotated_container = false;
+    i8_in.fakeq_active =
+        FakeQuantActRequest() != kFakeQuantOff || FakeQuantWRequest() != kFakeQuantWOff;
+    i8_in.tables_built = -1;
+    if (DecidePrefillInt8(i8_in, &why)) {
+      const int coarse = ResolvePrefillInt8Scales(-1);
+      int total = 0;
+      const int built =
+          m.container_.BuildTrellisI8Scales(m.stream_.get(), &total, coarse == kPrefillInt8ScalesCoarse);
+      m.stream_.Synchronize();
+      // Re-decide with the real count: any shape without a table row and the Model stays f16.
+      i8_in.tables_built = built;
+      if (DecidePrefillInt8(i8_in, &why)) m.prefill_int8_ = true;
+      std::cerr << "[r4dx::model::GlimmerModel] R4DX_PREFILL_INT8 scales=" << PrefillInt8ScalesName(coarse)
+                << " tables " << built << "/" << total << (m.prefill_int8_ ? ": super-chunks run int8" : ": f16")
+                << (why != nullptr ? std::string(" (") + why + ")" : std::string()) << "\n";
+    } else if (why != nullptr) {
+      std::cerr << "[r4dx::model::GlimmerModel] R4DX_PREFILL_INT8 off (" << why << ")\n";
+    }
+  }
   m.stream_.Synchronize();
   std::cerr << "[r4dx::model::GlimmerModel] " << layers << " layers (" << cfg.NumFullLayers() << " global + "
             << (layers - cfg.NumFullLayers()) << " sliding), max_ctx " << m.max_ctx_ << ", KV bf16 = "
@@ -406,6 +440,11 @@ std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids,
   });
   UploadPositions(pos_, T);
 
+  // R4DX_PREFILL_INT8 (+ the M = 256 f16 path): a full 256-row prefill chunk is a super-chunk; tails,
+  // decode rows and verify windows run the slicing path. Mirrors Model::Prefill's scopes.
+  const bool super = is_prefill && T == 256 && max_chunk_ == 256;
+  const ScopedTrellisM256 trellis_m256_scope(super);
+  const ScopedTrellisI8 trellis_i8_scope(super && prefill_int8_);
   // Bounded prefill submission under TP (tp/tp_submit.h), cut the same way on both ranks.
   const bool bounded = comm_ != nullptr && is_prefill && submit_.Active();
   int64_t unit_layers = bounded ? tp::UnitLayersForContext(submit_layers_, pos_ + T) : 0;
@@ -883,7 +922,7 @@ StepProfile GlimmerModel::PrefillProfiled(const std::vector<int32_t>& token_ids)
     const std::vector<int32_t> chunk(token_ids.begin() + static_cast<ptrdiff_t>(off),
                                      token_ids.begin() + static_cast<ptrdiff_t>(off + n));
     off += n;
-    RunChunk(chunk, /*want_logits=*/false, nullptr, nullptr, &acc);
+    RunChunk(chunk, /*want_logits=*/false, nullptr, nullptr, &acc, /*is_prefill=*/true);
     for (SpanEntry& e : acc.Finish()) {
       auto it = std::find_if(merged.begin(), merged.end(), [&](const SpanEntry& m) { return m.name == e.name; });
       if (it == merged.end()) merged.push_back(std::move(e));

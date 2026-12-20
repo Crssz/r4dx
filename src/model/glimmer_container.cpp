@@ -1,5 +1,7 @@
 #include "glimmer_container.h"
 
+#include "linear.h"  // BuildTrellisI8Scale (R4DX_PREFILL_INT8)
+
 #include <algorithm>
 #include <cstdio>
 #include <optional>
@@ -147,6 +149,17 @@ void GlimmerContainer::AssignTrellisTickets() {
     q.trellis_tickets = trellis_tickets_.data() + off;
     off += core::r4d::GemmTrellisTicketsBytes(static_cast<int>(q.N)) / sizeof(uint32_t);
   });
+}
+
+int GlimmerContainer::BuildTrellisI8Scales(hipStream_t stream, int* trellis_total, bool coarse) {
+  int built = 0, total = 0;
+  ForEachLinear([&](QuantLinear& q) {
+    if (q.layout != Layout::kTrellis) return;
+    ++total;
+    if (BuildTrellisI8Scale(q, stream, coarse)) ++built;
+  });
+  if (trellis_total != nullptr) *trellis_total = total;
+  return built;
 }
 
 void GlimmerContainer::ZeroTrellisTickets(hipStream_t stream) {

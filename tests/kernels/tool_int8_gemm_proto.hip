@@ -296,7 +296,17 @@ static const Shape kShapesTp2[] = {
     {"gate_up", 17408, 5120, 64}, {"down", 5120, 8704, 64}, {"qkv", 5120, 5120, 48}, {"z", 3072, 5120, 48},
     {"out", 5120, 3072, 64},      {"qg", 6144, 5120, 16},   {"kv", 512, 5120, 32},
 };
+// --group glimmer: Muse Glimmer 1.5-30B's seven linears (52 layers, same every layer).
+static const Shape kShapesGlimmer[] = {
+    {"q", 4096, 6656, 52}, {"k", 256, 6656, 52}, {"v", 256, 6656, 52}, {"o", 6656, 4096, 52},
+    {"attn_gate", 4096, 6656, 52}, {"gate_up", 39936, 6656, 52}, {"down", 6656, 19968, 52},
+};
+static const Shape kShapesGlimmerTp2[] = {
+    {"q", 2048, 6656, 52}, {"k", 128, 6656, 52}, {"v", 128, 6656, 52}, {"o", 6656, 2048, 52},
+    {"attn_gate", 2048, 6656, 52}, {"gate_up", 19968, 6656, 52}, {"down", 6656, 9984, 52},
+};
 static int g_tp = 1;   // --tp
+static int g_glimmer = 0;   // --group glimmer
 struct Stock { int WV, SK, NP, SKG, U, NT, MT; };
 static bool TableRowIn(const trellis_rows::GemmTuningRow* rows, size_t n, const Shape& s, int kb, Stock& out) {
   for (size_t i = 0; i < n; ++i) {
@@ -1292,6 +1302,11 @@ static int RealMain(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--batch") && i + 1 < argc) batch = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--simds") && i + 1 < argc) simds = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--shape") && i + 1 < argc) shape = argv[++i];
+    else if (!std::strcmp(argv[i], "--group") && i + 1 < argc) {
+      const std::string g = argv[++i];
+      if (g == "glimmer") g_glimmer = 1;
+      else if (g != "qwen") { std::fprintf(stderr, "--group must be qwen or glimmer\n"); return 2; }
+    }
     else if (!std::strcmp(argv[i], "--kb") && i + 1 < argc) kbs = argv[++i];
     else if (!std::strcmp(argv[i], "--tp") && i + 1 < argc) {
       g_tp = std::atoi(argv[++i]);
@@ -1344,8 +1359,10 @@ static int RealMain(int argc, char** argv) {
   }
   if (do_shapes) {
     std::vector<Shape> shapes;
-    for (const Shape& s : (g_tp == 2 ? kShapesTp2 : kShapes))
-      if (shape == "all" || shape == s.name) shapes.push_back(s);
+    const Shape* tab = g_glimmer ? (g_tp == 2 ? kShapesGlimmerTp2 : kShapesGlimmer)
+                                 : (g_tp == 2 ? kShapesTp2 : kShapes);
+    for (int i = 0; i < 7; ++i)
+      if (shape == "all" || shape == tab[i].name) shapes.push_back(tab[i]);
     if (shapes.empty()) { std::fprintf(stderr, "no such shape %s\n", shape.c_str()); return 2; }
     std::vector<int> kbl;
     if (kbs == "4" || kbs == "both") kbl.push_back(4);
@@ -1354,10 +1371,12 @@ static int RealMain(int argc, char** argv) {
     for (int kb : kbl) {
       for (const Shape& s : shapes) ShapeRun(s, kb, rounds, batch, do_verify, do_time, !no_resc, !no_coarse, verbose, json, json_first, results, fails);
       if (do_time) {
+        const std::vector<std::string> all = g_glimmer ? std::vector<std::string>{"gate_up", "down", "q", "k", "v", "o", "attn_gate"}
+                                                       : std::vector<std::string>{"gate_up", "down", "qkv", "z", "out", "qg", "kv"};
         Combined(g_tp == 2 ? "MLP PAIR (mlp.gate_up + mlp.down), TP = 2 RANK SHARDS" : "MLP PAIR (mlp.gate_up + mlp.down)", results,
                  {"gate_up", "down"}, false, kb, json, json_first, true);
         Combined(g_tp == 2 ? "ALL SEVEN LINEAR CLASSES, TP = 2 RANK SHARDS" : "ALL SEVEN LINEAR CLASSES", results,
-                 {"gate_up", "down", "qkv", "z", "out", "qg", "kv"}, true, kb, json, json_first, false);
+                 all, true, kb, json, json_first, false);
       }
     }
   }

@@ -86,6 +86,8 @@ class GlimmerContainer {
   const QuantLinear& LmHead() const { return lm_head_; }
   bool HasTrellis() const { return trellis_.has_value(); }
   void ZeroTrellisTickets(hipStream_t stream);
+  // R4DX_PREFILL_INT8: the one-time weight scale table build (mirrors Container::BuildTrellisI8Scales).
+  int BuildTrellisI8Scales(hipStream_t stream, int* trellis_total, bool coarse);
 
  private:
   GlimmerContainer() = default;

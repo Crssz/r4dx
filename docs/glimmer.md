@@ -94,9 +94,16 @@ at TP=1 and TP=2 (drafter replicated per rank).
   stays w4a16, norms/embed/head from Meta bf16). 416/416 tensors verify (worst |d|/rec 3e-8; rel_weight_err median
   0.040 vs bf16, incl. the ablation drift). TP1: 28.5 tok/s plain, 69.3 tok/s + DFlash (k=7, 33.3% accept, stock
   drafter holds on the abliterated target).
-- Trellis TP2 (2026-12-20): the generic `ShardLoader::TrellisSlice` + existing kRows/kCols rules already cover
-  dense trellis, so enabling it was removing the two refusal gates (container + model). First dense-trellis-TP
+- Trellis TP2 (2026-12-20): the generic `ShardLoader::TrellisSlice` + existing kRows/kCols rules already
+  cover dense trellis, so enabling it was removing the two refusal gates (container + model). First dense-trellis-TP
   arch (llama/lfm2 still refuse). TP1<->TP2 greedy bit-identical; DFlash verify agrees (round overrun only).
   Measured `tool_trellis_gemm_bench --group glimmer` rows (KB5, 15+15 into both tables; k/v rank keeps the
   fallback, too few waves): TP1 69.3 -> 74.0 tok/s, TP2 104.2 -> 106.0 tok/s + DFlash (red-black, k=7);
-  prefill chunks 0.75-0.79x fallback. TP2 prefill 660 tok/s (16 tok) / 1799 tok/s (1160 tok).
+  prefill chunks 0.75-0.79x fallback.
+- Int8 trellis prefill (2026-12-20): Glimmer wired into `R4DX_PREFILL_INT8` (super-chunk scopes in `RunChunk`,
+  scale tables at load via `GlimmerContainer::BuildTrellisI8Scales`; `tool_int8_gemm_proto --group glimmer` rows,
+  7+7 per table incl. coarse; TP1 k/v/down M=64 rows constrained to SKG=1/TAIL=0 so the M=256 plan exists).
+  8k-ctx prefill TP1 1182 -> 2481 tok/s, TP2 -> 3233 tok/s (M256-f16 alone: 1707/2224). GEMMs run at ~85% of peak;
+  ~4000 is out of reach on this stack (elementwise/attention floor ~15%). Accuracy: coarse flips greedy at 22
+  tokens past prefill (handful/100; blk128 flips earlier) -- the documented int8 trade class, inside the
+  TP-reorder allowance; decode stays f16 and DFlash numbers above already include it.

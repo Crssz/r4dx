@@ -189,6 +189,7 @@ class GlimmerModel {
   int max_chunk_ = 256;
   int64_t pos_ = 0;
   bool started_ = false;
+  bool prefill_int8_ = false;  // R4DX_PREFILL_INT8: super-chunks run the int8 trellis GEMM
   int64_t sampled_fallback_rows_ = 0;
   int64_t kv_bytes_ = 0;
   int64_t real_vocab_ = 0;

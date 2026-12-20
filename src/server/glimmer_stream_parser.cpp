@@ -253,18 +253,38 @@ void GlimmerStreamParser::Drain(bool final, std::vector<Event>& out) {
           hlen = m + kMsg.size();
           header = true;
         }
-      } else if (!seen_header_ && buf_.compare(0, kBareTo.size(), kBareTo) == 0) {
-        const size_t m = buf_.find(kMsg, kBareTo.size());
-        if (m == std::string::npos) {
-          if (buf_.size() > kMaxHeader || final) {
+      } else if (!seen_header_) {
+        // The generation prompt ends with `<|start|>assistant`, so the model opens with a bare
+        // `to=NAME<|message|>` -- usually with a leading space (a tokenizer artifact). Leading
+        // whitespace is consumed with the header; prose never starts with `to=..<|message|>`.
+        size_t p = 0;
+        while (p < buf_.size() && (buf_[p] == ' ' || buf_[p] == '\t' || buf_[p] == '\n' || buf_[p] == '\r')) ++p;
+        if (p < buf_.size() && buf_.compare(p, kBareTo.size(), kBareTo) != 0) p = buf_.size();  // not a header
+        if (p >= buf_.size()) {
+          if (final) {
             seen_header_ = true;  // give up waiting: the stream has no channels
+          } else if (buf_.find(kStart) == std::string::npos && buf_.size() > kMaxHeader) {
+            // Prose, not a late header: emit it (the whitespace included), keep holding the tail.
+            const size_t h = HoldStart(buf_);
+            EmitText(State::kBetween, buf_.substr(0, h), out);
+            buf_.erase(0, h);
+            continue;
           } else {
             return;  // may still become the header
           }
         } else {
-          name = DecodeEntities(buf_.substr(kBareTo.size(), m - kBareTo.size()));
-          hlen = m + kMsg.size();
-          header = true;
+          const size_t m = buf_.find(kMsg, p + kBareTo.size());
+          if (m == std::string::npos) {
+            if (buf_.size() - p > kMaxHeader || final) {
+              seen_header_ = true;  // give up waiting: the stream has no channels
+            } else {
+              return;  // may still become the header
+            }
+          } else {
+            name = DecodeEntities(buf_.substr(p + kBareTo.size(), m - (p + kBareTo.size())));
+            hlen = m + kMsg.size();
+            header = true;
+          }
         }
       }
       if (header) {

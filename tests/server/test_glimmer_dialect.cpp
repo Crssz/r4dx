@@ -171,6 +171,20 @@ void TestStreamMalformed() {
     if (e.kind == GlimmerStreamParser::Event::Kind::kContent) content += e.text;
   }
   Check(content == "Half", "truncated answer keeps streamed text");
+  // The live stream opens with a bare `to=self<|message|>` carrying a leading space (the generation
+  // prompt ends with `<|start|>assistant`): thinking still lands in reasoning, not content.
+  GlimmerStreamParser q;
+  std::string rq, cq;
+  for (const auto& e : q.Push(" to=self<|message|>Hmm.<|eom|><|start|>assistant to=user<|message|>Hi")) {
+    if (e.kind == GlimmerStreamParser::Event::Kind::kReasoning) rq += e.text;
+    if (e.kind == GlimmerStreamParser::Event::Kind::kContent) cq += e.text;
+  }
+  for (const auto& e : q.Finish()) {
+    if (e.kind == GlimmerStreamParser::Event::Kind::kReasoning) rq += e.text;
+    if (e.kind == GlimmerStreamParser::Event::Kind::kContent) cq += e.text;
+  }
+  Check(rq == "Hmm.", "leading-space bare header: reasoning kept");
+  Check(cq == "Hi", "leading-space bare header: content kept");
 }
 
 void TestCanonicalize() {

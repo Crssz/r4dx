@@ -319,12 +319,25 @@ Shape kGQSl = GemmaShapeAt(0), kGKSl = GemmaShapeAt(1), kGVSl = GemmaShapeAt(2),
 using trellis_bench::kGemmaLayers;
 using trellis_bench::GemmaFullLayer;
 
+// --group glimmer: Muse Glimmer 1.5-30B (hidden 6656, intermediate 19968, 32 q heads x 128,
+// 2 kv heads x 128 every layer). Seven linears; gate_up is two parts.
+Shape kGlmQ{"self_attn.q_proj", 4096, 6656}, kGlmK{"self_attn.k_proj", 256, 6656},
+    kGlmV{"self_attn.v_proj", 256, 6656}, kGlmO{"self_attn.o_proj", 6656, 4096},
+    kGlmAG{"self_attn.gate_proj", 4096, 6656}, kGlmGateUp{"mlp.gate_up", 39936, 6656, 2},
+    kGlmDown{"mlp.down", 6656, 19968};
+inline constexpr int kGlimmerLayers = 52;
+
 // The shapes the run uses (set in main by --group / --tp, before anything reads them).
 std::vector<const Shape*> g_shapes{&kQkv, &kZ, &kOutProj, &kQg, &kAttnK, &kAttnV, &kAttnO, &kGateUp, &kDown};
 bool g_gemma = false;
+bool g_glimmer = false;
 void SelectGemmaShapes() {
   g_gemma = true;
   g_shapes = {&kGQSl, &kGKSl, &kGVSl, &kGOSl, &kGQFu, &kGKFu, &kGOFu, &kGGateUp, &kGDown};
+}
+void SelectGlimmerShapes() {
+  g_glimmer = true;
+  g_shapes = {&kGlmQ, &kGlmK, &kGlmV, &kGlmO, &kGlmAG, &kGlmGateUp, &kGlmDown};
 }
 // GemmaConfig::Shard at TP = 2: column-parallel linears split N, row-parallel ones K; the single
 // full-layer KV head is replicated (k_full stays 512).
@@ -342,6 +355,12 @@ void ShardGemmaTp2() {
 void ShardShapesTp2() {
   for (Shape* s : {&kQkv, &kZ, &kQg, &kAttnK, &kAttnV, &kGateUp}) s->N /= 2;
   for (Shape* s : {&kOutProj, &kAttnO, &kDown}) s->K /= 2;
+}
+// Glimmer TP = 2 rank (GlimmerConfig::Shard): column-parallel linears split N, row-parallel ones
+// (attn.o, mlp.down) split K. gate_up stays two parts, each half as wide.
+void ShardGlimmerTp2() {
+  for (Shape* s : {&kGlmQ, &kGlmK, &kGlmV, &kGlmAG, &kGlmGateUp}) s->N /= 2;
+  for (Shape* s : {&kGlmO, &kGlmDown}) s->K /= 2;
 }
 
 // q2ab_hv2_q3's w4a16 group of each body linear (docs/quant2.md 7); 0 = kept bf16.
@@ -362,11 +381,18 @@ std::map<std::pair<int, const Shape*>, int> ReadKbManifest(const std::string& pa
   std::ifstream f(path, std::ios::binary);
   if (!f) throw std::runtime_error("cannot read --kb-manifest " + path);
   const json d = json::parse(f);
-  const std::pair<const char*, const Shape*> mods[] = {
-      {"linear_attn.in_proj_qkv", &kQkv}, {"linear_attn.in_proj_z", &kZ}, {"linear_attn.out_proj", &kOutProj},
-      {"self_attn.q_proj", &kQg},         {"self_attn.k_proj", &kAttnK},  {"self_attn.v_proj", &kAttnV},
-      {"self_attn.o_proj", &kAttnO},      {"mlp.gate_proj", &kGateUp},    {"mlp.up_proj", &kGateUp},
-      {"mlp.down_proj", &kDown}};
+  const std::vector<std::pair<const char*, const Shape*>> mods =
+      g_glimmer ? std::vector<std::pair<const char*, const Shape*>>{
+                      {"self_attn.q_proj", &kGlmQ}, {"self_attn.k_proj", &kGlmK},
+                      {"self_attn.v_proj", &kGlmV}, {"self_attn.o_proj", &kGlmO},
+                      {"self_attn.gate_proj", &kGlmAG}, {"mlp.gate_proj", &kGlmGateUp},
+                      {"mlp.up_proj", &kGlmGateUp}, {"mlp.down_proj", &kGlmDown}}
+                : std::vector<std::pair<const char*, const Shape*>>{
+                      {"linear_attn.in_proj_qkv", &kQkv}, {"linear_attn.in_proj_z", &kZ},
+                      {"linear_attn.out_proj", &kOutProj}, {"self_attn.q_proj", &kQg},
+                      {"self_attn.k_proj", &kAttnK}, {"self_attn.v_proj", &kAttnV},
+                      {"self_attn.o_proj", &kAttnO}, {"mlp.gate_proj", &kGateUp},
+                      {"mlp.up_proj", &kGateUp}, {"mlp.down_proj", &kDown}};
   std::map<std::pair<int, const Shape*>, int> out;
   for (auto& kv : d.at("tensors").items()) {
     const std::string& name = kv.key();
@@ -633,6 +659,11 @@ class Bench {
         for (const Shape* s : order) linears_.push_back(Linear{L, s, 0});
         continue;
       }
+      if (g_glimmer) {
+        // Trellis-only, same seven linears on all 52 layers (window changes no dims).
+        for (const Shape* s : g_shapes) linears_.push_back(Linear{L, s, 0});
+        continue;
+      }
       const bool attn = L % 4 == 3;
       if (attn) order = {&kQg, &kAttnK, &kAttnV, &kAttnO};
       else order = {&kQkv, &kZ, &kOutProj};
@@ -659,7 +690,7 @@ class Bench {
       tb += Round256(l.TrellisBytes());
       sb += Round256(static_cast<size_t>(l.Parts()) * l.s->K * 4) + Round256(static_cast<size_t>(l.s->N) * 4);
       tk += Round256(static_cast<size_t>(l.s->N / 128) * 4);
-      if (g_gemma) continue;
+      if (g_gemma || g_glimmer) continue;
       if (l.group == 0) wb += Round256(l.BaselineBytes());
       else wb += Round256(static_cast<size_t>(l.s->N) * l.s->K / 2) +
                  Round256(static_cast<size_t>(l.s->N) * (l.s->K / l.group) * 4);
@@ -686,7 +717,7 @@ class Bench {
       l.svh = scales_->Take<float>(static_cast<size_t>(l.s->N) * 4);
       Fill(l.suh, static_cast<size_t>(l.Parts()) * l.s->K, seed++, 0x807FFFFFu, 0x3C000000u);
       Fill(l.svh, static_cast<size_t>(l.s->N), seed++, 0x807FFFFFu, 0x3F800000u);
-      if (g_gemma) continue;
+      if (g_gemma || g_glimmer) continue;
       if (l.group == 0) {
         l.wbf = base_->Take<uint16_t>(l.BaselineBytes());
         Fill(l.wbf, l.BaselineBytes() / 4, seed++, 0x807F807Fu, 0x3C003C00u);
@@ -900,7 +931,7 @@ class Bench {
       ms += Must(Chain([&] {
         for (const Linear* l : all) LaunchTrellis(*l, 1, FallbackTuning(l->s->N, l->s->K, 1), nullptr);
       }, "warm-up"), "warm-up trellis");
-      if (!g_gemma) ms += Must(ChainBaseline(all, 1, nullptr), "warm-up w4a16");   // gemma: trellis only, no baseline weights
+      if (!g_gemma && !g_glimmer) ms += Must(ChainBaseline(all, 1, nullptr), "warm-up w4a16");   // gemma/glimmer: trellis only, no baseline weights
     }
   }
 
@@ -1348,7 +1379,22 @@ class Bench {
               }
       std::sort(scored.begin(), scored.end(),
                 [](const std::pair<double, TTune>& a, const std::pair<double, TTune>& b) { return a.first < b.first; });
-      if (scored.empty()) throw std::runtime_error("joint: no legal tuning for " + KeyName(k));
+      if (scored.empty()) {
+        // No 10.1-legal tuning screens (e.g. Glimmer's 128-row k/v rank: too few waves at every
+        // Wc) -- keep production's fallback (it launches: the model runs it today). The M = 1
+        // band serves it (linear.cpp's row identity), stage 2 has nothing to compare.
+        int skg = std::max(1, std::min(4, 128 / (N / 128)));
+        while (skg > 1 && (std::get<1>(k) / 16) % (2 * skg * 2) != 0) skg /= 2;
+        const TTune fb{4, 2, 1, 1, skg, 2, 1};
+        std::printf("  joint screen %-18s (%s): no legal tuning, keeping the fallback %s\n",
+                    KeyName(k).c_str(), key_classes_.at(k).c_str(), fb.Str().c_str());
+        log["screen"][KeyName(k)] = {{"classes", key_classes_.at(k)}, {"instances", ls.size()},
+                                    {"legal", 0}, {"fallback", fb.Json()}};
+        tune[k] = fb;
+        top[k] = {};
+        weight[k] = 0.0;
+        continue;
+      }
       if (static_cast<int>(scored.size()) > args_.joint_top) scored.resize(args_.joint_top);
       json best = json::array();
       for (auto& s : scored) best.push_back({{"tuning", s.second.Json()}, {"m1_plus_m8_us", 1000 * s.first}});
@@ -1433,7 +1479,19 @@ class Bench {
     std::sort(rows.begin(), rows.end(), [&](const Row& a, const Row& b) { return rank(a) < rank(b); });
     // The linears every (N, K) serves: this run's, else the default names of the table's shapes.
     std::map<std::pair<int, int>, std::string> names =
-        g_gemma ? (args_.tp == 1 ? std::map<std::pair<int, int>, std::string>{
+        g_glimmer ? (args_.tp == 1 ? std::map<std::pair<int, int>, std::string>{
+                                         {{4096, 6656}, "glimmer.q, glimmer.attn_gate"},
+                                         {{256, 6656}, "glimmer.k, glimmer.v"},
+                                         {{6656, 4096}, "glimmer.o"},
+                                         {{39936, 6656}, "glimmer.gate_up"},
+                                         {{6656, 19968}, "glimmer.down"}}
+                                   : std::map<std::pair<int, int>, std::string>{
+                                         {{2048, 6656}, "glimmer.q, glimmer.attn_gate"},
+                                         {{128, 6656}, "glimmer.k, glimmer.v"},
+                                         {{6656, 2048}, "glimmer.o"},
+                                         {{19968, 6656}, "glimmer.gate_up"},
+                                         {{6656, 9984}, "glimmer.down"}})
+        : g_gemma ? (args_.tp == 1 ? std::map<std::pair<int, int>, std::string>{
                                        {{4096, 3840}, "gemma.q_sliding"}, {{8192, 3840}, "gemma.q_full"},
                                        {{2048, 3840}, "gemma.k_sliding, gemma.v_sliding"},
                                        {{512, 3840}, "gemma.k_full"}, {{3840, 4096}, "gemma.o_sliding"},
@@ -1486,6 +1544,12 @@ class Bench {
       if (g_gemma) {
         o << "// --group gemma: Huihui Gemma-4-12B's linears (hidden 3840, intermediate 15360; 48 layers, 5 sliding : 1\n"
              "// full), trellis only. These are candidate rows to merge into the trellis tables, not a table that\n"
+             "// replaces them.\n"
+             "//\n";
+      }
+      if (g_glimmer) {
+        o << "// --group glimmer: Muse Glimmer 1.5-30B's linears (hidden 6656, intermediate 19968; 52 layers),\n"
+             "// trellis only, KB 5. These are candidate rows to merge into the trellis tables, not a table that\n"
              "// replaces them.\n"
              "//\n";
       }
@@ -1770,8 +1834,8 @@ class Bench {
                         {"source", source.at(k)}, {"tuning", tune.at(k).Json()}};
     r["tunings"] = tj;
     WriteTunings(tune, source, LoadPrefillTunings());
-    // --group gemma has no w4a16 baseline to compare against: the rows are the product.
-    if (!g_gemma)
+    // --group gemma/glimmer has no w4a16 baseline to compare against: the rows are the product.
+    if (!g_gemma && !g_glimmer)
       for (int M : {1, 8}) r["M" + std::to_string(M)] = ReplayFullAt(M, tune);
     out_["full"] = r;
   }
@@ -1906,7 +1970,7 @@ class Bench {
       }
       // The whole chunk, paired: fallback, picks, q2ab.
       std::vector<double> c_fb, c_tn, c_q2;
-      if (g_gemma) {   // trellis only: fallback against picks, no q2ab production chain
+      if (g_gemma || g_glimmer) {   // trellis only: fallback against picks, no q2ab production chain
         for (int rep = 0; rep < args_.reps; ++rep) {
           if (rep % 2 == 0) c_fb.push_back(chunk(fb)), c_tn.push_back(chunk(tune));
           else c_tn.push_back(chunk(tune)), c_fb.push_back(chunk(fb));
@@ -2442,10 +2506,11 @@ Args ParseArgs(int argc, char** argv) {
                                "[--in-model-sclk MHz] [--alu-fraction F] [--warmup-s S] [--kb 4|mix] "
                                "[--kb-manifest json] [--tuning-file json|table]... [--joint] [--joint-all] "
                                "[--joint-top N] [--joint-reps N] [--tunings-out json] [--inc-out path] "
-                               "[--ptune-m 32,64] [--tp 1|2] [--group qwen|gemma])");
+                               "[--ptune-m 32,64] [--tp 1|2] [--group qwen|gemma|glimmer])");
     }
   }
-  if (a.group != "qwen" && a.group != "gemma") throw std::runtime_error("--group must be qwen or gemma");
+  if (a.group != "qwen" && a.group != "gemma" && a.group != "glimmer")
+    throw std::runtime_error("--group must be qwen, gemma or glimmer");
   if (a.group == "gemma") {
     // Trellis tuning rows only: the other modes compare against Qwen's w4a16 body and its extras.
     if (!a.modes_given) a.modes = {"full"};
@@ -2456,6 +2521,18 @@ Args ParseArgs(int argc, char** argv) {
       throw std::runtime_error("--group gemma: --kb 4 only (no 4.5 bpw allocation is defined for it)");
     if (!a.layers_given) a.layers = kGemmaLayers;
     if (a.layers > kGemmaLayers) throw std::runtime_error("--group gemma: --layers must be 1..48");
+  }
+  if (a.group == "glimmer") {
+    // Trellis tuning rows only (no w4a16 body to compare against); KB comes from the manifest
+    // (uniform K5 for the SharkQuant import).
+    if (!a.modes_given) a.modes = {"full"};
+    for (const std::string& m : a.modes)
+      if (m != "full" && m != "ptune")
+        throw std::runtime_error("--group glimmer serves the tuning modes only (full, ptune), not " + m);
+    if (a.kb != "mix" || a.kb_manifest.empty())
+      throw std::runtime_error("--group glimmer needs --kb mix --kb-manifest <weights_override.json>");
+    if (!a.layers_given) a.layers = kGlimmerLayers;
+    if (a.layers > kGlimmerLayers) throw std::runtime_error("--group glimmer: --layers must be 1..52");
   }
   if (a.tp != 1 && a.tp != 2) throw std::runtime_error("--tp must be 1 or 2");
   if (a.tp == 2) {
@@ -2483,8 +2560,10 @@ int main(int argc, char** argv) {
     hipStream_t st;
     R4DX_HIP_CHECK(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
     if (args.group == "gemma") SelectGemmaShapes();
+    if (args.group == "glimmer") SelectGlimmerShapes();
     if (args.tp == 2) {
       if (g_gemma) ShardGemmaTp2();
+      else if (g_glimmer) ShardGlimmerTp2();
       else ShardShapesTp2();
     }
     {

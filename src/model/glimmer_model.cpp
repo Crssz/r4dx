@@ -68,7 +68,6 @@ GlimmerModel GlimmerModel::Load(const GlimmerModelOptions& opts) {
   if (is_tp && (opts.tp_comm == nullptr || opts.tp_comm->World() != opts.tp_world || opts.tp_comm->Rank() != opts.tp_rank)) {
     throw std::invalid_argument("GlimmerModel::Load: tp_world > 1 needs a TpComm endpoint of the same world and rank");
   }
-  if (is_tp) RefuseGlimmerTrellisTp(opts.container_path, opts.layout, opts.layer_limit, "GlimmerModel::Load");
   if (opts.tp_submit_layers < 0 || opts.tp_submit_layers > 64 || opts.tp_max_inflight_units < 0 ||
       opts.tp_max_inflight_units > 64) {
     throw std::invalid_argument("GlimmerModel::Load: tp_submit_layers and tp_max_inflight_units must be in [0, 64]");

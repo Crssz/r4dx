@@ -2019,7 +2019,6 @@ int RunConvert(const AppArgs& args) {
                           : (args.record_reuse_guard || !args.reuse_from.empty())
                               ? "--record-reuse-guard / --reuse-tensors-from (the guard reads the Qwen checkpoint layout)"
                           : !args.draft_vocab_ids.empty() ? "--draft-vocab-ids (the reduced-vocab head is an MTP feature)"
-                          : !args.trellis.from.empty() ? "--trellis-from (no trellis oracle for this arch yet)"
                           : (args.audio == 1) ? "--audio (a muse_glimmer checkpoint has no audio tower)"
                           : (config.contains("quantization_config") && config.at("quantization_config").is_object())
                               ? "a quantization_config (only a bf16 checkpoint is converted)"

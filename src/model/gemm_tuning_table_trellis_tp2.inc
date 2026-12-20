@@ -74,4 +74,19 @@ static const GemmTuningRow kGemmTuningTable[] = {
     {Layout::kTrellis, 5120, 8704, 1, {1, 4, 1, 1, 1, 1, 2}, 0, 5},  // mlp.down Wc 32
     {Layout::kTrellis, 5120, 8704, 32, {1, 8, 2, 1, 0, 1, 2}, 0, 5},  // mlp.down Wc 32
     {Layout::kTrellis, 5120, 8704, 64, {1, 4, 4, 1, 0, 1, 4}, 0, 5},  // mlp.down Wc 32
+        {Layout::kTrellis, 2048, 6656, 1, {1, 8, 1, 1, 1, 1, 2}, 0, 5},  // self_attn.q_proj, self_attn.gate_proj Wc 32
+        {Layout::kTrellis, 2048, 6656, 32, {2, 8, 2, 1, 1, 1, 2}, 0, 5},  // self_attn.q_proj, self_attn.gate_proj Wc 64
+        {Layout::kTrellis, 2048, 6656, 64, {4, 8, 2, 1, 0, 1, 2}, 0, 5},  // self_attn.q_proj, self_attn.gate_proj Wc 128
+        {Layout::kTrellis, 128, 6656, 1, {4, 2, 1, 1, 1, 4, 2}, 0, 5},  // self_attn.k_proj, self_attn.v_proj Wc 128
+        {Layout::kTrellis, 128, 6656, 32, {1, 16, 2, 1, 1, 2, 1}, 0, 5},  // self_attn.k_proj, self_attn.v_proj Wc 32
+        {Layout::kTrellis, 128, 6656, 64, {1, 16, 4, 1, 1, 2, 1}, 0, 5},  // self_attn.k_proj, self_attn.v_proj Wc 32
+        {Layout::kTrellis, 6656, 2048, 1, {4, 2, 1, 1, 1, 1, 2}, 0, 5},  // self_attn.o_proj Wc 128
+        {Layout::kTrellis, 6656, 2048, 32, {4, 4, 2, 1, 1, 1, 4}, 0, 5},  // self_attn.o_proj Wc 128
+        {Layout::kTrellis, 6656, 2048, 64, {4, 4, 4, 1, 1, 1, 4}, 0, 5},  // self_attn.o_proj Wc 128
+        {Layout::kTrellis, 19968, 6656, 1, {4, 4, 1, 1, 1, 1, 4}, 0, 5},  // mlp.gate_up Wc 128
+        {Layout::kTrellis, 19968, 6656, 32, {2, 8, 2, 2, 0, 1, 1}, 0, 5},  // mlp.gate_up Wc 128
+        {Layout::kTrellis, 19968, 6656, 64, {2, 4, 4, 2, 0, 1, 1}, 0, 5},  // mlp.gate_up Wc 128
+        {Layout::kTrellis, 6656, 9984, 1, {4, 4, 1, 1, 1, 1, 1}, 0, 5},  // mlp.down Wc 128
+        {Layout::kTrellis, 6656, 9984, 32, {4, 8, 2, 2, 0, 1, 1}, 0, 5},  // mlp.down Wc 256
+        {Layout::kTrellis, 6656, 9984, 64, {4, 8, 4, 2, 0, 1, 1}, 0, 5},  // mlp.down Wc 256
 };

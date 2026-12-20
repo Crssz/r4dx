@@ -88,3 +88,15 @@ at TP=1 and TP=2 (drafter replicated per rank).
   unaffected). TP1 411 -> 1223 tok/s, TP2 664 -> 1908 tok/s at 8k ctx. Numerics: same u-order/rounding class as
   the LT path (~1e-7); 200-token greedy runs agree 97.9% (first flip 63 tokens past prefill), within the
   TP1-vs-TP2 allowance. hipBLASLt stays off (needs an unshardable ~55 GB bf16 duplicate).
+- Trellis import of a stock EXL3 checkpoint (2026-12-20): `tools/reference/shark_exl3_to_oracle.py` repacks
+  SharkQuant's `Muse-Glimmer-1.5-30B-Abliterated-EXL3-5.0bpw` (mul1, no global rotation) into an oracle-style dir
+  `r4dx-convert --trellis-from` accepts (mix form, `--trellis-allow-basis exl3`; K=6 head + vision excluded, head
+  stays w4a16, norms/embed/head from Meta bf16). 416/416 tensors verify (worst |d|/rec 3e-8; rel_weight_err median
+  0.040 vs bf16, incl. the ablation drift). TP1: 28.5 tok/s plain, 69.3 tok/s + DFlash (k=7, 33.3% accept, stock
+  drafter holds on the abliterated target).
+- Trellis TP2 (2026-12-20): the generic `ShardLoader::TrellisSlice` + existing kRows/kCols rules already cover
+  dense trellis, so enabling it was removing the two refusal gates (container + model). First dense-trellis-TP
+  arch (llama/lfm2 still refuse). TP1<->TP2 greedy bit-identical; DFlash verify agrees (round overrun only).
+  Measured `tool_trellis_gemm_bench --group glimmer` rows (KB5, 15+15 into both tables; k/v rank keeps the
+  fallback, too few waves): TP1 69.3 -> 74.0 tok/s, TP2 104.2 -> 106.0 tok/s + DFlash (red-black, k=7);
+  prefill chunks 0.75-0.79x fallback. TP2 prefill 660 tok/s (16 tok) / 1799 tok/s (1160 tok).

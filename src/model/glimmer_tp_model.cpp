@@ -147,8 +147,6 @@ std::unique_ptr<GlimmerTpModel> GlimmerTpModel::Load(const ModelOptions& opts, c
   }
   // One host copy of the selector codebooks (2 x vocab x rank bf16) for both ranks.
   if (!g.dflash_container.empty()) g.dflash_codebooks = DflashDraft::LoadHostCodebooks(g.dflash_container);
-  // docs/glimmer-plan.md 3.5: trellis is TP=1 only -- refused here, on the facade thread, before any device is touched.
-  RefuseGlimmerTrellisTp(g.container_path, g.layout, g.layer_limit, "GlimmerTpModel::Load");
   const int64_t warmup_positions = GlimmerModel::WarmupPositions(g);
   if (g.max_ctx > 0 && g.max_ctx < warmup_positions) {
     throw std::invalid_argument("GlimmerTpModel::Load: --max-ctx must be at least " + std::to_string(warmup_positions) +

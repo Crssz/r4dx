@@ -35,10 +35,6 @@ GlimmerContainer GlimmerContainer::Load(const std::string& path, const GlimmerLo
   meta.path = path;
   meta.trellis = ParseTrellisMetadata(metadata, path);
   CheckTrellisChoice(meta.trellis, /*rotated=*/false, o.layout, path);
-  if (tp && meta.trellis) {  // RefuseGlimmerTrellisTp says the same before any device work
-    throw std::invalid_argument("r4dx::model::GlimmerContainer::Load: " + path +
-                                " is a trellis container; the Glimmer trellis runs at TP=1 only");
-  }
   meta.w8a16 = CheckW8a16Choice(metadata, path, o.layout, o.lm_head_layout, Layout::kBf16);
 
   SafetensorsReader reader(Utf8ToWide(path));

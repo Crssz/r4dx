@@ -13,9 +13,8 @@
 //              mlp.gate_up (two-segment column split), mlp.down (row-parallel),
 //              attn.{k,v}_descale (fp32 [kv_heads], split by kv head) when the container has them (--kv-calib)
 //
-// Layouts: bf16, w4a16, w8a16 (TP=1 and TP=2: the w8a16 shard rule slices whole row tiles / K groups) and trellis
-// (TP=1 only, RefuseGlimmerTrellisTp: the trellis TP=2 shard rules are not built for this arch, docs/glimmer-plan.md
-// 3.5). The head is never trellis: a trellis body's head loads as w4a16 / bf16.
+// Layouts: bf16, w4a16, w8a16 and trellis (TP=1 and TP=2: the shard rules slice whole row tiles / K groups,
+// trellis through ShardLoader::TrellisSlice). The head is never trellis: a trellis body's head loads as w4a16 / bf16.
 #pragma once
 
 #include <cstdint>
@@ -103,16 +102,5 @@ class GlimmerContainer {
   std::optional<TrellisSpec> trellis_;
   core::DeviceBuffer<uint32_t> trellis_tickets_;
 };
-
-// The trellis body runs at TP=1 only (docs/glimmer-plan.md 3.5). Throws std::invalid_argument naming `who` when
-// `layout` is trellis or `path`'s header carries __metadata__.quant.trellis (a CPU header read, no HIP call). Called
-// before any device work.
-inline void RefuseGlimmerTrellisTp(const std::string& path, Layout layout, int64_t layer_limit,
-                                   const std::string& who) {
-  const bool trellis = layout == Layout::kTrellis || GlimmerContainer::Inspect(path, layer_limit).has_trellis;
-  if (!trellis) return;
-  throw std::invalid_argument(who + ": " + path + " -- a Glimmer trellis container runs at TP=1 only (--tp 1 --layout "
-                              "trellis); tensor parallelism (--tp 2) is supported for the bf16 / w8a16 Glimmer containers");
-}
 
 }  // namespace r4dx::model

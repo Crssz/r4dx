@@ -28,6 +28,7 @@ enum class Arch {
   kLlama,     // llama (Nanbeige4.3-33B): dense, every layer full GQA attention + SwiGLU MLP, untied head
   kInkling2Loop,  // inkling2_loop (Inkling-2-Mini): 24 stored layers, 6-17 looped 3x (48 visits), no RoPE, AttnRes, 128-expert MoE
   kHyV3,      // hy_v3 (Hy-MT3-30B-A3B): full GQA attention + qk_norm, dense layer 0 then 128-expert MoE + shared expert, untied head
+  kGlimmer,   // muse_glimmer (Muse Glimmer 1.5-30B): 3 sliding + 1 global gated GQA + SwiGLU MLP, untied head
 };
 
 // Stable on-disk / log spelling: `__metadata__.model_arch` for Gemma, LFM2 and qwen4_moe, "qwen3_5"
@@ -51,17 +52,21 @@ inline const char* ArchName(Arch a) {
       return "inkling2_loop";
     case Arch::kHyV3:
       return "hy_v3";
+    case Arch::kGlimmer:
+      return "muse_glimmer";
   }
   return "qwen3_5";  // unreachable: every enumerator is handled above
 }
 
 // The arch a `__metadata__` object describes:
-//   1. `model_arch` present: "gemma4_unified" -> kGemma4, "qwen4_moe" -> kQwen4Moe, "llama" -> kLlama, "qwen3_5" ->
+//   1. `model_arch` present: "gemma4_unified" -> kGemma4, "qwen4_moe" -> kQwen4Moe, "llama" -> kLlama,
+//      "muse_glimmer" -> kGlimmer, "qwen3_5" ->
 //      kQwen35, anything else throws std::runtime_error (an unknown family must not be loaded as Qwen);
 //   2. otherwise `model_config.model_type` / `model_config.architectures` naming Gemma 4
 //      ("gemma4_unified", "Gemma4UnifiedForConditionalGeneration") -> kGemma4, or naming qwen4_moe
 //      ("qwen4_moe", "Qwen4MoeForConditionalGeneration") -> kQwen4Moe, or naming Llama ("llama",
-//      "LlamaForCausalLM") -> kLlama;
+//      "LlamaForCausalLM") -> kLlama, or naming Muse Glimmer ("muse_glimmer",
+//      "MuseGlimmerForConditionalGeneration") -> kGlimmer;
 //   3. otherwise kQwen35: every container written before `model_arch` existed (and the selftest
 //      containers, which have no model_config at all).
 Arch DetectArchFromMetadata(const nlohmann::json& metadata);

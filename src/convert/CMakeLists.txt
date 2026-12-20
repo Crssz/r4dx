@@ -29,6 +29,13 @@ add_library(r4dx_convert_llama STATIC llama_layout.cpp)
 target_include_directories(r4dx_convert_llama PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(r4dx_convert_llama PUBLIC r4dx_convert)
 
+# r4dx_convert_glimmer: the Muse Glimmer 1.5 branch's tensor layout (glimmer_layout.hpp -- names, shape checks,
+# coverage audit; docs/glimmer-plan.md 4). Same shape as r4dx_convert_llama; tests/convert/test_glimmer_layout.cpp
+# drives it.
+add_library(r4dx_convert_glimmer STATIC glimmer_layout.cpp)
+target_include_directories(r4dx_convert_glimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(r4dx_convert_glimmer PUBLIC r4dx_convert)
+
 # r4dx_convert_qwen4moe: the qwen4_moe branch -- its tensor layout, coverage audit, per-(layer, class)
 # trellis KB rule and n-gram sidecar record (qwen4moe_layout.hpp), and the virtual AWQ source that
 # presents compressed-tensors pack-quantized linears as bf16 `<b>.weight` tensors (awq_source.hpp), and the
@@ -58,5 +65,5 @@ target_link_libraries(r4dx_convert_hy_v3 PUBLIC r4dx_convert)
 
 if(R4DX_BUILD_CONVERT)
   add_executable(r4dx-convert main.cpp)
-  target_link_libraries(r4dx-convert PRIVATE r4dx_convert r4dx_convert_gemma r4dx_convert_lfm2 r4dx_convert_llama r4dx_convert_qwen4moe r4dx_convert_qwen35moe r4dx_convert_inkling2 r4dx_convert_hy_v3)
+  target_link_libraries(r4dx-convert PRIVATE r4dx_convert r4dx_convert_gemma r4dx_convert_lfm2 r4dx_convert_llama r4dx_convert_glimmer r4dx_convert_qwen4moe r4dx_convert_qwen35moe r4dx_convert_inkling2 r4dx_convert_hy_v3)
 endif()

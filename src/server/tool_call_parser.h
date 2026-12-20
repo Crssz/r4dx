@@ -113,6 +113,10 @@ ToolCallParseResult ParseGemmaToolCalls(const std::string& text, const ModelDial
 // LFM2.5: `<|tool_call_start|>[name(arg=value, ...), ...]<|tool_call_end|>` spans, Python-literal values
 // (lfm2_tool_call_parser.cpp; the file comment there has the grammar and the malformed-span rules).
 ToolCallParseResult ParseLfm2ToolCalls(const std::string& text, const ModelDialect& dialect);
+// Muse Glimmer 1.5: recipient-channel generations with one ATEM calls block per tool channel
+// (glimmer_stream_parser.cpp: ParseGlimmerGeneration). Thinking text is excluded from `content`
+// (no engine pre-strip exists on the paths that call this; documented on ParseGlimmerGeneration).
+ToolCallParseResult ParseGlimmerToolCalls(const std::string& text, const ModelDialect& dialect);
 
 // Drops any parsed tool call whose name is not in `known_names` (case-sensitive, matching OpenAI
 // function-name semantics). tool_choice: "none" already removes every tool definition from the

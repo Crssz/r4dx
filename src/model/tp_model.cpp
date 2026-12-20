@@ -1315,6 +1315,14 @@ std::unique_ptr<TextModel> LoadTextModel(const ModelOptions& opts, const TpOptio
     }
     return LoadLlamaTextModel(opts, tp);
   }
+  if (arch == Arch::kGlimmer) {
+    if (pp_on) throw std::invalid_argument("LoadTextModel: --pp 2 does not support Glimmer (it has its own RunChunk)");
+    if (opts.batch_slots > 0) {
+      throw std::invalid_argument("LoadTextModel: --batch " + std::to_string(opts.batch_slots) +
+                                  " does not support Glimmer (no batched decode path; drop --batch)");
+    }
+    return LoadGlimmerTextModel(opts, tp);
+  }
   if (arch == Arch::kHyV3) {
     if (pp_on) throw std::invalid_argument("LoadTextModel: --pp 2 does not support hy_v3");
     if (opts.batch_slots > 0) throw std::invalid_argument("LoadTextModel: --batch does not support hy_v3");

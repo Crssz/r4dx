@@ -35,6 +35,13 @@ void r4dx_model_widen_bf16_to_f32(int64_t in, int64_t out, int64_t n, int64_t st
 void r4dx_model_widen_softcap_bf16_to_f32(int64_t in, int64_t out, int64_t n, float cap,
                                            int64_t stream);
 
+// Muse Glimmer 1.5's final logit scale + softcap fused into the widen (docs/glimmer-plan.md 3.5):
+// out[i] = cap * tanh(mult * bf16_to_float(in[i]) / cap), fp32 math. The multiplier is the checkpoint's
+// output_multiplier (0.1961...); the monotone argmax path skips this kernel (scale + tanh preserve order).
+// in: bf16, out: fp32.
+void r4dx_model_widen_mult_softcap_bf16_to_f32(int64_t in, int64_t out, int64_t n, float mult, float cap,
+                                                int64_t stream);
+
 // Gemma 4 bf16 KV write (docs/gemma4-plan.md 9.5: the bf16 fallback for the 8 full layers, and the
 // `--kv bf16` reference path): the bf16 twin of r4dx_kv_write_paged_fp8_hnd, no descale. k_new, v_new:
 // [T, kv_heads, head_dim] bf16. slot_mapping: [T] int32 (>= 0, or exactly -1 to skip the row).

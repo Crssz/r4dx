@@ -51,4 +51,12 @@ static const GemmTuningRow kGemmTuningTable[] = {
     {Layout::kW8a16, 64000, 2048, 1, {1, 8, 1, 1, 1}, 128},  // tp2.lm_head 207.93 us
     {Layout::kW8a16, 64000, 2048, 32, {2, 4, 2, 1, 0}, 128},  // tp2.lm_head 241.27 us
     {Layout::kW8a16, 64000, 2048, 64, {8, 4, 4, 1, 0}, 128},  // tp2.lm_head 365.69 us
+    // Muse Glimmer 1.5 (docs/glimmer.md optimization 2026-12-20): --bit-identical sweep (SK pinned, tiling only),
+    // TP=1 wide linears + TP=2 shards, WV 4 -> 1. Small linears stay on the fallback: decode is latency-bound
+    // (isolated launches), so the bench's throughput-optimal WV4/NPW4 picks lose in-model; only the wide grids
+    // (gate_up 2496 blocks, head 12628) agree bench-vs-model.
+    {Layout::kW8a16, 39936, 6656, 1, {1, 4, 1, 1, 1}, 128},  // glimmer_gate_up 468.16 us
+    {Layout::kW8a16, 202048, 6656, 1, {1, 4, 1, 1, 1}, 128},  // glimmer_head 2135.99 us
+    {Layout::kW8a16, 19968, 6656, 1, {1, 4, 1, 1, 1}, 128},  // tp2.glimmer_gate_up 229.12 us
+    {Layout::kW8a16, 101024, 6656, 1, {1, 4, 1, 1, 1}, 128},  // tp2.glimmer_head 1084.01 us
 };

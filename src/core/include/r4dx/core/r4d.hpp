@@ -134,6 +134,18 @@ inline int64_t AttnDecodeWindowScratchBytes(const ArgsW& a) {
   return r4d_attn_decode_h256_gqa2_scratch_bytes(&a);
 }
 
+// ---- attention: sliding window, head_dim 128, gqa 16, bf16 KV (Glimmer sliding layers) ----
+// Plain identity block table (no ring); window >= 1 required. Decode needs ArgsW::scratch.
+inline void AttnPrefillWindowH128Gqa16Bf16Kv(const ArgsW& a, hipStream_t stream) {
+  R4DX_R4D_CHECK("attn_prefill_h128_gqa16w_bf16kv", r4d_attn_prefill_h128_gqa16w_bf16kv(&a, stream));
+}
+inline void AttnDecodeWindowH128Gqa16Bf16Kv(const ArgsW& a, hipStream_t stream) {
+  R4DX_R4D_CHECK("attn_decode_h128_gqa16w_bf16kv", r4d_attn_decode_h128_gqa16w_bf16kv(&a, stream));
+}
+inline int64_t AttnDecodeWindowH128Gqa16ScratchBytes(const ArgsW& a) {
+  return r4d_attn_decode_h128_gqa16w_scratch_bytes(&a);
+}
+
 // ---- attention: head_dim 64, gqa 4, bf16 KV (LFM2's full-attention layers; r4d_attn_paged_h64_gqa4.hip) ----
 // Plain Args; k_descale / v_descale may be null. Decode needs Args::scratch (AttnDecodeH64ScratchBytes);
 // split-KV prefill needs it when Args::splits > 1 (AttnPrefillSplitKvH64ScratchBytes).
@@ -201,6 +213,33 @@ inline void AttnPrefillSplitKvH128Gqa8Fp8Kv(const Args& a, hipStream_t stream) {
 }
 inline void AttnDecodeH128Gqa8Fp8Kv(const Args& a, hipStream_t stream) {
   R4DX_R4D_CHECK("attn_decode_h128_gqa8_fp8kv", r4d_attn_decode_h128_gqa8_fp8kv(&a, stream));
+}
+
+// ---- attention: head_dim 128, gqa 16, bf16 or fp8 KV (Glimmer full-attention layers) ----
+// The h64_gqa4 contract at head_dim 128 / gqa 16: decode q_len <= 4.
+inline void AttnPrefillH128Gqa16Bf16Kv(const Args& a, hipStream_t stream) {
+  R4DX_R4D_CHECK("attn_prefill_h128_gqa16_bf16kv", r4d_attn_prefill_h128_gqa16_bf16kv(&a, stream));
+}
+inline void AttnPrefillSplitKvH128Gqa16Bf16Kv(const Args& a, hipStream_t stream) {
+  R4DX_R4D_CHECK("attn_prefill_splitkv_h128_gqa16_bf16kv", r4d_attn_prefill_splitkv_h128_gqa16_bf16kv(&a, stream));
+}
+inline int64_t AttnPrefillSplitKvH128Gqa16ScratchBytes(const Args& a) {
+  return r4d_attn_prefill_splitkv_h128_gqa16_scratch_bytes(&a);
+}
+inline void AttnDecodeH128Gqa16Bf16Kv(const Args& a, hipStream_t stream) {
+  R4DX_R4D_CHECK("attn_decode_h128_gqa16_bf16kv", r4d_attn_decode_h128_gqa16_bf16kv(&a, stream));
+}
+inline int64_t AttnDecodeH128Gqa16ScratchBytes(const Args& a) {
+  return r4d_attn_decode_h128_gqa16_scratch_bytes(&a);
+}
+inline void AttnPrefillH128Gqa16Fp8Kv(const Args& a, hipStream_t stream) {
+  R4DX_R4D_CHECK("attn_prefill_h128_gqa16_fp8kv", r4d_attn_prefill_h128_gqa16_fp8kv(&a, stream));
+}
+inline void AttnPrefillSplitKvH128Gqa16Fp8Kv(const Args& a, hipStream_t stream) {
+  R4DX_R4D_CHECK("attn_prefill_splitkv_h128_gqa16_fp8kv", r4d_attn_prefill_splitkv_h128_gqa16_fp8kv(&a, stream));
+}
+inline void AttnDecodeH128Gqa16Fp8Kv(const Args& a, hipStream_t stream) {
+  R4DX_R4D_CHECK("attn_decode_h128_gqa16_fp8kv", r4d_attn_decode_h128_gqa16_fp8kv(&a, stream));
 }
 
 // Every attention geometry the build serves (r4d_attn_dims reports the gqa6 one only), for validating

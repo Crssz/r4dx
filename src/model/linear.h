@@ -99,6 +99,12 @@ void SetTp2TuningForThisThread(bool enabled);
 // The calling thread's current setting (what PickTuning on this thread would use right now).
 bool Tp2TuningForThisThread();
 
+// Wide w8a16 prefill (the r4dx_iqr_w8_gemm branch in ApplyLinearUnrotated): off unless a model opts in
+// (Glimmer does at load) or R4DX_W8_WIDE=1; R4DX_W8_WIDE=0 forces it off. One WMMA launch over all M rows
+// instead of one launch per 64-row chunk; ~1e-7 norm diff, the accepted LT-path class.
+void EnableW8WidePrefill();
+bool W8WidePrefillEnabled();
+
 // Sets the calling thread's tuning flag for a scope and restores the previous value on exit, also when the scope is left by an
 // exception (docs/pp-tp2-hybrid.md 7, "Tuning scope"). The flag is thread state, but the right value is a property of the
 // MODEL a call runs (a TP rank: true; a pipeline stage or a TP=1 Model: false), so a thread that hosts two Models -- the

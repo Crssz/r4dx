@@ -141,6 +141,12 @@ set(R4DX_MODEL_SOURCES
   # LoadLlamaTextModel dispatch, and the TP=2 facade.
   llama_container.cpp
   llama_model.cpp
+  # Muse Glimmer 1.5 (docs/glimmer-plan.md G1-5..G1-8): the container loader, the gated-GQA engine, the TP=1 TextModel
+  # + the LoadGlimmerTextModel dispatch, and the TP=2 facade.
+  glimmer_container.cpp
+  glimmer_model.cpp
+  glimmer_local_text_model.cpp
+  glimmer_tp_model.cpp
   hy_v3_container.cpp
   hy_v3_model.cpp
   hy_v3_local_text_model.cpp

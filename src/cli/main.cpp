@@ -850,7 +850,8 @@ int RunMain(int argc, char** argv) {
                 container_arch != r4dx::model::Arch::kQwen35Moe &&
                 container_arch != r4dx::model::Arch::kLlama &&
                 container_arch != r4dx::model::Arch::kInkling2Loop &&
-                container_arch != r4dx::model::Arch::kHyV3) {
+                container_arch != r4dx::model::Arch::kHyV3 &&
+                container_arch != r4dx::model::Arch::kGlimmer) {
                 model = r4dx::model::LoadTextModel(opts, tpo, ppo);
             } else {
                 // docs/tp.md 2.8: a second full TP load would need twice the VRAM; Reset() drops

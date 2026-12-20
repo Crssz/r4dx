@@ -148,6 +148,7 @@ ToolCallParseResult ParseToolCalls(const std::string& text) {
 ToolCallParseResult ParseToolCalls(const std::string& text, const ModelDialect& dialect) {
   if (dialect.kind == DialectKind::kGemma4) return ParseGemmaToolCalls(text, dialect);
   if (dialect.kind == DialectKind::kLfm2) return ParseLfm2ToolCalls(text, dialect);
+  if (dialect.kind == DialectKind::kGlimmer) return ParseGlimmerToolCalls(text, dialect);
   if (dialect.kind == DialectKind::kInkling2) {
     // Typed parts: `content` is the answer text, the calls are the parsed invoke parts. The reasoning part has no slot in this
     // result (use ParseInkling2Generation / Inkling2StreamParser when it is needed) and is not part of `content`.

@@ -130,6 +130,18 @@ if(TARGET r4dx-convert)
 endif()
 add_test(NAME convert_llama_layout COMMAND convert_llama_layout)
 
+# Glimmer converter branch (src/convert/glimmer_layout.{hpp,cpp}, docs/glimmer-plan.md G1-4): the layout over the
+# tiny 4-layer geometry through a recording Kit, and -- when r4dx-convert is built -- the exe on a tiny synthetic
+# glimmer checkpoint (nested text_config, 3:1 rhythm, gate + 4 norms): exact tensor set / shapes, w8a16, --layers,
+# the header metadata, every refusal. CPU-only.
+add_executable(convert_glimmer_layout test_glimmer_layout.cpp)
+target_link_libraries(convert_glimmer_layout PRIVATE r4dx_convert_glimmer)
+if(TARGET r4dx-convert)
+  target_compile_definitions(convert_glimmer_layout PRIVATE R4DX_CONVERT_EXE="$<TARGET_FILE:r4dx-convert>")
+  add_dependencies(convert_glimmer_layout r4dx-convert)
+endif()
+add_test(NAME convert_glimmer_layout COMMAND convert_glimmer_layout)
+
 # --trellis-from on lfm2_moe (docs/lfm2-plan.md L3-2): tiny per-expert checkpoint + synthetic oracle directories, all in C++
 # (no Python, no GPU). SKIPs (77) without r4dx-convert.
 add_executable(convert_lfm2_trellis test_lfm2_trellis.cpp)

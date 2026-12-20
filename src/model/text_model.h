@@ -263,6 +263,11 @@ std::unique_ptr<TextModel> LoadLfm2TextModel(const ModelOptions& opts, const TpO
 // LlamaTpModel. TextModel::Config().arch is Arch::kLlama for what it returns.
 std::unique_ptr<TextModel> LoadLlamaTextModel(const ModelOptions& opts, const TpOptions& tp);
 
+// The Muse Glimmer 1.5 branch of LoadTextModel (arch.h: DetectArch(opts.container_path) == kGlimmer). Defined in
+// glimmer_local_text_model.cpp (docs/glimmer-plan.md 3.1): tp.world == 1 -> GlimmerLocalTextModel, tp.world == 2 ->
+// GlimmerTpModel. TextModel::Config().arch is Arch::kGlimmer for what it returns.
+std::unique_ptr<TextModel> LoadGlimmerTextModel(const ModelOptions& opts, const TpOptions& tp);
+
 // The qwen4_moe branch of LoadTextModel (arch.h: DetectArch(opts.container_path) == kQwen4Moe). Defined in
 // qwen4moe_local_text_model.cpp: tp.world must be 1 (the two cards are the model's own layer split, plan 4.11 item 4;
 // R4DX_Q4_DEVICES / R4DX_Q4_SPLIT choose them). TextModel::Config().arch is Arch::kQwen4Moe for what it returns.

@@ -619,6 +619,22 @@ if(TARGET r4dx-convert)
   add_dependencies(test_llama_container r4dx-convert)
 endif()
 add_test(NAME test_llama_container COMMAND test_llama_container)
+# test_glimmer_config (docs/glimmer-plan.md G1-1 / G1-2): GlimmerConfig::FromJson on the Muse-Glimmer-1.5-30B
+# text_config (every field, the rhythm, the NoPE globals, every refusal), GlimmerConfig::Shard at TP=2 on the real
+# geometry, ToModelConfig, DetectArch for muse_glimmer. CPU-only.
+add_executable(test_glimmer_config test_glimmer_config.cpp)
+target_link_libraries(test_glimmer_config PRIVATE r4dx_model_arch)
+add_test(NAME test_glimmer_config COMMAND test_glimmer_config)
+# test_glimmer_container (docs/glimmer-plan.md G1-5): the CPU half of the GlimmerContainer loader
+# (glimmer_container_info.h) on synthetic metadata, on a tiny bf16 container converted by r4dx-convert (when built),
+# header corruptions, and tp::RuleFor's Glimmer table on the real geometry. CPU-only.
+add_executable(test_glimmer_container test_glimmer_container.cpp)
+target_link_libraries(test_glimmer_container PRIVATE r4dx_tp_shard r4dx_convert r4dx_core)
+if(TARGET r4dx-convert)
+  target_compile_definitions(test_glimmer_container PRIVATE R4DX_CONVERT_EXE="$<TARGET_FILE:r4dx-convert>")
+  add_dependencies(test_glimmer_container r4dx-convert)
+endif()
+add_test(NAME test_glimmer_container COMMAND test_glimmer_container)
 
 add_executable(test_lfm2_config test_lfm2_config.cpp)
 target_link_libraries(test_lfm2_config PRIVATE r4dx_model_arch)
@@ -653,6 +669,31 @@ add_executable(test_llama_tiny_e2e test_llama_tiny_e2e.cpp)
 target_link_libraries(test_llama_tiny_e2e PRIVATE r4dx_model r4dx_convert r4dx_core r4d_core)
 add_test(NAME llama_tiny_e2e COMMAND test_llama_tiny_e2e)
 set_tests_properties(llama_tiny_e2e PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=1" SKIP_RETURN_CODE 77)
+#   glimmer_tiny_e2e    test_glimmer_tiny_e2e.cpp (docs/glimmer-plan.md G1-9 / G1-11): the Muse Glimmer 1.5 stack on a
+#                       tiny synthetic checkpoint converted in-test by r4dx-convert (no Python, no HF goldens): layers 0
+#                       (sliding) and 3 (global) vs an fp32 CPU reference of the exact HF math, LoadTextModel TP=1
+#                       determinism / greedy / checkpoint, TP=2 emulate agreement. GPU test, one device.
+add_executable(test_glimmer_tiny_e2e test_glimmer_tiny_e2e.cpp)
+target_link_libraries(test_glimmer_tiny_e2e PRIVATE r4dx_model r4dx_convert r4dx_core r4d_core)
+if(TARGET r4dx-convert)
+  target_compile_definitions(test_glimmer_tiny_e2e PRIVATE R4DX_CONVERT_EXE="$<TARGET_FILE:r4dx-convert>")
+  add_dependencies(test_glimmer_tiny_e2e r4dx-convert)
+endif()
+add_test(NAME glimmer_tiny_e2e COMMAND test_glimmer_tiny_e2e)
+set_tests_properties(glimmer_tiny_e2e PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=1" SKIP_RETURN_CODE 77)
+#   glimmer_dflash_e2e  test_glimmer_dflash_e2e.cpp (docs/glimmer-plan.md G1-11): Muse Glimmer 1.5 + its speculative
+#                       drafter, on tiny synthetic fixtures converted in-test by r4dx-convert (no Python, no HF
+#                       goldens): a tiny DFlash2DraftModel HF dir converts via --dflash-hf, the DFlash round (greedy and
+#                       sampled) emits exactly what the same number of plain steps would, the injection toggle throws /
+#                       recovers. GPU test, one device.
+add_executable(test_glimmer_dflash_e2e test_glimmer_dflash_e2e.cpp)
+target_link_libraries(test_glimmer_dflash_e2e PRIVATE r4dx_model r4dx_convert r4dx_core r4d_core)
+if(TARGET r4dx-convert)
+  target_compile_definitions(test_glimmer_dflash_e2e PRIVATE R4DX_CONVERT_EXE="$<TARGET_FILE:r4dx-convert>")
+  add_dependencies(test_glimmer_dflash_e2e r4dx-convert)
+endif()
+add_test(NAME glimmer_dflash_e2e COMMAND test_glimmer_dflash_e2e)
+set_tests_properties(glimmer_dflash_e2e PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=1" SKIP_RETURN_CODE 77)
 add_executable(test_lfm2_tiny_e2e test_lfm2_tiny_e2e.cpp)
 target_link_libraries(test_lfm2_tiny_e2e PRIVATE r4dx_model r4dx_convert r4dx_core r4d_core)
 add_test(NAME lfm2_tiny_e2e COMMAND test_lfm2_tiny_e2e)

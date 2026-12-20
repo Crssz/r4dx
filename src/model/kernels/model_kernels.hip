@@ -33,6 +33,12 @@ __global__ void WidenSoftcapBf16ToF32Kernel(const uint16_t* __restrict__ in, flo
   if (i < n) out[i] = cap * tanhf(Bf16ToFloat(in[i]) / cap);
 }
 
+__global__ void WidenMultSoftcapBf16ToF32Kernel(const uint16_t* __restrict__ in, float* __restrict__ out,
+                                                int64_t n, float mult, float cap) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) out[i] = cap * tanhf(mult * Bf16ToFloat(in[i]) / cap);
+}
+
 __global__ void KvWriteBf16Kernel(const uint16_t* __restrict__ k_new, const uint16_t* __restrict__ v_new,
                                   const int* __restrict__ slots, uint16_t* __restrict__ cache,
                                   int kv_heads, int head_dim, int block_size, int64_t block_stride,
@@ -98,6 +104,15 @@ extern "C" void r4dx_model_widen_softcap_bf16_to_f32(int64_t in, int64_t out, in
   hipLaunchKernelGGL(WidenSoftcapBf16ToF32Kernel, dim3(static_cast<unsigned int>(blocks)),
                       dim3(kBlock), 0, reinterpret_cast<hipStream_t>(stream),
                       reinterpret_cast<const uint16_t*>(in), reinterpret_cast<float*>(out), n, cap);
+}
+
+extern "C" void r4dx_model_widen_mult_softcap_bf16_to_f32(int64_t in, int64_t out, int64_t n, float mult,
+                                                           float cap, int64_t stream) {
+  if (n <= 0) return;
+  const int64_t blocks = (n + kBlock - 1) / kBlock;
+  hipLaunchKernelGGL(WidenMultSoftcapBf16ToF32Kernel, dim3(static_cast<unsigned int>(blocks)),
+                      dim3(kBlock), 0, reinterpret_cast<hipStream_t>(stream),
+                      reinterpret_cast<const uint16_t*>(in), reinterpret_cast<float*>(out), n, mult, cap);
 }
 
 extern "C" void r4dx_model_kv_write_paged_bf16_hnd(int64_t k_new, int64_t v_new, int64_t slot_mapping,

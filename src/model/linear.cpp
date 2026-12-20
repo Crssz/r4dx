@@ -1166,6 +1166,23 @@ void ApplyLinear(hipStream_t stream, core::Arena& arena, const QuantLinear& w, c
   }
 }
 
+namespace {
+bool g_w8_wide_prefill = false;
+// Off unless a model opts in (EnableW8WidePrefill) or R4DX_W8_WIDE=1; R4DX_W8_WIDE=0 forces it off.
+bool W8WidePrefillArmed() {
+  static const int force = [] {
+    const char* e = std::getenv("R4DX_W8_WIDE");
+    if (e == nullptr) return 0;
+    return std::string(e) == "1" ? 1 : -1;
+  }();
+  if (force != 0) return force > 0;
+  return g_w8_wide_prefill;
+}
+}  // namespace
+
+void EnableW8WidePrefill() { g_w8_wide_prefill = true; }
+bool W8WidePrefillEnabled() { return W8WidePrefillArmed(); }
+
 void ApplyLinearW4a4Pair(hipStream_t stream, core::Arena& arena, const QuantLinear& w0,
                          const QuantLinear& w1, const uint16_t* x, uint16_t* y0, uint16_t* y1,
                          int64_t M) {
@@ -1590,6 +1607,22 @@ static void ApplyLinearUnrotated(hipStream_t stream, core::Arena& arena, const Q
         break;
       }
     }
+  }
+
+  // Wide w8a16 prefill (unrotated, group 128, arch-opted-in via EnableW8WidePrefill): one WMMA launch over
+  // all M rows instead of one launch per 64-row chunk (docs/w8a16.md 6.1; the rotated path's branch in
+  // ApplyLinear). Numerics: the same u-order accumulation, per-group scale and single final rounding as
+  // r4dx_gemm_w8a16_nt_m64 -- expect ~1e-7 norm diff, the accepted LT-path class. pre == nullptr only (a
+  // fused producer's operand is for the chunked path).
+  if (w.layout == Layout::kW8a16 && W8WidePrefillArmed() && pre == nullptr && M > 64 && K % 128 == 0 &&
+      N % 16 == 0 && w.w8a16_group == 128 && !w.w8_wq.empty() && !w.w8_ws.empty()) {
+    DebugProbe* const probe = DebugProbe::Linears();
+    if (probe != nullptr) probe->MarkInput(s);
+    r4dx_iqr_w8_gemm(reinterpret_cast<int64_t>(x), reinterpret_cast<int64_t>(w.w8_wq.data()),
+                     reinterpret_cast<int64_t>(w.w8_ws.data()), reinterpret_cast<int64_t>(y),
+                     static_cast<int>(M), static_cast<int>(K), static_cast<int>(N),
+                     reinterpret_cast<int64_t>(s));
+    return;
   }
 
   for (int64_t m0 = 0; m0 < M; m0 += w4_step) {

@@ -17,6 +17,7 @@
 #include "r4dx/kernels/rep_penalty.hpp"
 #include "r4dx/kernels/sampler.hpp"
 #include "inkling2_stream_parser.h"  // structured_parts dialects (Inkling-2): the typed-part stream parser + request normalisation
+#include "glimmer_stream_parser.h"   // structured_parts dialects (Glimmer): the recipient-channel stream parser + request normalisation
 #include "reasoning_splitter.h"
 #include "tool_call_parser.h"
 #include "tool_stream_gate.h"
@@ -580,11 +581,23 @@ void Engine::RunRequest(PendingRequest& req, r4dx::model::TextModel* port) {
       if (dialect.structured_parts) {
         // Inkling-2: the template takes a level name or a number (not Qwen's three levels), enable_thinking=false means effort
         // "none", and the template has no generation prompt (so the checkpoint suffix is empty, see CheckpointSuffix).
+        //
+        // Glimmer: the template raises on a JSON-string tool_calls[].function.arguments (canonicalized here, key order
+        // kept) and takes reasoning_effort low|medium|high|xhigh. A client "high" arrives as template_effort "xhigh"
+        // (TemplateEffortFor's Qwen mapping); an explicit chat_template_kwargs.reasoning_effort still wins, so all four
+        // levels are reachable exactly.
         try {
-          CanonicalizeInkling2Messages(messages);
-          const std::optional<r4dx::ChatJson> effort =
-              ResolveInkling2ReasoningEffort(extra_context, std::optional<bool>(enable_thinking), req.thinking.request_effort);
-          if (effort) extra_context["reasoning_effort"] = *effort;
+          if (dialect.kind == DialectKind::kGlimmer) {
+            CanonicalizeGlimmerMessages(messages);
+            if (req.thinking.template_effort && !extra_context.contains("reasoning_effort")) {
+              extra_context["reasoning_effort"] = *req.thinking.template_effort;
+            }
+          } else {
+            CanonicalizeInkling2Messages(messages);
+            const std::optional<r4dx::ChatJson> effort = ResolveInkling2ReasoningEffort(
+                extra_context, std::optional<bool>(enable_thinking), req.thinking.request_effort);
+            if (effort) extra_context["reasoning_effort"] = *effort;
+          }
         } catch (const std::invalid_argument& e) {
           note_error(400);
           req.sink->OnError(400, e.what());
@@ -1073,10 +1086,20 @@ void Engine::RunRequest(PendingRequest& req, r4dx::model::TextModel* port) {
     ReasoningLocator locator(dialect.reasoning, reasoning_start);
     bool reasoning_open = locator.reasoning_open();
     int64_t reasoning_tokens = 0;
-    // Inkling-2 (structured): the typed-part parser fed by `forward` below. `reasoning_start` is kAnswer for this dialect, so the
-    // locator above is inert (no reasoning-gated stop search, think_end 0); usage.reasoning_tokens is counted from the parser's
-    // thinking state instead. Tool calls are collected and delivered once, before OnDone, exactly like the other dialects'.
-    Inkling2StreamParser structured_parser;
+    // Inkling-2 / Glimmer (structured): the typed-part parser fed by `forward` below. `reasoning_start` is kAnswer for both
+    // dialects, so the locator above is inert (no reasoning-gated stop search, think_end 0); usage.reasoning_tokens is counted
+    // from the parser's thinking state instead. Tool calls are collected and delivered once, before OnDone, exactly like the
+    // other dialects'. Both parsers emit the engine's one structured event shape (GlimmerStreamParser::Event is that alias).
+    Inkling2StreamParser inkling_parser;
+    GlimmerStreamParser glimmer_parser;
+    const bool structured_glimmer = dialect.kind == DialectKind::kGlimmer;
+    auto StructuredPush = [&](std::string_view piece) {
+      return structured_glimmer ? glimmer_parser.Push(piece) : inkling_parser.Push(piece);
+    };
+    auto StructuredFinish = [&] { return structured_glimmer ? glimmer_parser.Finish() : inkling_parser.Finish(); };
+    auto StructuredInThinking = [&] {
+      return structured_glimmer ? glimmer_parser.in_thinking() : inkling_parser.in_thinking();
+    };
     std::vector<ToolCallOut> structured_calls;
     bool structured_prev_thinking = false;
     size_t structured_counted = 0;
@@ -1105,7 +1128,7 @@ void Engine::RunRequest(PendingRequest& req, r4dx::model::TextModel* port) {
     auto NoteReasoningProgress = [&]() {
       if (structured) {
         // A token is a reasoning token when it opened, sat inside, or closed a thinking part (called after every generated token).
-        const bool now = structured_parser.in_thinking();
+        const bool now = StructuredInThinking();
         if (structured_counted < generated_tokens.size()) {
           if (structured_prev_thinking || now) ++reasoning_tokens;
           structured_counted = generated_tokens.size();
@@ -1193,7 +1216,7 @@ void Engine::RunRequest(PendingRequest& req, r4dx::model::TextModel* port) {
     // The one per-request router every EmitToken call below hands its surviving text to.
     auto forward = [&](const std::string& text) {
       if (structured) {
-        DispatchStructured(structured_parser.Push(text));
+        DispatchStructured(StructuredPush(text));
         return;
       }
       if (!tool_mode) {
@@ -1503,7 +1526,7 @@ void Engine::RunRequest(PendingRequest& req, r4dx::model::TextModel* port) {
     if (structured) {
       // End of generation (EOS, max_tokens, --stop, cancel): flush the parser's held bytes; a part cut off here keeps what was
       // streamed (reasoning / text), a cut-off tool call degrades to content (had_malformed). Then the tool calls, whole, once.
-      DispatchStructured(structured_parser.Finish());
+      DispatchStructured(StructuredFinish());
       std::vector<std::string> known_names;
       for (const auto& t : req.tools) {
         if (t.is_object() && t.contains("function") && t.at("function").is_object() &&

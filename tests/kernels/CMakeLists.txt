@@ -228,6 +228,14 @@ add_executable(test_attn_h128_gqa7 test_attn_h128_gqa7.cpp)
 target_link_libraries(test_attn_h128_gqa7 PRIVATE r4dx_model_attention r4dx_core r4dx_kernels r4d_core)
 add_test(NAME test_attn_h128_gqa7 COMMAND test_attn_h128_gqa7)
 set_tests_properties(test_attn_h128_gqa7 PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=1")
+# libr4d's head_dim 128 / gqa 16 bf16-KV attention, plain + sliding-window (docs/glimmer.md optimization; `ctest -R
+# attn_h128_gqa16`): the Glimmer geometry (32 q / 2 kv heads, scale 3.87/sqrt(128)) against the stage-0 reference
+# kernel: decode q_len 1..4, prefill tails, split-KV counts, windowed decode/prefill at the real window 2048 and
+# small windows, plus the entry points' negative return codes.
+add_executable(test_attn_h128_gqa16 test_attn_h128_gqa16.cpp)
+target_link_libraries(test_attn_h128_gqa16 PRIVATE r4dx_model_attention r4dx_core r4dx_kernels r4d_core)
+add_test(NAME test_attn_h128_gqa16 COMMAND test_attn_h128_gqa16)
+set_tests_properties(test_attn_h128_gqa16 PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=1")
 # tool_attn_h64_bench: the same kernels vs the reference kernel, time and KV GB/s at 2k / 8k / 32k / 128k (not a ctest):
 # $env:HIP_VISIBLE_DEVICES='1'; build\win-hip\tests\kernels\tool_attn_h64_bench.exe
 add_executable(tool_attn_h64_bench tool_attn_h64_bench.cpp)

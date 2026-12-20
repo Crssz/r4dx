@@ -118,6 +118,19 @@ void r4d_attn_dims(int* head_dim, int* gqa, int* block_size, int* max_decode_row
 int  r4d_attn_prefill_h256_gqa2_fp8kv (const R4DArgsW* a, hipStream_t stream);
 int  r4d_attn_decode_h256_gqa2_fp8kv  (const R4DArgsW* a, hipStream_t stream);
 int64_t r4d_attn_decode_h256_gqa2_scratch_bytes(const R4DArgsW* a);
+// ---- attention: sliding window, head_dim 128, gqa 16, bf16 KV (r4d_attn_paged_h128_gqa16w.hip) --------
+// The Muse Glimmer 1.5 sliding layers (32 q heads / 2 KV heads, window 2048, RoPE). The gqa6-family
+// contract at head_dim 128 / gqa 16 with WIN = 1 (r4d_attn_window.h): key kpos is visible to the query
+// at qpos iff kpos <= qpos and kpos > qpos - W (a->window = W; R4DArgsW). No KV ring: a plain identity
+// block table (the gqa2 zero-init requirement is about ring aliasing). Prefill: 8 queries per workgroup
+// (8 warps x 16 rows / gqa 16), 48-key tiles. Decode: split-KV over the window's tiles only, at most 64
+// query rows (q_len <= 4 at gqa 16); the split law sees min(max_ctx, W + q_len + 16). Needs a->scratch
+// (r4d_attn_decode_h128_gqa16w_scratch_bytes). Return 0 on success, negative on a shape this
+// instantiation does not serve (-1 head_dim / block_size, -2 gqa, -4 too many query rows, -5 scratch
+// missing, -6 window < 1).
+int  r4d_attn_prefill_h128_gqa16w_bf16kv (const R4DArgsW* a, hipStream_t stream);
+int  r4d_attn_decode_h128_gqa16w_bf16kv  (const R4DArgsW* a, hipStream_t stream);
+int64_t r4d_attn_decode_h128_gqa16w_scratch_bytes(const R4DArgsW* a);
 // ---- attention: head_dim 64, gqa 4, bf16 KV (r4d_attn_paged_h64_gqa4.hip) ---------------------------
 // The same kernels as the gqa6 family, compiled for head_dim 64 with 4 queries per KV head and a bf16
 // paged cache (LFM2's full-attention layers). Everything else is the family's contract: paged block 16,
@@ -156,6 +169,23 @@ int64_t r4d_attn_decode_h128_gqa8_scratch_bytes(const R4DArgs* a);
 int  r4d_attn_prefill_h128_gqa8_fp8kv         (const R4DArgs* a, hipStream_t stream);
 int  r4d_attn_prefill_splitkv_h128_gqa8_fp8kv (const R4DArgs* a, hipStream_t stream);
 int  r4d_attn_decode_h128_gqa8_fp8kv          (const R4DArgs* a, hipStream_t stream);
+// ---- attention: head_dim 128, gqa 16, bf16 or fp8 KV (r4d_attn_paged_h128_gqa16.hip) -----------------
+// The Muse Glimmer 1.5 full-attention (NoPE global) layers: 32 q heads / 2 KV heads. Everything else is
+// the gqa6 contract: paged block 16, bf16 query, causal, varlen; k_descale / v_descale may be null (1.0)
+// for bf16 KV, required per-(seq, head) scales for fp8. Prefill: 16 queries per workgroup (16 warps x 16
+// rows / gqa 16), 64-key tiles. Split-KV prefill: the gqa6 contract (caller's split count clamped to 64,
+// <= 1 is the plain launch, fp32 partials in a->scratch). Decode: split-KV, at most 64 query rows
+// (q_len <= 4 at gqa 16; plain decode is T = 1, speculative verify runs one q_len = 1 launch per row),
+// a->splits 0 = the unit's split law; needs a->scratch. Return 0 on success, negative on a shape this
+// instantiation does not serve (-1 head_dim / block_size, -2 gqa, -4 query rows, -5 scratch missing).
+int  r4d_attn_prefill_h128_gqa16_bf16kv        (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_prefill_splitkv_h128_gqa16_bf16kv(const R4DArgs* a, hipStream_t stream);
+int64_t r4d_attn_prefill_splitkv_h128_gqa16_scratch_bytes(const R4DArgs* a);
+int  r4d_attn_decode_h128_gqa16_bf16kv         (const R4DArgs* a, hipStream_t stream);
+int64_t r4d_attn_decode_h128_gqa16_scratch_bytes(const R4DArgs* a);
+int  r4d_attn_prefill_h128_gqa16_fp8kv         (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_prefill_splitkv_h128_gqa16_fp8kv (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_decode_h128_gqa16_fp8kv          (const R4DArgs* a, hipStream_t stream);
 // ---- attention: head_dim 256, gqa 16, fp8 KV (r4d_attn_paged_h256_gqa16.hip) -------------------------
 // The same kernels as the gqa6 family, compiled for head_dim 256 with 16 queries per KV head (the full-attention
 // layers of the Qwen3.5 MoE family: 32 q heads / 2 KV heads). Everything else is the gqa6 contract: paged block 16,

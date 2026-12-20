@@ -4,6 +4,7 @@
 #include <fstream>
 #include <iterator>
 
+#include "glimmer_stream_parser.h"
 #include "inkling2_stream_parser.h"
 #include "nlohmann/json.hpp"
 
@@ -137,6 +138,37 @@ ModelDialect MakeInkling2() {
   return d;
 }
 
+ModelDialect MakeGlimmer() {
+  // docs/glimmer-plan.md section 5; every fact below is read from the checkpoint's chat_template.jinja /
+  // generation_config.json / tokenizer_config.json response_template. The model writes recipient channels:
+  // `<|start|>assistant to=self<|message|>` thinking ... `<|eom|>` then `<|start|>assistant to=user<|message|>`
+  // answer ... `<|eot|>` (or `to=<tool>` with an `<atem:function_calls>` block), after the generation prompt's
+  // bare `<|start|>assistant`.
+  ModelDialect d;
+  d.kind = DialectKind::kGlimmer;
+  d.name = "glimmer";
+  d.reasoning.open = "to=self<|message|>";
+  d.reasoning.close = "<|eom|>";
+  d.reasoning.skip_blank_after_close = true;
+  d.prompt_reasoning_open = "";
+  d.prompt_reasoning_closed = "";
+  d.tool_open = "<atem:function_calls>";
+  d.tool_close = "</atem:invoke>";
+  // The typed-part parser (glimmer_stream_parser.h) needs the channel framing intact; `<|eot|>` (an EOS id)
+  // is dropped by the decoder instead -- generation stops on the id, so the text never carries it.
+  d.keep_special_on_decode = GlimmerKeepSpecial();
+  d.chat_template_polyfills = false;  // the template renders as written (strftime guard, raise_exception)
+  d.bos_on_raw_prompt = false;        // chat prompts carry the template's bos_token; raw prompts go as written
+  d.has_reasoning_effort = true;      // low | medium | high | xhigh (default xhigh)
+  d.structured_parts = true;          // recipient channels are typed parts (the structured engine path, like Inkling-2)
+  d.sampling.temperature = 1.0f;      // generation_config.json
+  d.sampling.top_p = 0.95f;
+  d.sampling.top_k = 64;
+  d.eos_ids = {200001, 200008};  // generation_config.json: <|end_of_text|>, <|eom|>
+  d.default_tokenizer_dir = r4dx::ModelsPath("meta-models/Muse-Glimmer-1.5-30B-tok");
+  return d;
+}
+
 ModelDialect MakeHyV3() {
   ModelDialect d;
   d.kind = DialectKind::kHyV3;
@@ -193,6 +225,11 @@ const ModelDialect& HyV3Dialect() {
   return d;
 }
 
+const ModelDialect& GlimmerDialect() {
+  static const ModelDialect d = MakeGlimmer();
+  return d;
+}
+
 const ModelDialect& DialectFor(DialectKind kind) {
   switch (kind) {
     case DialectKind::kGemma4:
@@ -207,6 +244,8 @@ const ModelDialect& DialectFor(DialectKind kind) {
       return Inkling2Dialect();
     case DialectKind::kHyV3:
       return HyV3Dialect();
+    case DialectKind::kGlimmer:
+      return GlimmerDialect();
     case DialectKind::kQwen35:
       break;
   }
@@ -242,11 +281,15 @@ bool ParseDialectName(std::string_view s, DialectKind* out) {
     if (out) *out = DialectKind::kHyV3;
     return true;
   }
+  if (s == "glimmer") {
+    if (out) *out = DialectKind::kGlimmer;
+    return true;
+  }
   return false;
 }
 
 DialectKind DetectDialect(std::string_view tokenizer_config_json, bool has_turn_token, bool has_tool_call_token,
-                          bool has_inkling2_tokens) {
+                          bool has_inkling2_tokens, bool has_glimmer_tokens) {
   bool gemma = has_turn_token;
   bool lfm2_bos = false, nanbeige = false, qwen4_moe = false;
   const nlohmann::json j = nlohmann::json::parse(tokenizer_config_json.begin(), tokenizer_config_json.end(),
@@ -273,6 +316,7 @@ DialectKind DetectDialect(std::string_view tokenizer_config_json, bool has_turn_
   if (gemma) return DialectKind::kGemma4;
   if (lfm2_bos && has_tool_call_token) return DialectKind::kLfm2;
   if (has_inkling2_tokens) return DialectKind::kInkling2;
+  if (has_glimmer_tokens) return DialectKind::kGlimmer;
   if (nanbeige) return DialectKind::kNanbeige;
   if (qwen4_moe) return DialectKind::kQwen4Moe;
   return DialectKind::kQwen35;
@@ -321,6 +365,7 @@ DialectKind ResolveDialectKindForArch(std::optional<DialectKind> requested, cons
     if (container_arch == "llama") return DialectKind::kNanbeige;
     if (ArchNameIsInkling2(container_arch)) return DialectKind::kInkling2;
     if (container_arch == "hy_v3") return DialectKind::kHyV3;
+    if (ArchNameIsGlimmer(container_arch)) return DialectKind::kGlimmer;
     return container_is_gemma ? DialectKind::kGemma4 : container_is_lfm2 ? DialectKind::kLfm2 : qwen_kind;
   }
   const std::string config = ReadFileIfPresent(JoinPath(resolved_tok_dir, "tokenizer_config.json"));
@@ -334,7 +379,9 @@ DialectKind ResolveDialectKindForArch(std::optional<DialectKind> requested, cons
   const bool has_tool_call_token = vocab.find("\"<|tool_call_start|>\"") != std::string::npos;
   const bool has_inkling2_tokens = vocab.find("\"<|message_model|>\"") != std::string::npos &&
                                    vocab.find("\"<|content_model_end_sampling|>\"") != std::string::npos;
-  const DialectKind detected = DetectDialect(config, has_turn_token, has_tool_call_token, has_inkling2_tokens);
+  const bool has_glimmer_tokens = vocab.find("\"<|start|>\"") != std::string::npos;
+  const DialectKind detected =
+      DetectDialect(config, has_turn_token, has_tool_call_token, has_inkling2_tokens, has_glimmer_tokens);
   // The tokenizer says Gemma or LFM2: that wins. Otherwise it is a Qwen tokenizer, and the container picks which Qwen dialect.
   if (detected == DialectKind::kQwen35) return qwen_kind;
   return detected;
@@ -350,6 +397,8 @@ std::string ResolveTokenizerDir(const ModelDialect& d, const std::string& reques
 bool ArchNameIsLfm2(std::string_view model_arch) { return model_arch.substr(0, 4) == "lfm2"; }
 
 bool ArchNameIsInkling2(std::string_view model_arch) { return model_arch == "inkling2_loop"; }
+
+bool ArchNameIsGlimmer(std::string_view model_arch) { return model_arch == "muse_glimmer"; }
 
 std::string CheckDefaultTokenizerDir(const ModelDialect& d, const std::string& resolved_dir, bool user_given) {
   if (user_given) return "";
@@ -439,10 +488,22 @@ std::string CheckDialectAgainstArch(const ModelDialect& d, std::string_view mode
   if (d.kind != DialectKind::kHyV3 && arch_is_hy_v3) {
     return std::string("dialect ") + d.name + " does not match model architecture 'hy_v3' (pass --dialect hy_v3)";
   }
+  // Glimmer likewise: the recipient-channel output, the <atem:*> tool blocks and EOS [200001, 200008] are this
+  // checkpoint's alone.
+  const bool arch_is_glimmer = ArchNameIsGlimmer(model_arch);
+  if (d.kind == DialectKind::kGlimmer && !arch_is_glimmer) {
+    return std::string("dialect glimmer does not match model architecture '") + std::string(model_arch) + "'";
+  }
+  if (d.kind != DialectKind::kGlimmer && arch_is_glimmer) {
+    return std::string("dialect ") + d.name + " does not match model architecture 'muse_glimmer' (pass --dialect glimmer)";
+  }
   return "";
 }
 
 bool ModelDialect::ReasoningOpenInPrompt(bool enable_thinking, std::string_view rendered_prompt) const {
+  // Glimmer's reasoning span is never open in the prompt (it ends with the bare `<|start|>assistant` generation
+  // prompt); the empty prompt_reasoning_open would make EndsWith true for every prompt.
+  if (kind == DialectKind::kGlimmer) return false;
   return enable_thinking && EndsWith(rendered_prompt, prompt_reasoning_open);
 }
 
@@ -453,6 +514,10 @@ ReasoningSplitter::StartState ModelDialect::ReasoningStart(bool enable_thinking,
   if (kind == DialectKind::kInkling2) return S::kAnswer;
   if (kind == DialectKind::kGemma4) {
     return ReasoningOpenInPrompt(enable_thinking, rendered_prompt) ? S::kInReasoning : S::kExpectOpener;
+  }
+  if (kind == DialectKind::kGlimmer) {
+    // Structured: the typed-part parser owns thinking (the locator stays inert, as for Inkling-2).
+    return S::kAnswer;
   }
   // Qwen and LFM2: the opener is in the prompt, generated text starts inside the reasoning span (LFM2
   // always thinks: forces_thinking makes enable_thinking true upstream).

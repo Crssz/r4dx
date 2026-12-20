@@ -21,6 +21,7 @@ set(R4DX_SERVER_TESTS
   test_gemma_tool_call_parser
   test_gemma_tool_stream_gate
   test_lfm2_tool_call_parser
+  test_glimmer_dialect
 )
 
 foreach(t ${R4DX_SERVER_TESTS})

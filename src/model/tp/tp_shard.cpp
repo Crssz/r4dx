@@ -225,6 +225,30 @@ bool LookupLfm2LayerRule(const std::string& s, const ModelConfig& g, int64_t lay
   return true;
 }
 
+// Muse Glimmer 1.5 (docs/glimmer-plan.md 3.4): every layer is gated GQA attention + a SwiGLU MLP. q / k / v / gate
+// column-parallel by head, o row-parallel, mlp gate|up two-segment column split, down row-parallel; the four sandwich
+// norms replicated. The layer kind (sliding vs full) changes the kernel's window, not the sharding.
+bool LookupGlimmerLayerRule(const std::string& s, const ModelConfig& g, ShardRule* rule) {
+  if (s == "input_norm" || s == "post_attn_norm" || s == "pre_ffn_norm" || s == "post_ffn_norm") {
+    *rule = Replicate();
+  } else if (s == "attn.q" || s == "attn.gate") {
+    *rule = Rows({g.num_attention_heads * g.head_dim});
+  } else if (s == "attn.k" || s == "attn.v") {
+    *rule = Rows({g.num_key_value_heads * g.head_dim});
+  } else if (s == "attn.k_descale" || s == "attn.v_descale") {
+    *rule = Rows({g.num_key_value_heads});  // fp8 KV: each rank keeps its own kv heads' scales
+  } else if (s == "attn.o") {
+    *rule = Cols(g.num_attention_heads * g.head_dim);
+  } else if (s == "mlp.gate_up") {
+    *rule = Rows({g.intermediate_size, g.intermediate_size});
+  } else if (s == "mlp.down") {
+    *rule = Cols(g.intermediate_size);
+  } else {
+    return false;
+  }
+  return true;
+}
+
 // Dense Llama (docs/nanbeige-plan.md 3.4): every layer is full attention + a SwiGLU MLP. q / k / v column-parallel by
 // head, o row-parallel, gate|up two-segment column split, down row-parallel; the norms replicated.
 bool LookupLlamaLayerRule(const std::string& s, const ModelConfig& g, ShardRule* rule) {
@@ -457,6 +481,10 @@ ShardRule RuleFor(const std::string& base, const ModelConfig& global) {
       if (!LookupLlamaLayerRule(base.substr(q + 1), global, &rule)) unknown();
       return rule;
     }
+    if (global.arch == Arch::kGlimmer) {
+      if (!LookupGlimmerLayerRule(base.substr(q + 1), global, &rule)) unknown();
+      return rule;
+    }
     LayerKind kind;
     const std::string suffix = base.substr(q + 1);
     const bool known = global.arch == Arch::kQwen35Moe  ? LookupQwen35MoeLayerRule(suffix, global, &rule, &kind)
@@ -499,9 +527,14 @@ ShardRule RuleFor(const std::string& base, const ModelConfig& global) {
       unknown();
     }
   }
-  // Neither has the dense Llama; nor vision / dflash prefixes (no tower, no drafter yet).
+  // Neither has the dense Llama; nor vision / dflash prefixes (no tower, no drafter yet). Glimmer is the same, plus
+  // its audio prefix (no audio tower either).
   if (global.arch == Arch::kLlama && (StartsWith(base, "mtp.") || StartsWith(base, "rotation.") ||
                                       StartsWith(base, "vision.") || StartsWith(base, "dflash.")))
+    unknown();
+  if (global.arch == Arch::kGlimmer && (StartsWith(base, "mtp.") || StartsWith(base, "rotation.") ||
+                                        StartsWith(base, "vision.") || StartsWith(base, "dflash.") ||
+                                        StartsWith(base, "audio.")))
     unknown();
 
   if (StartsWith(base, "mtp.")) {

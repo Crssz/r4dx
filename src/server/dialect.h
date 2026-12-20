@@ -19,7 +19,7 @@
 
 namespace r4dx::server {
 
-enum class DialectKind { kQwen35, kGemma4, kLfm2, kQwen4Moe, kNanbeige, kInkling2, kHyV3 };
+enum class DialectKind { kQwen35, kGemma4, kLfm2, kQwen4Moe, kNanbeige, kInkling2, kHyV3, kGlimmer };
 
 // The historical tokenizer directory (server_args.h / src/cli/cli_args.h defaults), <R4DX_MODELS_ROOT>\Huihui-Qwen3.8-27B-abliterated (root default E:\models): what an empty
 // --tokenizer-dir resolves to for the Qwen dialect, whose ModelDialect::default_tokenizer_dir is empty.
@@ -112,9 +112,16 @@ const ModelDialect& NanbeigeDialect();
 // the model emits its own <|message_model|>, so CheckpointSuffix is always empty (see its definition for why).
 const ModelDialect& Inkling2Dialect();
 const ModelDialect& HyV3Dialect();
+// Muse Glimmer 1.5 (arch "muse_glimmer", docs/glimmer-plan.md section 5): recipient-channel output
+// (`<|start|>assistant to=self<|message|>` thinking / `to=user` answer / `to=<tool>` tool calls, the
+// response_template's open patterns), `<atem:function_calls>` tool blocks, EOS [200001, 200008],
+// sampling temperature 1.0 / top_p 0.95 / top_k 64 (generation_config.json), reasoning_effort
+// low|medium|high|xhigh (default xhigh).
+const ModelDialect& GlimmerDialect();
 const ModelDialect& DialectFor(DialectKind kind);
 
-// "qwen35" / "gemma4" / "lfm2" / "qwen4_moe" / "nanbeige" / "inkling2" (case-sensitive). Returns false for anything else (including "auto").
+// "qwen35" / "gemma4" / "lfm2" / "qwen4_moe" / "nanbeige" / "inkling2" / "hy_v3" / "glimmer" (case-sensitive).
+// Returns false for anything else (including "auto").
 bool ParseDialectName(std::string_view s, DialectKind* out);
 
 // `--dialect auto`: Gemma iff tokenizer_config.json says `tokenizer_class == "GemmaTokenizer"` or
@@ -127,8 +134,11 @@ bool ParseDialectName(std::string_view s, DialectKind* out);
 // Nanbeige: tokenizer_config.json has `tokenizer_class == "LlamaTokenizer"` AND `bos_token == "<|im_start|>"`.
 // Inkling-2 (`has_inkling2_tokens`: the vocab contains BOTH "<|message_model|>" and "<|content_model_end_sampling|>"; checked
 // after Gemma and LFM2).
+// Glimmer (`has_glimmer_tokens`: the vocab contains "<|start|>" (the recipient-channel opener, absent from every
+// other family); checked after Gemma, LFM2 and Inkling-2).
 DialectKind DetectDialect(std::string_view tokenizer_config_json, bool has_turn_token,
-                          bool has_tool_call_token = false, bool has_inkling2_tokens = false);
+                          bool has_tool_call_token = false, bool has_inkling2_tokens = false,
+                          bool has_glimmer_tokens = false);
 
 // The dialect a run uses (shared by r4dx-server's Engine and r4dx-cli, task M1-14): `requested` (an
 // explicit --dialect) wins; otherwise, when `tokenizer_dir` is non-empty, DetectDialect over its
@@ -188,5 +198,7 @@ bool ArchNameIsLfm2(std::string_view model_arch);
 // True iff `model_arch` is the Inkling-2 container spelling "inkling2_loop" (string-only, like ArchNameIsLfm2: the model lane owns
 // the Arch enum).
 bool ArchNameIsInkling2(std::string_view model_arch);
+// True iff `model_arch` is the Muse Glimmer container spelling "muse_glimmer" (string-only, like ArchNameIsLfm2).
+bool ArchNameIsGlimmer(std::string_view model_arch);
 
 }  // namespace r4dx::server

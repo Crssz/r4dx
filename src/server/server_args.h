@@ -213,7 +213,7 @@ struct ServerUsageError : std::runtime_error {
 inline std::string ServerUsageText(const char* argv0) {
   return std::string("usage: ") + argv0 +
          " --model <container.r4dx> [--layout {auto|bf16|w4a16|trellis|w8a16|mxfp8|nvfp4}] "
-         "[--tokenizer-dir <dir>] [--dialect {auto|qwen35|gemma4|lfm2|qwen4_moe|nanbeige|inkling2|hy_v3|glimmer}] [--host <addr>] [--port N] "
+         "[--tokenizer-dir <dir>] [--dialect {auto|qwen35|gemma4|lfm2|qwen4_moe|nanbeige|inkling2|hy_v3|glimmer|nemochonk}] [--host <addr>] [--port N] "
          "[--max-ctx N] [--extended-ctx] "
          "[--max-tokens-default N] [--max-queue N] [--think {on|off}] [--layers N] "
          "[--default-temperature F] [--default-top-p F] [--default-top-k N] "
@@ -405,9 +405,9 @@ inline ServerArgs ParseServerArgs(int argc, char** argv) {
   if (a.max_ctx <= 0) throw ServerUsageError("--max-ctx must be > 0");
   if (a.dialect != "auto" && a.dialect != "qwen35" && a.dialect != "gemma4" && a.dialect != "lfm2" &&
       a.dialect != "qwen4_moe" && a.dialect != "nanbeige" &&
-      a.dialect != "inkling2" && a.dialect != "hy_v3" && a.dialect != "glimmer") {
+      a.dialect != "inkling2" && a.dialect != "hy_v3" && a.dialect != "glimmer" && a.dialect != "nemochonk") {
     throw ServerUsageError(
-        "--dialect must be 'auto', 'qwen35', 'gemma4', 'lfm2', 'qwen4_moe', 'nanbeige', 'inkling2', 'hy_v3' or 'glimmer'");
+        "--dialect must be 'auto', 'qwen35', 'gemma4', 'lfm2', 'qwen4_moe', 'nanbeige', 'inkling2', 'hy_v3', 'glimmer' or 'nemochonk'");
   }
   // --layout: auto/five current layouts/nvfp4 alias; the retired mxfp4 / w4a8 names reach LayoutFromName for its own message.
   if (a.layout != "auto" && a.layout != "bf16" && a.layout != "w4a16" && a.layout != "w4a4" && a.layout != "trellis" && a.layout != "w8a16" &&
@@ -469,7 +469,7 @@ inline ServerArgs ParseServerArgs(int argc, char** argv) {
     throw ServerUsageError("--dflash-k must be in [1, 15] (the drafter's block is 8 (Qwen3.8-27B) or 16 (Ornith, Gemma 4) wide: "
                             "anchor + up to block_size-1 drafted tokens; the model refuses a k above its drafter's block - 1)");
   }
-  if (!a.dflash.empty() && a.tp == 2 && a.dflash_k > 7) {
+  if (!a.dflash.empty() && a.tp == 2 && a.dflash_k > 7 && a.dialect != "nemochonk") {
     throw ServerUsageError("--tp 2 --dflash-k must be in [1, 7] (a tensor-parallel verify window is at most 8 rows, docs/tp.md N80)");
   }
   // ---- batched decode (docs/batch-decode.md) --------------------------------------------------------------------

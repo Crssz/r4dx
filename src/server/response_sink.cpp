@@ -15,7 +15,8 @@ void BufferingSink::OnStart(int64_t prompt_tokens_in) {
 
 void BufferingSink::OnStart(int64_t prompt_tokens_in, bool reasoning_open_in_prompt) {
   OnStart(prompt_tokens_in);
-  if (dialect_ != nullptr && dialect_->kind == DialectKind::kGemma4) {
+  if (dialect_ != nullptr && (dialect_->kind == DialectKind::kGemma4 ||
+                              dialect_->kind == DialectKind::kNemoChonk)) {
     std::lock_guard<std::mutex> lock(mu_);
     splitter_ = ReasoningSplitter(dialect_->reasoning,
                                   reasoning_open_in_prompt ? ReasoningSplitter::StartState::kInReasoning
@@ -105,15 +106,18 @@ StreamingSink::StreamingSink(Kind kind, std::string id, std::string model_id, in
       include_usage_(include_usage), enable_thinking_(enable_thinking && kind == Kind::kChat),
       emit_reasoning_(emit_reasoning), dialect_(dialect),
       split_active_(kind == Kind::kChat && !(dialect != nullptr && dialect->structured_parts) &&
-                    (enable_thinking || (dialect != nullptr && dialect->kind == DialectKind::kGemma4))),
+                    (enable_thinking || (dialect != nullptr && (dialect->kind == DialectKind::kGemma4 ||
+                                                                dialect->kind == DialectKind::kNemoChonk)))),
       queue_(/*max_size=*/256) {
-  if (kind == Kind::kChat && dialect_ != nullptr && dialect_->kind == DialectKind::kGemma4) {
+  if (kind == Kind::kChat && dialect_ != nullptr && (dialect_->kind == DialectKind::kGemma4 ||
+                                                     dialect_->kind == DialectKind::kNemoChonk)) {
     splitter_ = ReasoningSplitter(dialect_->reasoning, ReasoningSplitter::StartState::kExpectOpener);
   }
 }
 
 void StreamingSink::OnStart(int64_t prompt_tokens, bool reasoning_open_in_prompt) {
-  if (kind_ == Kind::kChat && dialect_ != nullptr && dialect_->kind == DialectKind::kGemma4) {
+  if (kind_ == Kind::kChat && dialect_ != nullptr && (dialect_->kind == DialectKind::kGemma4 ||
+                                                      dialect_->kind == DialectKind::kNemoChonk)) {
     splitter_ = ReasoningSplitter(dialect_->reasoning,
                                   reasoning_open_in_prompt ? ReasoningSplitter::StartState::kInReasoning
                                                            : ReasoningSplitter::StartState::kExpectOpener);

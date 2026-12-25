@@ -12,6 +12,11 @@ const char* const kO200kInkling2Regex =
     "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
     "\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
+const char* const kTekkenNum3Regex =
+    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|"
+    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|"
+    "\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
 namespace {
 
 constexpr uint8_t kLu = 1, kLl = 2, kLt = 4, kLm = 8, kLo = 16, kM = 32, kN = 64, kWs = 128;
@@ -44,7 +49,8 @@ const std::vector<uint8_t>& cat_table() {
 
 class Matcher {
 public:
-    explicit Matcher(const std::vector<uint32_t>& c) : c_(c), n_(c.size()), cat_(cat_table()) {}
+    explicit Matcher(const std::vector<uint32_t>& c, bool allow_contractions = true)
+        : c_(c), n_(c.size()), cat_(cat_table()), allow_contractions_(allow_contractions) {}
 
     uint8_t f(size_t i) const { return i < n_ ? (c_[i] < 0x110000 ? cat_[c_[i]] : 0) : 0; }
     bool is_upperish(size_t i) const { return (f(i) & kUpperish) != 0; }
@@ -104,6 +110,7 @@ private:
     // (?i:'s|'t|'re|'ve|'m|'ll|'d)? at i; returns the end (i when absent). Oniguruma's (?i) also folds U+017F
     // (LATIN SMALL LETTER LONG S) onto 's'.
     size_t contraction(size_t i) const {
+        if (!allow_contractions_) return i;
         if (i + 1 < n_ && c_[i] == '\'') {
             const uint32_t a = lower(c_[i + 1]);
             if (a == 's' || a == 't' || a == 'm' || a == 'd') return i + 2;
@@ -147,6 +154,7 @@ private:
     const std::vector<uint32_t>& c_;
     size_t n_;
     const std::vector<uint8_t>& cat_;
+    bool allow_contractions_;
 };
 
 // GPT-2 byte -> printable UTF-8 string table, built once.
@@ -163,7 +171,7 @@ const std::array<std::string, 256>& byte_table() {
 
 std::vector<size_t> o200k_split_lengths(const std::vector<uint32_t>& cpts) {
     std::vector<size_t> out;
-    const Matcher m(cpts);
+    const Matcher m(cpts, /*allow_contractions=*/true);
     size_t p = 0;
     while (p < cpts.size()) {
         const size_t e = m.match(p);
@@ -173,9 +181,20 @@ std::vector<size_t> o200k_split_lengths(const std::vector<uint32_t>& cpts) {
     return out;
 }
 
-std::vector<std::string> o200k_split_byte_encoded(const std::string& text) {
-    const std::vector<uint32_t> cpts = unicode_cpts_from_utf8(text);
-    const std::vector<size_t> lens = o200k_split_lengths(cpts);
+std::vector<size_t> tekken_num3_split_lengths(const std::vector<uint32_t>& cpts) {
+    std::vector<size_t> out;
+    const Matcher m(cpts, /*allow_contractions=*/false);
+    size_t p = 0;
+    while (p < cpts.size()) {
+        const size_t e = m.match(p);
+        out.push_back(e - p);
+        p = e;
+    }
+    return out;
+}
+
+namespace {
+std::vector<std::string> byte_encode_splits(const std::vector<uint32_t>& cpts, const std::vector<size_t>& lens) {
     const auto& bt = byte_table();
     std::vector<std::string> words;
     words.reserve(lens.size());
@@ -190,6 +209,17 @@ std::vector<std::string> o200k_split_byte_encoded(const std::string& text) {
         pos += len;
     }
     return words;
+}
+}  // namespace
+
+std::vector<std::string> o200k_split_byte_encoded(const std::string& text) {
+    const std::vector<uint32_t> cpts = unicode_cpts_from_utf8(text);
+    return byte_encode_splits(cpts, o200k_split_lengths(cpts));
+}
+
+std::vector<std::string> tekken_num3_split_byte_encoded(const std::string& text) {
+    const std::vector<uint32_t> cpts = unicode_cpts_from_utf8(text);
+    return byte_encode_splits(cpts, tekken_num3_split_lengths(cpts));
 }
 
 }  // namespace r4dx

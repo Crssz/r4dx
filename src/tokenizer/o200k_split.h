@@ -19,12 +19,16 @@ namespace r4dx {
 
 // The pattern string exactly as tokenizer.json spells it.
 extern const char* const kO200kInkling2Regex;
+// Mistral Tekken (tekken-num3): identical to o200k without English contraction tails.
+extern const char* const kTekkenNum3Regex;
 
 // Splits `cpts` into pre-tokens; returns their lengths in code points (they sum to cpts.size()).
 std::vector<size_t> o200k_split_lengths(const std::vector<uint32_t>& cpts);
+std::vector<size_t> tekken_num3_split_lengths(const std::vector<uint32_t>& cpts);
 
 // Pre-tokenizes UTF-8 `text` (invalid bytes become U+FFFD, like unicode_cpts_from_utf8) and returns each
 // pre-token already GPT-2 byte-encoded (what ByteLevel(use_regex=false) hands the BPE).
 std::vector<std::string> o200k_split_byte_encoded(const std::string& text);
+std::vector<std::string> tekken_num3_split_byte_encoded(const std::string& text);
 
 }  // namespace r4dx

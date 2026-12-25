@@ -29,6 +29,7 @@ enum class Arch {
   kInkling2Loop,  // inkling2_loop (Inkling-2-Mini): 24 stored layers, 6-17 looped 3x (48 visits), no RoPE, AttnRes, 128-expert MoE
   kHyV3,      // hy_v3 (Hy-MT3-30B-A3B): full GQA attention + qk_norm, dense layer 0 then 128-expert MoE + shared expert, untied head
   kGlimmer,   // muse_glimmer (Muse Glimmer 1.5-30B): 3 sliding + 1 global gated GQA + SwiGLU MLP, untied head
+  kNemoChonk, // nemochonk (NemoChonk-Nano-95B-A7B): 3-stream hyper-conn, GDP + MQA/DSA, shortcut latent MoE
 };
 
 // Stable on-disk / log spelling: `__metadata__.model_arch` for Gemma, LFM2 and qwen4_moe, "qwen3_5"
@@ -54,6 +55,8 @@ inline const char* ArchName(Arch a) {
       return "hy_v3";
     case Arch::kGlimmer:
       return "muse_glimmer";
+    case Arch::kNemoChonk:
+      return "nemochonk";
   }
   return "qwen3_5";  // unreachable: every enumerator is handled above
 }

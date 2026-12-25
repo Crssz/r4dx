@@ -120,8 +120,10 @@ class BufferingSink : public ResponseSink {
       : enable_thinking_(enable_thinking), emit_reasoning_(emit_reasoning), dialect_(dialect),
         structured_(dialect != nullptr && dialect->structured_parts),
         split_active_(!(dialect != nullptr && dialect->structured_parts) &&
-                      (enable_thinking || (dialect != nullptr && dialect->kind == DialectKind::kGemma4))) {
-    if (dialect_ != nullptr && dialect_->kind == DialectKind::kGemma4) {
+                      (enable_thinking || (dialect != nullptr && (dialect->kind == DialectKind::kGemma4 ||
+                                                                  dialect->kind == DialectKind::kNemoChonk)))) {
+    if (dialect_ != nullptr && (dialect_->kind == DialectKind::kGemma4 ||
+                                dialect_->kind == DialectKind::kNemoChonk)) {
       splitter_ = ReasoningSplitter(dialect_->reasoning, ReasoningSplitter::StartState::kExpectOpener);
     }
   }

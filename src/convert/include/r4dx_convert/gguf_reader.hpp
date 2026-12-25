@@ -53,6 +53,7 @@
 #include <vector>
 
 #include "r4dx/core/dtype.hpp"  // Bf16ToFloat/FloatToBf16/F16ToFloat/FloatToF16
+#include "r4dx_convert/gguf_iq_tables.hpp"
 #include "r4dx_convert/safetensors_reader.hpp"  // Utf8ToWide, WideToUtf8 -- shared UTF-8/Win32 path helpers
 
 namespace r4dx_convert {
@@ -180,6 +181,9 @@ enum class GgmlType : uint32_t {
   kQ4_K = 12,
   kQ5_K = 13,
   kQ6_K = 14,
+  kIQ2_XXS = 16,
+  kIQ2_XS = 17,
+  kIQ3_XXS = 18,
   kIQ4_NL = 20,
   kIQ3_S = 21,
   kIQ4_XS = 23,
@@ -189,6 +193,7 @@ enum class GgmlType : uint32_t {
   kI64 = 27,
   kF64 = 28,
   kBF16 = 30,
+  kMXFP4 = 39,
 };
 
 // Elements per quantization block (1 for every unquantized type).
@@ -196,10 +201,14 @@ inline int64_t GgmlBlockSize(GgmlType t) {
   switch (t) {
     case GgmlType::kQ8_0:
     case GgmlType::kIQ4_NL:
+    case GgmlType::kMXFP4:
       return 32;
     case GgmlType::kQ4_K:
     case GgmlType::kQ5_K:
     case GgmlType::kQ6_K:
+    case GgmlType::kIQ2_XXS:
+    case GgmlType::kIQ2_XS:
+    case GgmlType::kIQ3_XXS:
     case GgmlType::kIQ3_S:
     case GgmlType::kIQ4_XS:
       return 256;
@@ -227,6 +236,14 @@ inline int64_t GgmlTypeSize(GgmlType t) {
       return 34;   // 2 (f16 scale) + 32 (int8) per block of 32 elements
     case GgmlType::kIQ4_NL:
       return 18;   // 2 (f16 d) + 16 (two 4-bit codes per byte) per block of 32 elements
+    case GgmlType::kMXFP4:
+      return 17;   // 1 (e8m0) + 16 (two 4-bit E2M1 codes per byte) per block of 32 elements
+    case GgmlType::kIQ2_XXS:
+      return 66;   // 2 (f16 d) + 64 (32*uint16 qs) per 256 elements
+    case GgmlType::kIQ2_XS:
+      return 74;   // 2 (f16 d) + 64 (32*uint16 qs) + 8 (scales) per 256 elements
+    case GgmlType::kIQ3_XXS:
+      return 98;   // 2 (f16 d) + 64 (qs) + 32 (scales_and_signs) per 256 elements
     case GgmlType::kQ4_K:
       return 144;  // 2 (d) + 2 (dmin) + 12 (scales) + 128 (qs) per 256 elements
     case GgmlType::kQ5_K:
@@ -252,9 +269,13 @@ inline const char* GgmlTypeName(GgmlType t) {
     case GgmlType::kQ4_K: return "Q4_K";
     case GgmlType::kQ5_K: return "Q5_K";
     case GgmlType::kQ6_K: return "Q6_K";
+    case GgmlType::kIQ2_XXS: return "IQ2_XXS";
+    case GgmlType::kIQ2_XS: return "IQ2_XS";
+    case GgmlType::kIQ3_XXS: return "IQ3_XXS";
     case GgmlType::kIQ4_NL: return "IQ4_NL";
     case GgmlType::kIQ3_S: return "IQ3_S";
     case GgmlType::kIQ4_XS: return "IQ4_XS";
+    case GgmlType::kMXFP4: return "MXFP4";
     case GgmlType::kI8: return "I8";
     case GgmlType::kI16: return "I16";
     case GgmlType::kI32: return "I32";
@@ -474,6 +495,15 @@ class GgufReader {
       case GgmlType::kQ6_K:
         DequantQ6_KToF32(data, n, out);
         break;
+      case GgmlType::kIQ2_XXS:
+        DequantIQ2_XXSToF32(data, n, out);
+        break;
+      case GgmlType::kIQ2_XS:
+        DequantIQ2_XSToF32(data, n, out);
+        break;
+      case GgmlType::kIQ3_XXS:
+        DequantIQ3_XXSToF32(data, n, out);
+        break;
       case GgmlType::kIQ4_NL:
         DequantIQ4_NLToF32(data, n, out);
         break;
@@ -482,6 +512,9 @@ class GgufReader {
         break;
       case GgmlType::kIQ4_XS:
         DequantIQ4_XSToF32(data, n, out);
+        break;
+      case GgmlType::kMXFP4:
+        DequantMXFP4ToF32(data, n, out);
         break;
       default:
         throw std::runtime_error(std::string("gguf: DequantRawToF32 unsupported ggml_type ") +
@@ -638,6 +671,123 @@ class GgufReader {
         ql += 64;
         qh += 32;
         sc += 8;
+      }
+    }
+  }
+
+  // MXFP4: blocks of 32, value = e8m0_to_fp32_half(e) * kvalues_fp4[code] (low nibbles = 0..15, high = 16..31).
+  static void DequantMXFP4ToF32(const uint8_t* data, int64_t n_elems, float* out) {
+    if (n_elems % 32 != 0)
+      throw std::runtime_error("gguf: MXFP4 element count not a multiple of 32");
+    const int64_t n_blocks = n_elems / 32;
+    for (int64_t b = 0; b < n_blocks; ++b) {
+      const uint8_t* blk = data + static_cast<size_t>(b) * 17;
+      const uint8_t e = blk[0];
+      const uint32_t bits = (e < 2) ? (0x00200000u << e) : (static_cast<uint32_t>(e - 1) << 23);
+      float d = 0.0f;
+      std::memcpy(&d, &bits, sizeof(float));
+      const uint8_t* qs = blk + 1;
+      float* y = out + b * 32;
+      for (int j = 0; j < 16; ++j) {
+        y[j + 0] = static_cast<float>(gguf_tables::kkvalues_fp4[qs[j] & 0x0Fu]) * d;
+        y[j + 16] = static_cast<float>(gguf_tables::kkvalues_fp4[qs[j] >> 4]) * d;
+      }
+    }
+  }
+
+  // IQ2_XXS: blocks of 256, 66 bytes per block (f16 d + 32*uint16 qs).
+  static void DequantIQ2_XXSToF32(const uint8_t* data, int64_t n_elems, float* out) {
+    if (n_elems % 256 != 0)
+      throw std::runtime_error("gguf: IQ2_XXS element count not a multiple of 256");
+    const int64_t n_blocks = n_elems / 256;
+    for (int64_t b = 0; b < n_blocks; ++b) {
+      const uint8_t* blk = data + static_cast<size_t>(b) * 66;
+      uint16_t d16;
+      std::memcpy(&d16, blk, 2);
+      const float d = r4dx::core::F16ToFloat(d16);
+      const uint8_t* qs_bytes = blk + 2;
+      float* y = out + b * 256;
+      for (int ib32 = 0; ib32 < 8; ++ib32) {
+        uint32_t aux32[2];
+        std::memcpy(aux32, qs_bytes + 8 * ib32, 8);
+        const uint8_t* aux8 = reinterpret_cast<const uint8_t*>(aux32);
+        const float db = d * (0.5f + static_cast<float>(aux32[1] >> 28)) * 0.25f;
+        for (int l = 0; l < 4; ++l) {
+          const uint64_t g = gguf_tables::kiq2xxs_grid[aux8[l]];
+          const uint8_t signs = gguf_tables::kksigns_iq2xs[(aux32[1] >> (7 * l)) & 127u];
+          for (int j = 0; j < 8; ++j) {
+            const uint8_t gv = static_cast<uint8_t>((g >> (8 * j)) & 0xFFu);
+            y[j] = db * static_cast<float>(gv) * ((signs & gguf_tables::kkmask_iq2xs[j]) ? -1.0f : 1.0f);
+          }
+          y += 8;
+        }
+      }
+    }
+  }
+
+  // IQ2_XS: blocks of 256, 74 bytes per block (f16 d + 32*uint16 qs + 8*uint8 scales).
+  static void DequantIQ2_XSToF32(const uint8_t* data, int64_t n_elems, float* out) {
+    if (n_elems % 256 != 0)
+      throw std::runtime_error("gguf: IQ2_XS element count not a multiple of 256");
+    const int64_t n_blocks = n_elems / 256;
+    for (int64_t b = 0; b < n_blocks; ++b) {
+      const uint8_t* blk = data + static_cast<size_t>(b) * 74;
+      uint16_t d16;
+      std::memcpy(&d16, blk, 2);
+      const float d = r4dx::core::F16ToFloat(d16);
+      const uint8_t* qs_bytes = blk + 2;
+      const uint8_t* scales = blk + 66;
+      float* y = out + b * 256;
+      for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const float db[2] = {
+            d * (0.5f + static_cast<float>(scales[ib32] & 0x0Fu)) * 0.25f,
+            d * (0.5f + static_cast<float>(scales[ib32] >> 4)) * 0.25f,
+        };
+        for (int l = 0; l < 4; ++l) {
+          uint16_t q;
+          std::memcpy(&q, qs_bytes + 2 * (4 * ib32 + l), 2);
+          const uint64_t g = gguf_tables::kiq2xs_grid[q & 511u];
+          const uint8_t signs = gguf_tables::kksigns_iq2xs[q >> 9];
+          for (int j = 0; j < 8; ++j) {
+            const uint8_t gv = static_cast<uint8_t>((g >> (8 * j)) & 0xFFu);
+            y[j] = db[l / 2] * static_cast<float>(gv) * ((signs & gguf_tables::kkmask_iq2xs[j]) ? -1.0f : 1.0f);
+          }
+          y += 8;
+        }
+      }
+    }
+  }
+
+  // IQ3_XXS: blocks of 256, 98 bytes per block (f16 d + 64*uint8 qs + 32*uint8 scales_and_signs).
+  static void DequantIQ3_XXSToF32(const uint8_t* data, int64_t n_elems, float* out) {
+    if (n_elems % 256 != 0)
+      throw std::runtime_error("gguf: IQ3_XXS element count not a multiple of 256");
+    const int64_t n_blocks = n_elems / 256;
+    for (int64_t b = 0; b < n_blocks; ++b) {
+      const uint8_t* blk = data + static_cast<size_t>(b) * 98;
+      uint16_t d16;
+      std::memcpy(&d16, blk, 2);
+      const float d = r4dx::core::F16ToFloat(d16);
+      const uint8_t* qs = blk + 2;
+      const uint8_t* scales_and_signs = qs + 64;
+      float* y = out + b * 256;
+      for (int ib32 = 0; ib32 < 8; ++ib32) {
+        uint32_t aux32;
+        std::memcpy(&aux32, scales_and_signs + 4 * ib32, 4);
+        const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
+        for (int l = 0; l < 4; ++l) {
+          const uint8_t signs = gguf_tables::kksigns_iq2xs[(aux32 >> (7 * l)) & 127u];
+          const uint32_t g1 = gguf_tables::kiq3xxs_grid[qs[2 * l + 0]];
+          const uint32_t g2 = gguf_tables::kiq3xxs_grid[qs[2 * l + 1]];
+          for (int j = 0; j < 4; ++j) {
+            const uint8_t gv1 = static_cast<uint8_t>((g1 >> (8 * j)) & 0xFFu);
+            const uint8_t gv2 = static_cast<uint8_t>((g2 >> (8 * j)) & 0xFFu);
+            y[j + 0] = db * static_cast<float>(gv1) * ((signs & gguf_tables::kkmask_iq2xs[j + 0]) ? -1.0f : 1.0f);
+            y[j + 4] = db * static_cast<float>(gv2) * ((signs & gguf_tables::kkmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
+          }
+          y += 8;
+        }
+        qs += 8;
       }
     }
   }

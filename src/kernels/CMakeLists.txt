@@ -325,3 +325,18 @@ add_custom_command(
 )
 set_source_files_properties("${R4DX_HYV3_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
 target_sources(r4dx_kernels PRIVATE "${R4DX_HYV3_OBJ}")
+
+set(R4DX_NEMOCHONK_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk_kernels.hip")
+set(R4DX_NEMOCHONK_OBJ "${R4DX_KERNELS_OBJ_DIR}/nemochonk_kernels${R4D_OBJ_EXT}")
+add_custom_command(
+  OUTPUT "${R4DX_NEMOCHONK_OBJ}"
+  COMMAND "${CMAKE_COMMAND}" -E env "PATH=${R4DX_KERNELS_HIPCC_PATH}"
+          "${R4DX_HIPCC}" ${R4DX_KERNELS_FLAGS} -c "${R4DX_NEMOCHONK_SRC}" -o "${R4DX_NEMOCHONK_OBJ}"
+  DEPENDS "${R4DX_NEMOCHONK_SRC}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/include/r4dx/kernels/nemochonk_kernels.h"
+          "${CMAKE_CURRENT_SOURCE_DIR}/../core/include/r4dx/core/error.hpp"
+  COMMENT "hipcc (${R4D_GFX_ARCH}) nemochonk_kernels.obj"
+  VERBATIM
+)
+set_source_files_properties("${R4DX_NEMOCHONK_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+target_sources(r4dx_kernels PRIVATE "${R4DX_NEMOCHONK_OBJ}")

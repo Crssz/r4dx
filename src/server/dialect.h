@@ -19,7 +19,7 @@
 
 namespace r4dx::server {
 
-enum class DialectKind { kQwen35, kGemma4, kLfm2, kQwen4Moe, kNanbeige, kInkling2, kHyV3, kGlimmer };
+enum class DialectKind { kQwen35, kGemma4, kLfm2, kQwen4Moe, kNanbeige, kInkling2, kHyV3, kGlimmer, kNemoChonk };
 
 // The historical tokenizer directory (server_args.h / src/cli/cli_args.h defaults), <R4DX_MODELS_ROOT>\Huihui-Qwen3.8-27B-abliterated (root default E:\models): what an empty
 // --tokenizer-dir resolves to for the Qwen dialect, whose ModelDialect::default_tokenizer_dir is empty.
@@ -118,9 +118,10 @@ const ModelDialect& HyV3Dialect();
 // sampling temperature 1.0 / top_p 0.95 / top_k 64 (generation_config.json), reasoning_effort
 // low|medium|high|xhigh (default xhigh).
 const ModelDialect& GlimmerDialect();
+const ModelDialect& NemoChonkDialect();
 const ModelDialect& DialectFor(DialectKind kind);
 
-// "qwen35" / "gemma4" / "lfm2" / "qwen4_moe" / "nanbeige" / "inkling2" / "hy_v3" / "glimmer" (case-sensitive).
+// "qwen35" / "gemma4" / "lfm2" / "qwen4_moe" / "nanbeige" / "inkling2" / "hy_v3" / "glimmer" / "nemochonk" (case-sensitive).
 // Returns false for anything else (including "auto").
 bool ParseDialectName(std::string_view s, DialectKind* out);
 

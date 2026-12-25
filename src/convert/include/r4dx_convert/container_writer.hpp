@@ -155,6 +155,30 @@ class ContainerWriter {
     e.written = true;
   }
 
+  // Writes a sub-slice `[offset_bytes, offset_bytes + nbytes)` of a previously-planned tensor.
+  // Marks the tensor written once the slice reaches its end (or when `mark_written` is true).
+  void WriteTensorSlice(const std::string& name, uint64_t offset_bytes, const void* data, uint64_t nbytes,
+                        bool mark_written = false) {
+    if (!finalized_) throw std::runtime_error("ContainerWriter: WriteTensorSlice() before FinalizeHeader()");
+    if (!file_) throw std::runtime_error("ContainerWriter: WriteTensorSlice() after Close()");
+    auto it = index_.find(name);
+    if (it == index_.end()) throw std::runtime_error("ContainerWriter: unplanned tensor " + name);
+    Entry& e = plan_[static_cast<size_t>(it->second)];
+    if (offset_bytes > e.nbytes || nbytes > e.nbytes - offset_bytes) {
+      throw std::runtime_error("ContainerWriter: slice out of range for " + name + " (offset " +
+                               std::to_string(offset_bytes) + ", size " + std::to_string(nbytes) +
+                               ", planned " + std::to_string(e.nbytes) + ")");
+    }
+    {
+      std::lock_guard<std::mutex> lock(io_mutex_);
+      if (r4dx::FSeek64(file_, static_cast<int64_t>(data_start_ + e.offset + offset_bytes), SEEK_SET) != 0)
+        throw std::runtime_error("ContainerWriter: seek failed for " + name);
+      if (nbytes > 0 && std::fwrite(data, 1, static_cast<size_t>(nbytes), file_) != nbytes)
+        throw std::runtime_error("ContainerWriter: write failed for " + name);
+    }
+    if (mark_written || offset_bytes + nbytes == e.nbytes) e.written = true;
+  }
+
   // Planned tensor `i` (plan order = data order): name, shape (as in the header), byte size.
   const std::string& PlannedName(size_t i) const { return plan_names_.at(i); }
   const std::vector<int64_t>& PlannedShape(size_t i) const { return plan_.at(i).shape; }

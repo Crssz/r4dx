@@ -63,7 +63,11 @@ add_library(r4dx_convert_hy_v3 STATIC hy_v3_gguf.cpp)
 target_include_directories(r4dx_convert_hy_v3 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(r4dx_convert_hy_v3 PUBLIC r4dx_convert)
 
+add_library(r4dx_convert_nemochonk STATIC nemochonk_gguf.cpp)
+target_include_directories(r4dx_convert_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(r4dx_convert_nemochonk PUBLIC r4dx_convert)
+
 if(R4DX_BUILD_CONVERT)
   add_executable(r4dx-convert main.cpp)
-  target_link_libraries(r4dx-convert PRIVATE r4dx_convert r4dx_convert_gemma r4dx_convert_lfm2 r4dx_convert_llama r4dx_convert_glimmer r4dx_convert_qwen4moe r4dx_convert_qwen35moe r4dx_convert_inkling2 r4dx_convert_hy_v3)
+  target_link_libraries(r4dx-convert PRIVATE r4dx_convert r4dx_convert_gemma r4dx_convert_lfm2 r4dx_convert_llama r4dx_convert_glimmer r4dx_convert_qwen4moe r4dx_convert_qwen35moe r4dx_convert_inkling2 r4dx_convert_hy_v3 r4dx_convert_nemochonk)
 endif()

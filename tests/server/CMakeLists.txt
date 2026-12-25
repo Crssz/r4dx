@@ -212,3 +212,7 @@ if(R4DX_BUILD_SERVER)
     SKIP_RETURN_CODE 77
   )
 endif()
+
+add_executable(test_nemochonk_dialect test_nemochonk_dialect.cpp)
+target_link_libraries(test_nemochonk_dialect PRIVATE r4dx_server_core)
+add_test(NAME test_nemochonk_dialect COMMAND test_nemochonk_dialect)

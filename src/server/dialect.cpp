@@ -188,6 +188,23 @@ ModelDialect MakeHyV3() {
   return d;
 }
 
+ModelDialect MakeNemoChonk() {
+  ModelDialect d;
+  d.kind = DialectKind::kNemoChonk;
+  d.name = "nemochonk";
+  d.reasoning.open = "[THINK]";
+  d.reasoning.close = "[/THINK]";
+  d.reasoning.skip_blank_after_close = false;
+  d.tool_open = "[TOOL_CALLS]";
+  d.tool_close = "";
+  d.keep_special_on_decode = {"[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"};
+  d.chat_template_polyfills = false;
+  d.bos_on_raw_prompt = true;
+  d.has_reasoning_effort = true;
+  d.eos_ids = {2};  // </s>
+  return d;
+}
+
 }  // namespace
 
 const ModelDialect& Qwen35Dialect() {
@@ -230,6 +247,11 @@ const ModelDialect& GlimmerDialect() {
   return d;
 }
 
+const ModelDialect& NemoChonkDialect() {
+  static const ModelDialect d = MakeNemoChonk();
+  return d;
+}
+
 const ModelDialect& DialectFor(DialectKind kind) {
   switch (kind) {
     case DialectKind::kGemma4:
@@ -246,6 +268,8 @@ const ModelDialect& DialectFor(DialectKind kind) {
       return HyV3Dialect();
     case DialectKind::kGlimmer:
       return GlimmerDialect();
+    case DialectKind::kNemoChonk:
+      return NemoChonkDialect();
     case DialectKind::kQwen35:
       break;
   }
@@ -283,6 +307,10 @@ bool ParseDialectName(std::string_view s, DialectKind* out) {
   }
   if (s == "glimmer") {
     if (out) *out = DialectKind::kGlimmer;
+    return true;
+  }
+  if (s == "nemochonk") {
+    if (out) *out = DialectKind::kNemoChonk;
     return true;
   }
   return false;
@@ -365,6 +393,7 @@ DialectKind ResolveDialectKindForArch(std::optional<DialectKind> requested, cons
     if (container_arch == "llama") return DialectKind::kNanbeige;
     if (ArchNameIsInkling2(container_arch)) return DialectKind::kInkling2;
     if (container_arch == "hy_v3") return DialectKind::kHyV3;
+    if (container_arch == "nemochonk") return DialectKind::kNemoChonk;
     if (ArchNameIsGlimmer(container_arch)) return DialectKind::kGlimmer;
     return container_is_gemma ? DialectKind::kGemma4 : container_is_lfm2 ? DialectKind::kLfm2 : qwen_kind;
   }
@@ -374,6 +403,9 @@ DialectKind ResolveDialectKindForArch(std::optional<DialectKind> requested, cons
   const std::string vocab = ReadFileIfPresent(JoinPath(resolved_tok_dir, "tokenizer.json"));
   if (container_arch == "hy_v3" || vocab.find("<｜hy_begin▁of▁sentence｜>") != std::string::npos) {
     return DialectKind::kHyV3;
+  }
+  if (container_arch == "nemochonk") {
+    return DialectKind::kNemoChonk;
   }
   const bool has_turn_token = vocab.find("\"<|turn>\"") != std::string::npos;
   const bool has_tool_call_token = vocab.find("\"<|tool_call_start|>\"") != std::string::npos;
@@ -497,13 +529,20 @@ std::string CheckDialectAgainstArch(const ModelDialect& d, std::string_view mode
   if (d.kind != DialectKind::kGlimmer && arch_is_glimmer) {
     return std::string("dialect ") + d.name + " does not match model architecture 'muse_glimmer' (pass --dialect glimmer)";
   }
+  const bool arch_is_nemochonk = model_arch == "nemochonk";
+  if (d.kind == DialectKind::kNemoChonk && !arch_is_nemochonk) {
+    return std::string("dialect nemochonk does not match model architecture '") + std::string(model_arch) + "'";
+  }
+  if (d.kind != DialectKind::kNemoChonk && arch_is_nemochonk) {
+    return std::string("dialect ") + d.name + " does not match model architecture 'nemochonk' (pass --dialect nemochonk)";
+  }
   return "";
 }
 
 bool ModelDialect::ReasoningOpenInPrompt(bool enable_thinking, std::string_view rendered_prompt) const {
-  // Glimmer's reasoning span is never open in the prompt (it ends with the bare `<|start|>assistant` generation
-  // prompt); the empty prompt_reasoning_open would make EndsWith true for every prompt.
-  if (kind == DialectKind::kGlimmer) return false;
+  // Glimmer and NemoChonk never leave the reasoning span open in the rendered prompt;
+  // an empty prompt_reasoning_open would otherwise make EndsWith true for every prompt.
+  if (kind == DialectKind::kGlimmer || kind == DialectKind::kNemoChonk) return false;
   return enable_thinking && EndsWith(rendered_prompt, prompt_reasoning_open);
 }
 
@@ -512,7 +551,7 @@ ReasoningSplitter::StartState ModelDialect::ReasoningStart(bool enable_thinking,
   using S = ReasoningSplitter::StartState;
   // Inkling-2 has no ReasoningSplitter flow (structured_parts): everything is answer text as far as it is concerned.
   if (kind == DialectKind::kInkling2) return S::kAnswer;
-  if (kind == DialectKind::kGemma4) {
+  if (kind == DialectKind::kGemma4 || kind == DialectKind::kNemoChonk) {
     return ReasoningOpenInPrompt(enable_thinking, rendered_prompt) ? S::kInReasoning : S::kExpectOpener;
   }
   if (kind == DialectKind::kGlimmer) {

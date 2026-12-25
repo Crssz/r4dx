@@ -268,6 +268,7 @@
 #include "r4dx_convert/dflash2_container.hpp"
 #include "r4dx_convert/dflash2_hf.hpp"
 #include "hy_v3_gguf.hpp"
+#include "nemochonk_gguf.hpp"
 #include "r4dx_convert/gguf_reader.hpp"
 #include "r4dx_convert/hessian_store.hpp"
 #include "r4dx_convert/keep_bf16.hpp"
@@ -4132,10 +4133,68 @@ int RunDflashHfConvert(const AppArgs& args) {
 
 int RunModelGgufConvert(const AppArgs& args) {
   using namespace r4dx_convert;
+  const std::string out_path = !args.dflash_out.empty() ? args.dflash_out : args.output;
+  if (out_path.empty()) throw std::runtime_error("--gguf requires --out (or --output)");
+  std::string arch;
+  {
+    GgufReader probe(Utf8ToWide(args.model_gguf));
+    arch = probe.GetString("general.architecture");
+  }
+  if (arch == "nemochonk") {
+    NemoChonkGgufOptions o;
+    o.gguf_path = args.model_gguf;
+    o.out_path = out_path;
+    const std::string layout_name = args.dflash_layout_set ? args.dflash_layout : "w8a16";
+    o.body_layouts = LayoutSet{};
+    o.body_layouts.bf16 = false;
+    o.expert_layouts = LayoutSet{};
+    o.expert_layouts.bf16 = false;
+    if (layout_name == "bf16") {
+      o.body_layouts.bf16 = true;
+      o.expert_layouts.bf16 = true;
+    } else if (layout_name == "w8a16") {
+      o.body_layouts.w8a16 = true;
+      o.body_layouts.w8a16_group = args.w8a16_group;
+      o.expert_layouts.w4a16 = true;
+      o.expert_layouts.w4a16_group = kW4A16Group;
+    } else if (layout_name == "w4a16") {
+      o.body_layouts.w4a16 = true;
+      o.body_layouts.w4a16_group = kW4A16Group;
+      o.expert_layouts.w4a16 = true;
+      o.expert_layouts.w4a16_group = kW4A16Group;
+    } else if (layout_name == "iq3xxs") {
+      o.body_layouts.w4a16 = true;
+      o.body_layouts.w4a16_group = kW4A16Group;
+      o.expert_iq3xxs = true;
+    } else {
+      throw std::runtime_error("--gguf (nemochonk) --layout must be bf16, w8a16, w4a16, or iq3xxs; got '" + layout_name + "'");
+    }
+    if (args.lm_head_spec_explicit) {
+      o.lm_head_layouts = ParseLayoutList(args.lm_head_spec, /*is_body=*/false);
+    } else {
+      o.lm_head_layouts = LayoutSet{};
+      o.lm_head_layouts.bf16 = false;
+      if (layout_name == "bf16") {
+        o.lm_head_layouts.bf16 = true;
+      } else {
+        o.lm_head_layouts.w8a16 = true;
+        o.lm_head_layouts.w8a16_group = args.w8a16_group;
+      }
+    }
+    o.quant_mode = ParseQuantMode(args.quant);
+    o.layers = args.layers;
+    o.threads = ResolveThreads(args.threads);
+    o.quant_metadata = BuildQuantMetadata(
+        nlohmann::json::object(),
+        (o.body_layouts.w8a16 || o.lm_head_layouts.w8a16) ? args.w8a16_group : 0,
+        false);
+    ConvertNemoChonkGguf(o);
+    return 0;
+  }
+
   HyV3GgufOptions o;
   o.gguf_path = args.model_gguf;
-  o.out_path = !args.dflash_out.empty() ? args.dflash_out : args.output;
-  if (o.out_path.empty()) throw std::runtime_error("--gguf requires --out (or --output)");
+  o.out_path = out_path;
   const std::string layout_name = args.dflash_layout_set ? args.dflash_layout : "w4a16";
   o.body_layouts = LayoutSet{};
   o.body_layouts.bf16 = false;

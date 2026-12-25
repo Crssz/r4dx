@@ -6,6 +6,7 @@
 #include "inkling2_config.h"
 #include "lfm2_config.h"
 #include "llama_config.h"
+#include "nemochonk_config.h"
 
 #include <cstdint>
 #include <cstring>
@@ -66,6 +67,12 @@ bool IsGlimmerName(const nlohmann::json& v) {
   const std::string s = v.get<std::string>();
   return s == "muse_glimmer" || s == "MuseGlimmerForConditionalGeneration" ||
          s == "muse_glimmer_text" || s == "MuseGlimmerTextModel";
+}
+
+bool IsNemoChonkName(const nlohmann::json& v) {
+  if (!v.is_string()) return false;
+  const std::string s = v.get<std::string>();
+  return s == "nemochonk" || s == "NemoChonkForCausalLM";
 }
 
 bool EndsWith(std::string_view s, std::string_view suffix) {
@@ -252,10 +259,11 @@ Arch DetectArchFromMetadata(const nlohmann::json& metadata) {
     if (s == ArchName(Arch::kInkling2Loop)) return Arch::kInkling2Loop;
     if (s == ArchName(Arch::kHyV3)) return Arch::kHyV3;
     if (s == ArchName(Arch::kGlimmer)) return Arch::kGlimmer;
+    if (s == ArchName(Arch::kNemoChonk)) return Arch::kNemoChonk;
     if (s == ArchName(Arch::kQwen35)) return Arch::kQwen35;
     throw std::runtime_error("r4dx::model::DetectArch: unknown __metadata__.model_arch " + a.dump() +
                              " (this build knows 'gemma4_unified', 'lfm2_moe', 'qwen4_moe', 'qwen3_5_moe', 'llama', "
-                             "'inkling2_loop', 'hy_v3', 'muse_glimmer' and 'qwen3_5')");
+                             "'inkling2_loop', 'hy_v3', 'muse_glimmer', 'nemochonk' and 'qwen3_5')");
   }
   if (metadata.contains("model_config") && metadata.at("model_config").is_object()) {
     const nlohmann::json& mc = metadata.at("model_config");
@@ -267,6 +275,7 @@ Arch DetectArchFromMetadata(const nlohmann::json& metadata) {
     if (mc.contains("model_type") && IsInkling2Name(mc.at("model_type"))) return Arch::kInkling2Loop;
     if (mc.contains("model_type") && IsHyV3Name(mc.at("model_type"))) return Arch::kHyV3;
     if (mc.contains("model_type") && IsGlimmerName(mc.at("model_type"))) return Arch::kGlimmer;
+    if (mc.contains("model_type") && IsNemoChonkName(mc.at("model_type"))) return Arch::kNemoChonk;
     if (mc.contains("architectures") && mc.at("architectures").is_array()) {
       for (const auto& a : mc.at("architectures"))
         if (IsHyV3Name(a)) return Arch::kHyV3;
@@ -284,6 +293,8 @@ Arch DetectArchFromMetadata(const nlohmann::json& metadata) {
         if (IsLlamaName(a)) return Arch::kLlama;
       for (const auto& a : mc.at("architectures"))
         if (IsGlimmerName(a)) return Arch::kGlimmer;
+      for (const auto& a : mc.at("architectures"))
+        if (IsNemoChonkName(a)) return Arch::kNemoChonk;
     }
   }
   return Arch::kQwen35;
@@ -390,6 +401,14 @@ int64_t ResolveContainerMaxCtx(const std::string& container_path, Arch arch, boo
       throw std::runtime_error("ResolveContainerMaxCtx: " + container_path +
                                " has no __metadata__.model_config (needed for the Glimmer context default)");
     return GlimmerConfig::FromModelConfig(meta.at("model_config"))
+        .ResolveMaxCtx(requested_given ? requested : 0);
+  }
+  if (arch == Arch::kNemoChonk) {
+    const nlohmann::json meta = ReadContainerMetadata(container_path);
+    if (!meta.is_object() || !meta.contains("model_config"))
+      throw std::runtime_error("ResolveContainerMaxCtx: " + container_path +
+                               " has no __metadata__.model_config (needed for the NemoChonk context default)");
+    return NemoChonkConfig::FromModelConfig(meta.at("model_config"))
         .ResolveMaxCtx(requested_given ? requested : 0);
   }
   // kQwen35, kQwen4Moe and kQwen35Moe keep the caller's value (arch.h); only Gemma (and LFM2, Llama above) derive a default.

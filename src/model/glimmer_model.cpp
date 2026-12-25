@@ -18,6 +18,7 @@
 #include "fake_quant_w.h"    // R4DX_FAKEQ_W (same)
 #include "kernels/model_kernels.h"
 #include "linear.h"
+#include "lt_gemm.h"       // LtWarmup for hybrid kBf16 body linears (prefill)
 #include "prefill_int8.h"  // R4DX_PREFILL_INT8 (super-chunks run the int8 trellis GEMM)
 #include "profile_span.h"
 #include "r4dx/core/error.hpp"
@@ -110,6 +111,9 @@ GlimmerModel GlimmerModel::Load(const GlimmerModelOptions& opts) {
   const int64_t rows = std::max<int64_t>(m.max_chunk_, 64);  // the warm-up's 64-row prefill
   if (opts.dflash_draft_k < 0) throw std::invalid_argument("GlimmerModel::Load: dflash_draft_k must be >= 0");
   m.ids_host_ = core::PinnedBuffer<int32_t>(static_cast<size_t>(rows));
+  m.positions_host_ = core::PinnedBuffer<int32_t>(static_cast<size_t>(rows));
+  m.seqused_rows_host_ = core::PinnedBuffer<int32_t>(static_cast<size_t>(rows));
+  m.seqused_k_host_ = core::PinnedBuffer<int32_t>(1);
   m.ids_dev_ = core::DeviceBuffer<int32_t>(static_cast<size_t>(rows));
   m.positions_dev_ = core::DeviceBuffer<int32_t>(static_cast<size_t>(rows));
   m.seqused_rows_dev_ = core::DeviceBuffer<int32_t>(static_cast<size_t>(rows));
@@ -253,10 +257,38 @@ GlimmerModel GlimmerModel::Load(const GlimmerModelOptions& opts) {
       std::cerr << "[r4dx::model::GlimmerModel] R4DX_PREFILL_INT8 off (" << why << ")\n";
     }
   }
+  // hipBLASLt for hybrid containers that keep some body linears in bf16 (e.g. mixed-K EXL3 imports):
+  // weights are already bf16 in VRAM, so pass w8_bytes = 0 (never duplicates w8a16 weights). Pure w8a16
+  // or pure trellis containers have no bf16 body linears and skip warmup completely.
+  {
+    std::vector<std::pair<int64_t, int64_t>> bf16_shapes;
+    const auto add_bf16 = [&](const QuantLinear& q) {
+      if (q.layout != Layout::kBf16 || q.N < 64) return;
+      const auto p = std::make_pair(q.N, q.K);
+      if (std::find(bf16_shapes.begin(), bf16_shapes.end(), p) == bf16_shapes.end()) bf16_shapes.push_back(p);
+    };
+    for (int64_t i = 0; i < layers; ++i) {
+      const auto& lw = m.container_.Layer(i);
+      add_bf16(lw.attn.q);
+      add_bf16(lw.attn.k);
+      add_bf16(lw.attn.v);
+      add_bf16(lw.attn.o);
+      add_bf16(lw.attn.gate);
+      add_bf16(lw.mlp.gate_up);
+      add_bf16(lw.mlp.down);
+    }
+    if (!bf16_shapes.empty()) {
+      LtWarmup(m.stream_.get(), bf16_shapes, /*w8_bytes=*/0, m.max_chunk_, /*min_rows=*/64);
+      std::cerr << "[r4dx::model::GlimmerModel] hipBLASLt bf16 prefill warmup: " << bf16_shapes.size()
+                << " shape(s) (w8_bytes=0, min_rows=64, no weight copy)\n";
+    }
+  }
   m.stream_.Synchronize();
+  const bool fast_attn = (hd == 128 && cfg.Gqa() == 16 && !attention::GlimmerAttnForceRef());
   std::cerr << "[r4dx::model::GlimmerModel] " << layers << " layers (" << cfg.NumFullLayers() << " global + "
             << (layers - cfg.NumFullLayers()) << " sliding), max_ctx " << m.max_ctx_ << ", KV bf16 = "
-            << (static_cast<double>(m.kv_bytes_) / (1024.0 * 1024.0 * 1024.0)) << " GiB, attention reference kernel"
+            << (static_cast<double>(m.kv_bytes_) / (1024.0 * 1024.0 * 1024.0)) << " GiB, "
+            << (fast_attn ? "attention libr4d h128-gqa16" : "attention reference kernel")
             << " (head_dim " << hd << ", GQA " << cfg.Gqa() << ", " << (attention::GlimmerAttnConfig{}.qk_scale_factor)
             << " q-scale, sliding window " << cfg.sliding_window << "), residual bf16"
             << (m.container_.HasTrellis() ? ", trellis body" : "") << ", logit mask "
@@ -298,16 +330,17 @@ void GlimmerModel::RestoreCheckpoint() {
   if (dflash_.has_value() && dflash_->InjectedCount() > pos_) dflash_->Rewind(pos_);
 }
 
-void GlimmerModel::UploadPositions(int64_t start_pos, int64_t T) {
-  std::vector<int32_t> h(static_cast<size_t>(T));
-  for (int64_t t = 0; t < T; ++t) h[static_cast<size_t>(t)] = static_cast<int32_t>(start_pos + t);
-  positions_dev_.CopyFromHost(h.data(), h.size());
+void GlimmerModel::UploadPositions(int64_t start_pos, int64_t T, bool upload_seqused_rows) {
+  for (int64_t t = 0; t < T; ++t) positions_host_[static_cast<size_t>(t)] = static_cast<int32_t>(start_pos + t);
+  positions_dev_.CopyFromHostAsync(positions_host_.data(), static_cast<size_t>(T), stream_);
   // The libr4d fast path's device-side context lengths (GlimmerAttnLayer::Forward): the verify rows'
-  // own ctx (start_pos + t + 1) and the scalar ctx (start_pos + T). Always uploaded; ignored by ref.
-  for (int64_t t = 0; t < T; ++t) h[static_cast<size_t>(t)] = static_cast<int32_t>(start_pos + t + 1);
-  seqused_rows_dev_.CopyFromHost(h.data(), h.size());
-  const int32_t k = static_cast<int32_t>(start_pos + T);
-  seqused_k_dev_.CopyFromHost(&k, 1);
+  // own ctx (start_pos + t + 1, only read when verify != nullptr) and the scalar ctx (start_pos + T).
+  if (upload_seqused_rows) {
+    for (int64_t t = 0; t < T; ++t) seqused_rows_host_[static_cast<size_t>(t)] = static_cast<int32_t>(start_pos + t + 1);
+    seqused_rows_dev_.CopyFromHostAsync(seqused_rows_host_.data(), static_cast<size_t>(T), stream_);
+  }
+  seqused_k_host_[0] = static_cast<int32_t>(start_pos + T);
+  seqused_k_dev_.CopyFromHostAsync(seqused_k_host_.data(), 1, stream_);
 }
 
 void GlimmerModel::MaskPaddingLogits(float* logits_local, int64_t rows, int64_t row_stride) {
@@ -438,7 +471,7 @@ std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids,
                                cfg.vocab_size, s);
     r4dx_rmsnorm_bf16(P(h), P(zeros_hidden_.data()), P(h), T, hidden, eps, s);
   });
-  UploadPositions(pos_, T);
+  UploadPositions(pos_, T, /*upload_seqused_rows=*/verify != nullptr);
 
   // R4DX_PREFILL_INT8 (+ the M = 256 f16 path): a full 256-row prefill chunk is a super-chunk; tails,
   // decode rows and verify windows run the slicing path. Mirrors Model::Prefill's scopes.
@@ -479,7 +512,7 @@ std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids,
     uint16_t* logits_bf16 = arena_.Alloc<uint16_t>(static_cast<size_t>(T * vocab), 16);
     r4dx_rmsnorm_plain_bf16(P(h), P(container_.FinalNorm().data()), P(xn), T, hidden, eps, 0, s);
     ApplyLinear(stream_, arena_, container_.LmHead(), xn, logits_bf16, T);
-    if (cap > 0.0f) {
+    if (cap > 0.0f && !verify->skip_softcap) {
       r4dx_model_widen_mult_softcap_bf16_to_f32(P(logits_bf16), P(verify_logits_dev_.data()), T * vocab, mult, cap, s);
     } else {
       r4dx_model_widen_bf16_to_f32(P(logits_bf16), P(verify_logits_dev_.data()), T * vocab, s);
@@ -508,6 +541,7 @@ std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids,
       verify_sum_vals_dev_.CopyToHost(vals.data(), vals.size());
       verify_sum_lse_dev_.CopyToHost(lse.data(), lse.size());
       verify->summaries->resize(static_cast<size_t>(T));
+      const int32_t offset = comm_ != nullptr ? static_cast<int32_t>(vocab_offset_) : 0;
       for (int64_t t = 0; t < T; ++t) {
         kernels::RowSummary& r = (*verify->summaries)[static_cast<size_t>(t)];
         r.k = R4DX_TOPK_LSE_K;
@@ -515,10 +549,27 @@ std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids,
         r.inv_temperature = verify->inv_temperature;
         r.lse = lse[static_cast<size_t>(t)];
         for (int j = 0; j < R4DX_TOPK_LSE_K; ++j) {
-          r.ids[j] = ids[static_cast<size_t>(t * R4DX_TOPK_LSE_K + j)];
+          r.ids[j] = ids[static_cast<size_t>(t * R4DX_TOPK_LSE_K + j)] + offset;
           r.vals[j] = vals[static_cast<size_t>(t * R4DX_TOPK_LSE_K + j)];
         }
-        if (comm_ != nullptr) MergeSummary(&r);  // collective, once per row, the same T on every rank
+      }
+      if (comm_ != nullptr) {
+        // Batched collective: one HostAllGather across all T rows instead of T separate exchanges.
+        static_assert(std::is_trivially_copyable_v<kernels::RowSummary>,
+                      "row summaries cross the host exchange as raw bytes");
+        const int world = comm_->World();
+        constexpr int64_t kW = 8;
+        std::array<kernels::RowSummary, 2 * kW> all{};
+        comm_->HostAllGather(verify->summaries->data(), static_cast<size_t>(T) * sizeof(kernels::RowSummary),
+                             all.data());
+        std::array<kernels::RowSummary, 2> per_rank{};
+        for (int64_t t = 0; t < T; ++t) {
+          for (int w = 0; w < world; ++w) {
+            per_rank[static_cast<size_t>(w)] = all[static_cast<size_t>(w * T + t)];
+          }
+          (*verify->summaries)[static_cast<size_t>(t)] =
+              tp::MergeRowSummaries(per_rank.data(), world, container_.Config().vocab_size);
+        }
       }
     } else {
       verify->argmax->resize(static_cast<size_t>(T));
@@ -564,7 +615,7 @@ std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids,
     if (greedy_out != nullptr && comm_ != nullptr) {
       r4dx_argmax_val_f32(P(logits_dev_.data()), P(argmax_pair_dev_.data()), P(argmax_pair_dev_.data() + 1), vocab_local_, s);
     } else if (greedy_out != nullptr) {
-      r4dx_argmax_f32(P(logits_dev_.data()), P(argmax_dev_.data()), cfg.vocab_size, s);
+      r4dx_argmax_f32(P(logits_dev_.data()), P(argmax_dev_.data()), vocab_local_, s);
     } else if (summary_out != nullptr) {
       r4dx_topk_lse_f32_ws(P(logits_dev_.data()), P(summary_ids_dev_.data()), P(summary_vals_dev_.data()),
                            P(summary_lse_dev_.data()), 1, vocab_local_, summary_out->inv_temperature, s,
@@ -603,19 +654,19 @@ std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids,
 }
 
 void GlimmerModel::FetchRowSummary(float inv_temperature, kernels::RowSummary* out) {
-  std::vector<int32_t> ids(R4DX_TOPK_LSE_K);
-  std::vector<float> vals(R4DX_TOPK_LSE_K);
+  int32_t ids[R4DX_TOPK_LSE_K];
+  float vals[R4DX_TOPK_LSE_K];
   float lse = 0.0f;
-  summary_ids_dev_.CopyToHost(ids.data(), ids.size());
-  summary_vals_dev_.CopyToHost(vals.data(), vals.size());
+  summary_ids_dev_.CopyToHost(ids, R4DX_TOPK_LSE_K);
+  summary_vals_dev_.CopyToHost(vals, R4DX_TOPK_LSE_K);
   summary_lse_dev_.CopyToHost(&lse, 1);
   out->k = R4DX_TOPK_LSE_K;
   out->vocab = vocab_local_;
   out->inv_temperature = inv_temperature;
   out->lse = lse;
   for (int j = 0; j < R4DX_TOPK_LSE_K; ++j) {
-    out->ids[j] = ids[static_cast<size_t>(j)];
-    out->vals[j] = vals[static_cast<size_t>(j)];
+    out->ids[j] = ids[j];
+    out->vals[j] = vals[j];
   }
 }
 
@@ -806,6 +857,7 @@ std::vector<int32_t> GlimmerModel::DecodeStepDflashImpl(int32_t token_id, int64_
   std::vector<int32_t> argmax;
   VerifyRequest vr;
   vr.inv_temperature = inv_t;
+  vr.skip_softcap = (params == nullptr);
   vr.argmax = &argmax;
   vr.summaries = &round_summaries_;
   RunChunk(cands, /*want_logits=*/false, nullptr, nullptr, nullptr, /*is_prefill=*/false, &vr);

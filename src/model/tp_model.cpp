@@ -17,6 +17,7 @@
 #include "arch.h"
 #include "linear.h"
 #include "local_text_model.h"
+#include "nemochonk_local_text_model.h"
 #include "pp_model.h"
 #include "r4dx/core/device_buffer.hpp"
 #include "r4dx/core/error.hpp"
@@ -1327,6 +1328,11 @@ std::unique_ptr<TextModel> LoadTextModel(const ModelOptions& opts, const TpOptio
     if (pp_on) throw std::invalid_argument("LoadTextModel: --pp 2 does not support hy_v3");
     if (opts.batch_slots > 0) throw std::invalid_argument("LoadTextModel: --batch does not support hy_v3");
     return LoadHyV3TextModel(opts, tp);
+  }
+  if (arch == Arch::kNemoChonk) {
+    if (pp_on) throw std::invalid_argument("LoadTextModel: --pp 2 does not support nemochonk");
+    if (opts.batch_slots > 0) throw std::invalid_argument("LoadTextModel: --batch does not support nemochonk");
+    return LoadNemoChonkTextModel(opts, tp);
   }
   if (pp_on) {
     // `--tp 2 --pp 2` is the hybrid serving mode (docs/pp-tp2-hybrid.md): the TP=2 group with the PP-2 prefill stages next to its ranks.

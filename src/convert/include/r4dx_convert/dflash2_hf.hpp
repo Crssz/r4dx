@@ -90,6 +90,8 @@ struct DflashHfConfig {
   bool native_v2 = false;
   bool is_causal = false;  // native only: causal attention inside the draft block (container attention.block_causal)
   int64_t conv_kernel_size = 2, conv_group_size = 16, selector_rank = 256, selector_top_k = 16;
+  std::vector<int64_t> no_rope_layers;
+  std::string tap_mode;
 };
 
 inline std::string ReadTextFileUtf8(const std::string& path) {
@@ -163,6 +165,12 @@ inline DflashHfConfig ParseDflashHfConfig(const nlohmann::json& j) {
     // is_causal = true (RadixArk/Qwen4-35B-A3B-Dflash2): sglang's AttentionType.DECODER, the 8-row draft block attends
     // causally inside the block (row t sees block rows 0..t) on top of the injected context store.
     c.is_causal = j.contains("is_causal") && !j.at("is_causal").is_null() && j.at("is_causal").get<bool>();
+    if (d.contains("tap_mode") && d.at("tap_mode").is_string()) {
+      c.tap_mode = d.at("tap_mode").get<std::string>();
+    }
+  }
+  if (j.contains("no_rope_layers") && j.at("no_rope_layers").is_array()) {
+    c.no_rope_layers = j.at("no_rope_layers").get<std::vector<int64_t>>();
   }
   if (j.contains("final_logit_softcapping") && !j.at("final_logit_softcapping").is_null())
     c.softcap = j.at("final_logit_softcapping").get<double>();
@@ -221,6 +229,8 @@ inline Dflash2Metadata MakeDflash2MetadataFromHf(const DflashHfConfig& c, int64_
   m.embed_scale = embed_scale > 0.0 ? embed_scale : c.input_embedding_scale;
   m.variant = c.native_v2 ? "" : "v1_identity";
   m.target_layer_offset = layer_offset;
+  m.no_rope_layers = c.no_rope_layers;
+  m.tap_mode = c.tap_mode;
   return m;
 }
 

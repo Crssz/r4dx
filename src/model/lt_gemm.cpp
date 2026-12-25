@@ -294,13 +294,15 @@ int LtEnv() {
   return v;
 }
 bool g_active = false;
+int64_t g_default_min_rows = 256;
 }  // namespace
 
 void LtWarmup(hipStream_t stream, const std::vector<std::pair<int64_t, int64_t>>& shapes, size_t w8_bytes,
-              int64_t max_rows) {
+              int64_t max_rows, int64_t min_rows) {
   if (LtEnv() == 0) return;
   std::lock_guard<std::mutex> lk(g_mu);
   g_active = true;
+  if (min_rows > 0 && min_rows < g_default_min_rows) g_default_min_rows = min_rows;
   Device& dv = Dev();
   // the first heuristic query and matmul load hipBLASLt's code objects (~0.35 s): pay that at model load
   static_cast<void>(stream);
@@ -357,10 +359,11 @@ void LtWarmup(hipStream_t stream, const std::vector<std::pair<int64_t, int64_t>>
 
 bool LtEnabled(int64_t M) {
   const bool on = LtEnv() == 1 || (LtEnv() == -1 && g_active);
-  static const int64_t min_rows = [] {
+  static const int64_t env_min_rows = [] {
     const char* e = std::getenv("R4DX_LT_MIN_ROWS");
-    return e != nullptr ? std::atoll(e) : 256LL;
+    return e != nullptr ? std::atoll(e) : -1LL;
   }();
+  const int64_t min_rows = env_min_rows >= 0 ? env_min_rows : g_default_min_rows;
   return on && M >= min_rows;
 }
 

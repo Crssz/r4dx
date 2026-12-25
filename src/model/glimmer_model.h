@@ -159,6 +159,7 @@ class GlimmerModel {
   // advanced and nothing is injected.
   struct VerifyRequest {
     float inv_temperature = 0.0f;  // 0: greedy (argmax)
+    bool skip_softcap = false;     // true only when params == nullptr (true greedy; never on low-temp fallback)
     std::vector<int32_t>* argmax = nullptr;
     std::vector<kernels::RowSummary>* summaries = nullptr;
   };
@@ -173,7 +174,8 @@ class GlimmerModel {
   void ReadVerifyLogitsRow(int64_t row, std::vector<float>* full);  // the full (TP: gathered) fp32 row of the last window
   void RunLayer(int64_t i, uint16_t* h, int64_t T, int64_t start_pos, SpanAccumulator* prof,
                 GlimmerLayerDebug* dbg = nullptr, const int32_t* seqused_rows = nullptr);
-  void UploadPositions(int64_t start_pos, int64_t T);  // positions + seqused rows + the scalar seqused_k
+  void UploadPositions(int64_t start_pos, int64_t T,
+                       bool upload_seqused_rows = false);  // positions + optional seqused rows + scalar seqused_k
   void MaskPaddingLogits(float* logits_local, int64_t rows, int64_t row_stride);
   int32_t MergeGreedyPair();
   void MergeSummary(kernels::RowSummary* out);
@@ -209,7 +211,7 @@ class GlimmerModel {
   core::DeviceBuffer<uint16_t> zeros_hidden_;    // bf16 [hidden] zeros: the weightless norms' (1 + w), w = 0
   core::DeviceBuffer<uint16_t> zeros_head_dim_;  // bf16 [head_dim] zeros: the QK norm's (1 + w), w = 0
 
-  core::PinnedBuffer<int32_t> ids_host_;
+  core::PinnedBuffer<int32_t> ids_host_, positions_host_, seqused_rows_host_, seqused_k_host_;
   core::DeviceBuffer<int32_t> ids_dev_, positions_dev_;
   core::DeviceBuffer<int32_t> seqused_rows_dev_;  // [max_chunk]: start_pos + t + 1 (fast-path verify rows)
   core::DeviceBuffer<int32_t> seqused_k_dev_;    // [1]: start_pos + T (fast-path scalar ctx)

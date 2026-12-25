@@ -571,6 +571,10 @@ void r4dx_dflash_ring_write_bf16(int64_t ik, int64_t iv, int64_t k_store, int64_
 // libr4d's.
 void r4dx_dflash_conv_bf16(int64_t x, int64_t dyn, int64_t base, int64_t out, int T, int H,
                             int side, int block_size, int64_t stream);
+// General taps/group variant: delegates to r4dx_dflash_conv_bf16 for taps==2 && group==16,
+// otherwise runs DflashConvGeneralKernel (supports e.g. NemoChonk DFlash2 taps=4, group=16).
+void r4dx_dflash_conv_taps_bf16(int64_t x, int64_t dyn, int64_t base, int64_t out, int T, int H,
+                                 int side, int taps, int group, int block_size, int64_t stream);
 
 // ---- plain (non zero-centered) rmsnorm ---------------------------------------------------------
 // out[row,:] = x[row,:] * rsqrt(mean(x[row,:]^2) + eps) * weight[:]

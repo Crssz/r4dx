@@ -47,6 +47,7 @@ struct Dflash2Rope {
   int64_t n_rot = 0;  // docs/container-format.md: FULL key_length for the real model (128), not a
                       // partial rotary factor -- see that doc's own derivation.
   std::string pairing;
+  std::vector<int64_t> no_rope_layers;
 };
 
 // Mirrors docs/container-format.md's `__metadata__.dflash2` JSON block field-for-field --
@@ -68,6 +69,7 @@ struct Dflash2Config {
   double logit_softcap = 0.0;  // > 0: cap * tanh(v / cap) on the drafter logits (Gemma 4: 30)
   double embed_scale = 1.0;    // multiplier on the target's RAW embedding rows (1.0 == unscaled)
   std::string variant;         // "" (a native DFlash2) or "v1_identity"
+  std::string tap_mode;        // "" or e.g. "block_readout"
 };
 
 class DflashDraftWeights {
@@ -179,6 +181,7 @@ class DflashDraftWeights {
     c.rope.dimension_sections = r.at("dimension_sections").get<std::vector<int64_t>>();
     c.rope.n_rot = r.at("n_rot").get<int64_t>();
     c.rope.pairing = r.at("pairing").get<std::string>();
+    if (r.contains("no_rope_layers")) c.rope.no_rope_layers = r.at("no_rope_layers").get<std::vector<int64_t>>();
     c.block_size = d.at("block_size").get<int64_t>();
     c.conv_kernel_size = d.at("conv_kernel_size").get<int64_t>();
     c.conv_group_size = d.at("conv_group_size").get<int64_t>();
@@ -192,6 +195,7 @@ class DflashDraftWeights {
     if (d.contains("logit_softcap")) c.logit_softcap = d.at("logit_softcap").get<double>();
     if (d.contains("embed_scale")) c.embed_scale = d.at("embed_scale").get<double>();
     if (d.contains("variant")) c.variant = d.at("variant").get<std::string>();
+    if (d.contains("tap_mode")) c.tap_mode = d.at("tap_mode").get<std::string>();
     if (!(c.embed_scale > 0.0) || c.logit_softcap < 0.0) {
       throw std::runtime_error("DflashDraftWeights: dflash2.embed_scale must be > 0 and logit_softcap >= 0");
     }

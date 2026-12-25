@@ -19,7 +19,8 @@ bool LtEnabled(int64_t M);
 // At model load, per stage: turns the path on (unless R4DX_LT=0), loads hipBLASLt on the current device, reserves
 // w8_bytes for the bf16 weight copies and picks the algorithm of every (N, K) in shapes at each M bucket up to max_rows.
 // After it, a prefill step neither allocates nor syncs (safe inside tensor-parallel collectives).
-void LtWarmup(hipStream_t stream, const std::vector<std::pair<int64_t, int64_t>>& shapes, size_t w8_bytes, int64_t max_rows);
+void LtWarmup(hipStream_t stream, const std::vector<std::pair<int64_t, int64_t>>& shapes, size_t w8_bytes, int64_t max_rows,
+              int64_t min_rows = 256);
 
 // False when hipBLASLt has no algorithm for the shape (the caller falls back). Plans are cached per (device, M, N, K);
 // the algorithm is timed once per (device, power-of-two M bucket >= 256, N, K) (that call syncs the stream).

@@ -66,8 +66,12 @@ and long-context validation past 131072.
   w4a16 drafter k=7): 21.0 tok/s plain -> 57-63 tok/s (36-37% acceptance, 3.5 tok/round); greedy ids
   byte-identical over 216 tokens; thinking channel + user answer both coherent.
 
-## 4. Follow-ups (not started)
+## 4. Follow-ups
 
-Sliding ring + 1M context; fp8 KV; libr4d h128-gqa16 attention path; trellis oracle + TP=2 rules; vision tower;
-MTP head; high-vs-xhigh effort mapping (a client "high" currently renders xhigh unless the
-chat-template kwarg names it); `/v1/completions` raw channel framing; CLI live channel display.
+Done (see `docs/glimmer.md`):
+- libr4d `h128-gqa16` attention path (`4fba6a2`).
+- trellis oracle + TP=2 rules + KB5 tuning (`f222041`) and int8 trellis prefill (`40a79c3`).
+
+Not started:
+Sliding ring + 1M context; fp8 KV; vision tower; MTP head; high-vs-xhigh effort mapping (a client "high" currently
+renders xhigh unless the chat-template kwarg names it); `/v1/completions` raw channel framing; CLI live channel display.

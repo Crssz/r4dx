@@ -2225,6 +2225,150 @@ void r4dx_topk_lse_f32_ws(int64_t logits, int64_t out_ids, int64_t out_vals, int
   R4DX_HIP_CHECK(hipGetLastError());
 }
 
+// 4 warps (128 threads) per (t, hq): each warp does online softmax over 1/4 of keys in registers,
+// then warp 0 merges the 4 partials via 2 KiB shared memory (zero external scratch, arbitrary window).
+__global__ __launch_bounds__(128) void DflashAttnLargeWindowKernel(
+    const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ k_block,
+    const __hip_bfloat16* __restrict__ v_block, const __hip_bfloat16* __restrict__ k_store,
+    const __hip_bfloat16* __restrict__ v_store, __hip_bfloat16* __restrict__ out, int T,
+    int heads_q, int heads_kv, int head_dim, int n_injected, int store_begin,
+    const int32_t* __restrict__ dev_meta, int window, int slots, float scale, int causal_block) {
+  constexpr int kWarps = 4;
+  __shared__ float s_o[kWarps][128];
+  __shared__ float s_m[kWarps];
+  __shared__ float s_l[kWarps];
+
+  if (dev_meta != nullptr) {
+    n_injected = dev_meta[0];
+    store_begin = dev_meta[1];
+  }
+  const int t = blockIdx.x;
+  const int hq = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int full_ratio = heads_q / heads_kv;
+  const int kvh = hq / full_ratio;
+
+  const int q_pos = n_injected + t;
+  int lo = q_pos - window + 1;
+  if (lo < store_begin) lo = store_begin;
+  const int n_store = n_injected > lo ? n_injected - lo : 0;
+  const int total = n_store + (causal_block ? t + 1 : T);
+
+  const __hip_bfloat16* qh = q + (static_cast<int64_t>(t) * heads_q + hq) * head_dim;
+  float q_reg[4];
+  float o_acc[4];
+#pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    const int d = lane + e * 32;
+    q_reg[e] = (d < head_dim) ? __bfloat162float(qh[d]) : 0.0f;
+    o_acc[e] = 0.0f;
+  }
+
+  float m_max = -INFINITY;
+  float l_sum = 0.0f;
+  for (int j = warp; j < total; j += kWarps) {
+    const __hip_bfloat16* kp;
+    const __hip_bfloat16* vp;
+    if (j < n_store) {
+      const int slot = (lo + j) % slots;
+      const int64_t off = (static_cast<int64_t>(slot) * heads_kv + kvh) * head_dim;
+      kp = k_store + off;
+      vp = v_store + off;
+    } else {
+      const int64_t off = (static_cast<int64_t>(j - n_store) * heads_kv + kvh) * head_dim;
+      kp = k_block + off;
+      vp = v_block + off;
+    }
+    float dot = 0.0f;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const int d = lane + e * 32;
+      if (d < head_dim) dot += q_reg[e] * __bfloat162float(kp[d]);
+    }
+    for (int o = 16; o; o >>= 1) dot += __shfl_xor(dot, o, 32);
+    const float logit = dot * scale;
+    const float new_max = fmaxf(m_max, logit);
+    const float corr = expf(m_max - new_max);
+    const float p = expf(logit - new_max);
+    l_sum = l_sum * corr + p;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const int d = lane + e * 32;
+      if (d < head_dim) o_acc[e] = o_acc[e] * corr + p * __bfloat162float(vp[d]);
+    }
+    m_max = new_max;
+  }
+
+#pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    const int d = lane + e * 32;
+    if (d < head_dim) s_o[warp][d] = o_acc[e];
+  }
+  if (lane == 0) {
+    s_m[warp] = m_max;
+    s_l[warp] = l_sum;
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    float m_glob = -INFINITY;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+      if (s_l[w] > 0.0f) m_glob = fmaxf(m_glob, s_m[w]);
+    }
+    float ww[kWarps];
+    float l_glob = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+      ww[w] = (s_l[w] > 0.0f) ? expf(s_m[w] - m_glob) : 0.0f;
+      l_glob += s_l[w] * ww[w];
+    }
+    const float inv_l = (l_glob > 0.0f) ? (1.0f / l_glob) : 0.0f;
+    __hip_bfloat16* oh = out + (static_cast<int64_t>(t) * heads_q + hq) * head_dim;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const int d = lane + e * 32;
+      if (d < head_dim) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+          if (ww[w] > 0.0f) acc += s_o[w][d] * ww[w];
+        }
+        oh[d] = __float2bfloat16(acc * inv_l);
+      }
+    }
+  }
+}
+
+__global__ void DflashConvGeneralKernel(const __hip_bfloat16* __restrict__ x,
+                                        const __hip_bfloat16* __restrict__ dyn,
+                                        const __hip_bfloat16* __restrict__ base,
+                                        __hip_bfloat16* __restrict__ out,
+                                        int T, int H, int side, int taps, int group, int block_size) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total = static_cast<int64_t>(T) * H;
+  if (idx >= total) return;
+  const int t = static_cast<int>(idx / H);
+  const int c = static_cast<int>(idx - static_cast<int64_t>(t) * H);
+  const int g = c / group;
+  const int NG = H / group;
+  const int dpitch = 2 * taps * NG;
+  const int block_pos = t & (block_size - 1);
+
+  float acc = 0.0f;
+  for (int tap = 0; tap < taps; ++tap) {
+    if (block_pos >= tap) {
+      const float b = __bfloat162float(base[static_cast<int64_t>(side * taps + tap) * H + c]);
+      const float d = __bfloat162float(dyn[static_cast<int64_t>(t) * dpitch + (side * taps + tap) * NG + g]);
+      const float xv = __bfloat162float(x[static_cast<int64_t>(t - tap) * H + c]);
+      acc += (b + d) * xv;
+    }
+  }
+  out[idx] = __float2bfloat16(acc);
+}
+
 void r4dx_dflash_attn_causal_bf16(int64_t q, int64_t k_block, int64_t v_block, int64_t k_store,
                                    int64_t v_store, int64_t out, int T, int heads_q, int heads_kv,
                                    int head_dim, int n_injected, int store_begin, int window,
@@ -2246,9 +2390,8 @@ void r4dx_dflash_attn_causal_bf16(int64_t q, int64_t k_block, int64_t v_block, i
         "r4dx_dflash_attn_bf16: heads_q must be a multiple of heads_kv with ratio <= 16, got " +
         std::to_string(heads_q) + "/" + std::to_string(heads_kv));
   }
-  const unsigned groups = static_cast<unsigned>((heads_q / heads_kv + kAttnMaxRatio - 1) / kAttnMaxRatio);
-  if (window <= 0 || window > kAttnMaxKeys - kAttnMaxT) {
-    throw std::runtime_error("r4dx_dflash_attn_bf16: window must be in [1, 2048], got " +
+  if (window <= 0) {
+    throw std::runtime_error("r4dx_dflash_attn_bf16: window must be positive, got " +
                               std::to_string(window));
   }
   if (slots < window) {
@@ -2261,16 +2404,24 @@ void r4dx_dflash_attn_causal_bf16(int64_t q, int64_t k_block, int64_t v_block, i
     throw std::runtime_error("r4dx_dflash_attn_bf16: n_injected must be >= 0, got " +
                               std::to_string(n_injected));
   }
-  // store_begin is the FIRST valid injected position (0 == every injected position is valid, the
-  // pre-existing behaviour). Out of [0, n_injected] it would either clamp `lo` below the ring's
-  // real start or push it past `n_injected`, i.e. read rows that were never written -- exactly the
-  // silent-garbage failure every other precondition here exists to turn into a throw.
   if (store_begin < 0 || store_begin > n_injected) {
     throw std::runtime_error("r4dx_dflash_attn_bf16: store_begin must be in [0, n_injected], got " +
                               std::to_string(store_begin) + " with n_injected=" +
                               std::to_string(n_injected));
   }
   CountLaunches(1);
+  if (window > kAttnMaxKeys - kAttnMaxT && (n_injected + T > kAttnMaxKeys)) {
+    hipLaunchKernelGGL(DflashAttnLargeWindowKernel,
+                       dim3(static_cast<unsigned>(T), static_cast<unsigned>(heads_q)),
+                       dim3(128), 0, (hipStream_t)stream, (const __hip_bfloat16*)q,
+                       (const __hip_bfloat16*)k_block, (const __hip_bfloat16*)v_block,
+                       (const __hip_bfloat16*)k_store, (const __hip_bfloat16*)v_store,
+                       (__hip_bfloat16*)out, T, heads_q, heads_kv, head_dim, n_injected, store_begin,
+                       static_cast<const int32_t*>(nullptr), window, slots, scale, causal_block ? 1 : 0);
+    R4DX_HIP_CHECK(hipGetLastError());
+    return;
+  }
+  const unsigned groups = static_cast<unsigned>((heads_q / heads_kv + kAttnMaxRatio - 1) / kAttnMaxRatio);
   hipLaunchKernelGGL(DflashAttnKernel,
                      dim3(static_cast<unsigned>(T), static_cast<unsigned>(heads_kv), groups),
                      dim3(kAttnThreads), 0, (hipStream_t)stream, (const __hip_bfloat16*)q,
@@ -2301,15 +2452,26 @@ void r4dx_dflash_attn_causal_bf16_devmeta(int64_t q, int64_t k_block, int64_t v_
         "r4dx_dflash_attn_bf16: heads_q must be a multiple of heads_kv with ratio <= 16, got " +
         std::to_string(heads_q) + "/" + std::to_string(heads_kv));
   }
-  const unsigned groups = static_cast<unsigned>((heads_q / heads_kv + kAttnMaxRatio - 1) / kAttnMaxRatio);
-  if (window <= 0 || window > kAttnMaxKeys - kAttnMaxT) {
-    throw std::runtime_error("r4dx_dflash_attn_bf16: window must be in [1, 2048], got " +
+  if (window <= 0) {
+    throw std::runtime_error("r4dx_dflash_attn_bf16: window must be positive, got " +
                               std::to_string(window));
   }
   if (slots < window) {
     throw std::runtime_error("r4dx_dflash_attn_bf16: slots must be >= window");
   }
   CountLaunches(1);
+  if (window > kAttnMaxKeys - kAttnMaxT) {
+    hipLaunchKernelGGL(DflashAttnLargeWindowKernel,
+                       dim3(static_cast<unsigned>(T), static_cast<unsigned>(heads_q)),
+                       dim3(128), 0, (hipStream_t)stream, (const __hip_bfloat16*)q,
+                       (const __hip_bfloat16*)k_block, (const __hip_bfloat16*)v_block,
+                       (const __hip_bfloat16*)k_store, (const __hip_bfloat16*)v_store,
+                       (__hip_bfloat16*)out, T, heads_q, heads_kv, head_dim, 0, 0,
+                       (const int32_t*)meta_dev, window, slots, scale, causal_block ? 1 : 0);
+    R4DX_HIP_CHECK(hipGetLastError());
+    return;
+  }
+  const unsigned groups = static_cast<unsigned>((heads_q / heads_kv + kAttnMaxRatio - 1) / kAttnMaxRatio);
   hipLaunchKernelGGL(DflashAttnKernel,
                      dim3(static_cast<unsigned>(T), static_cast<unsigned>(heads_kv), groups),
                      dim3(kAttnThreads), 0, (hipStream_t)stream, (const __hip_bfloat16*)q,
@@ -2371,6 +2533,32 @@ void r4dx_dflash_conv_bf16(int64_t x, int64_t dyn, int64_t base, int64_t out, in
     throw std::runtime_error("r4dx_dflash_conv_bf16: r4d_dflash_conv_t2_g16_bf16 returned " +
                               std::to_string(rc));
   }
+  R4DX_HIP_CHECK(hipGetLastError());
+}
+
+void r4dx_dflash_conv_taps_bf16(int64_t x, int64_t dyn, int64_t base, int64_t out, int T, int H,
+                                 int side, int taps, int group, int block_size, int64_t stream) {
+  if (T <= 0 || H <= 0) return;
+  if (taps == 2 && group == 16) {
+    r4dx_dflash_conv_bf16(x, dyn, base, out, T, H, side, block_size, stream);
+    return;
+  }
+  if (taps <= 0 || group <= 0 || (H % group) != 0) {
+    throw std::runtime_error("r4dx_dflash_conv_taps_bf16: invalid taps/group/H");
+  }
+  if (side != 0 && side != 1) {
+    throw std::runtime_error("r4dx_dflash_conv_taps_bf16: side must be 0 or 1");
+  }
+  if (block_size <= 0 || (block_size & (block_size - 1)) != 0 || block_size < T) {
+    throw std::runtime_error("r4dx_dflash_conv_taps_bf16: block_size must be a power of two >= T");
+  }
+  CountLaunches(1);
+  const int64_t total = static_cast<int64_t>(T) * H;
+  const unsigned blocks = static_cast<unsigned>((total + kThreads - 1) / kThreads);
+  hipLaunchKernelGGL(DflashConvGeneralKernel, dim3(blocks), dim3(kThreads), 0, (hipStream_t)stream,
+                     (const __hip_bfloat16*)x, (const __hip_bfloat16*)dyn,
+                     (const __hip_bfloat16*)base, (__hip_bfloat16*)out,
+                     T, H, side, taps, group, block_size);
   R4DX_HIP_CHECK(hipGetLastError());
 }
 

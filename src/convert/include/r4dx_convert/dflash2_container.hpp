@@ -63,6 +63,8 @@ struct Dflash2Metadata {
                                // (z-lab DFlash: input_embedding_scale, default 1.0 == unscaled rows)
   std::string variant;         // "v1_identity": converted from an HF DFlash v1 checkpoint
   int64_t target_layer_offset = -1;  // provenance: z-lab target_layer_ids + offset == target_layers
+  std::vector<int64_t> no_rope_layers;  // optional layer indices where RoPE is skipped (NemoChonk DFlash2: [4])
+  std::string tap_mode;                 // optional target feature tap mode (e.g. "block_readout")
 };
 
 inline Dflash2Metadata ReadDflash2Metadata(const GgufReader& g) {
@@ -161,6 +163,7 @@ inline nlohmann::json BuildDflash2MetadataJson(const Dflash2Metadata& m) {
       {"n_rot", m.n_rot},
       {"pairing", "neox_split_half"},
   };
+  if (!m.no_rope_layers.empty()) j["rope"]["no_rope_layers"] = m.no_rope_layers;
   j["block_size"] = m.block_size;
   j["conv_kernel_size"] = m.conv_kernel_size;
   j["conv_group_size"] = m.conv_group_size;
@@ -180,6 +183,7 @@ inline nlohmann::json BuildDflash2MetadataJson(const Dflash2Metadata& m) {
   if (m.embed_scale > 0.0) j["embed_scale"] = m.embed_scale;
   if (!m.variant.empty()) j["variant"] = m.variant;
   if (m.target_layer_offset >= 0) j["target_layer_offset"] = m.target_layer_offset;
+  if (!m.tap_mode.empty()) j["tap_mode"] = m.tap_mode;
   return j;
 }
 

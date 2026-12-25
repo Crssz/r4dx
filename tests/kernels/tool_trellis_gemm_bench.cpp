@@ -2523,14 +2523,15 @@ Args ParseArgs(int argc, char** argv) {
     if (a.layers > kGemmaLayers) throw std::runtime_error("--group gemma: --layers must be 1..48");
   }
   if (a.group == "glimmer") {
-    // Trellis tuning rows only (no w4a16 body to compare against); KB comes from the manifest
-    // (uniform K5 for the SharkQuant import).
+    // Trellis tuning rows only (no w4a16 body to compare against): uniform --kb 4 or --kb mix with a manifest.
     if (!a.modes_given) a.modes = {"full"};
     for (const std::string& m : a.modes)
       if (m != "full" && m != "ptune")
         throw std::runtime_error("--group glimmer serves the tuning modes only (full, ptune), not " + m);
-    if (a.kb != "mix" || a.kb_manifest.empty())
-      throw std::runtime_error("--group glimmer needs --kb mix --kb-manifest <weights_override.json>");
+    if (a.kb == "mix" && a.kb_manifest.empty())
+      throw std::runtime_error("--group glimmer with --kb mix needs --kb-manifest <weights_override.json>");
+    if (a.kb == "4" && !a.kb_manifest.empty())
+      throw std::runtime_error("--group glimmer with --kb 4 does not take --kb-manifest");
     if (!a.layers_given) a.layers = kGlimmerLayers;
     if (a.layers > kGlimmerLayers) throw std::runtime_error("--group glimmer: --layers must be 1..52");
   }

@@ -107,3 +107,10 @@ at TP=1 and TP=2 (drafter replicated per rank).
   ~4000 is out of reach on this stack (elementwise/attention floor ~15%). Accuracy: coarse flips greedy at 22
   tokens past prefill (handful/100; blk128 flips earlier) -- the documented int8 trade class, inside the
   TP-reorder allowance; decode stays f16 and DFlash numbers above already include it.
+- Trellis KB4 tuning (2026-12-22): added `--kb 4` support to `tool_trellis_gemm_bench --group glimmer` and measured
+  KB4 rows across all six trellis tables (15+15 in `gemm_tuning_table_trellis{,_tp2}.inc`, 7+7 each in
+  `gemm_tuning_table_trellis_i8{,_tp2,c,c_tp2}.inc`; TP1 `mlp.down` M=64 constrained to `SKG=1` so the KB4 M=256 plan
+  exists; TP2 `k/v` M=1 keeps the fallback, no legal tuning). TP1 `ptune`: M=32 31.65 -> 28.66 ms (0.906x), M=64
+  52.81 -> 47.81 ms (0.905x); TP2 `ptune`: M=32 19.51 -> 16.40 ms (0.841x), M=64 32.41 -> 26.93 ms (0.831x). Int8
+  prefill (`tool_int8_gemm_proto --group glimmer --kb 4`): 0 failing checks on all 7+7 shapes (TP2 layer-weighted:
+  1.362x per-128, 1.604x coarse vs shipped f16 M=256 plan; TP1 `mlp.down` 1.399x / 1.725x, 183.5 TF/s coarse).

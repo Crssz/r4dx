@@ -236,10 +236,9 @@ DflashDraft DflashDraft::Load(const DflashDraftOptions& opts) {
   if (c.attention.value_length != head_dim) {
     throw std::runtime_error("DflashDraft: key_length != value_length is not supported");
   }
-  if (c.conv_kernel_size != 2 || c.conv_group_size != 16) {
-    // r4dx_dflash_conv_bf16 wraps libr4d's r4d_dflash_conv_t2_g16_bf16, the only geometry libr4d
-    // compiles (docs/dflash2.md section 6b) -- fail loudly rather than compute the wrong conv.
-    throw std::runtime_error("DflashDraft: only conv_kernel_size=2 / conv_group_size=16 is built");
+  if ((c.conv_kernel_size != 2 && c.conv_kernel_size != 4) || c.conv_group_size != 16) {
+    throw std::runtime_error("DflashDraft: only conv_kernel_size 2 or 4 with conv_group_size=16 is built, got " +
+                             std::to_string(c.conv_kernel_size) + "/" + std::to_string(c.conv_group_size));
   }
   if (c.selector_top_k != 16 && c.selector_top_k != 32) {
     // 16: r4dx_topk16_f32. 32 (Nanbeige4.3 DFlash2): the first half of r4dx_topk_lse_f32_ws's exact sorted top-64.
@@ -251,8 +250,8 @@ DflashDraft DflashDraft::Load(const DflashDraftOptions& opts) {
   if (B < 2 || B > 16 || (B & (B - 1)) != 0) {
     throw std::runtime_error("DflashDraft: block_size must be a power of two in [2, 16], got " + std::to_string(B));
   }
-  if (c.attention.sliding_window < 1 || c.attention.sliding_window > 2048) {
-    throw std::runtime_error("DflashDraft: sliding_window must be in [1, 2048] (the attention kernel LDS score row)");
+  if (c.attention.sliding_window < 1 || c.attention.sliding_window > 8192) {
+    throw std::runtime_error("DflashDraft: sliding_window must be in [1, 8192]");
   }
   if (opts.max_inject_rows < 1 || opts.max_inject_rows > 64) {
     throw std::runtime_error("DflashDraft: max_inject_rows must be in [1, 64]");
@@ -459,10 +458,14 @@ void DflashDraft::InjectFeatures(core::Stream& stream, core::Arena& arena,
                             reinterpret_cast<int64_t>(lw.k_norm.data()),
                             reinterpret_cast<int64_t>(ik_dev_.data()), rows * heads_kv, head_dim,
                             eps, /*out_fp32=*/0, s);
-    r4dx_rope_neox_bf16(/*q=*/0, reinterpret_cast<int64_t>(ik_dev_.data()),
-                        reinterpret_cast<int64_t>(ipos_dev_.data()), static_cast<int>(rows),
-                        /*heads_q=*/0, static_cast<int>(heads_kv), static_cast<int>(head_dim),
-                        static_cast<float>(cfg_.rope.freq_base), s);
+    const bool has_rope = std::find(cfg_.rope.no_rope_layers.begin(), cfg_.rope.no_rope_layers.end(), il) ==
+                          cfg_.rope.no_rope_layers.end();
+    if (has_rope) {
+      r4dx_rope_neox_bf16(/*q=*/0, reinterpret_cast<int64_t>(ik_dev_.data()),
+                          reinterpret_cast<int64_t>(ipos_dev_.data()), static_cast<int>(rows),
+                          /*heads_q=*/0, static_cast<int>(heads_kv), static_cast<int>(head_dim),
+                          static_cast<float>(cfg_.rope.freq_base), s);
+    }
 
     // Ring write on the compute queue (single kernel for K+V, zero SDMA transitions).
     uint16_t* kdst = k_store_.data() + il * slots_ * kv_row;
@@ -498,10 +501,11 @@ void DflashDraft::ForwardLayer(core::Stream& stream, core::Arena& arena, int64_t
   // dyn is computed ONCE per sub-block, from the PRE-conv normed input, and is reused by BOTH conv
   // sides (docs/dflash2.md section 4.2) -- not recomputed from the post-attention tensor.
   ApplyLinear(stream, arena, lw.attn_conv_proj, h_.data(), dyn_.data(), B);
-  r4dx_dflash_conv_bf16(reinterpret_cast<int64_t>(h_.data()), reinterpret_cast<int64_t>(dyn_.data()),
-                        reinterpret_cast<int64_t>(lw.attn_conv_base.data()),
-                        reinterpret_cast<int64_t>(conv_.data()), static_cast<int>(B),
-                        static_cast<int>(hidden), /*side=*/0, block_pow2, s);
+  r4dx_dflash_conv_taps_bf16(reinterpret_cast<int64_t>(h_.data()), reinterpret_cast<int64_t>(dyn_.data()),
+                             reinterpret_cast<int64_t>(lw.attn_conv_base.data()),
+                             reinterpret_cast<int64_t>(conv_.data()), static_cast<int>(B),
+                             static_cast<int>(hidden), /*side=*/0, static_cast<int>(cfg_.conv_kernel_size),
+                             static_cast<int>(cfg_.conv_group_size), block_pow2, s);
 
   ApplyLinear(stream, arena, lw.q_proj, conv_.data(), q_.data(), B);
   ApplyLinear(stream, arena, lw.k_proj, conv_.data(), k_.data(), B);
@@ -512,10 +516,14 @@ void DflashDraft::ForwardLayer(core::Stream& stream, core::Arena& arena, int64_t
   r4dx_rmsnorm_plain_bf16(reinterpret_cast<int64_t>(k_.data()),
                           reinterpret_cast<int64_t>(lw.k_norm.data()),
                           reinterpret_cast<int64_t>(k_.data()), B * heads_kv, head_dim, eps, 0, s);
-  r4dx_rope_neox_bf16(reinterpret_cast<int64_t>(q_.data()), reinterpret_cast<int64_t>(k_.data()),
-                      reinterpret_cast<int64_t>(pos_dev_.data()), static_cast<int>(B),
-                      static_cast<int>(heads_q), static_cast<int>(heads_kv),
-                      static_cast<int>(head_dim), static_cast<float>(cfg_.rope.freq_base), s);
+  const bool has_rope = std::find(cfg_.rope.no_rope_layers.begin(), cfg_.rope.no_rope_layers.end(), il) ==
+                        cfg_.rope.no_rope_layers.end();
+  if (has_rope) {
+    r4dx_rope_neox_bf16(reinterpret_cast<int64_t>(q_.data()), reinterpret_cast<int64_t>(k_.data()),
+                        reinterpret_cast<int64_t>(pos_dev_.data()), static_cast<int>(B),
+                        static_cast<int>(heads_q), static_cast<int>(heads_kv),
+                        static_cast<int>(head_dim), static_cast<float>(cfg_.rope.freq_base), s);
+  }
 
   // INVARIANT (docs/dflash2.md section 5): k_/v_ here are the block's OWN keys and values. They are
   // handed to the attention kernel as scratch operands and are NEVER written into k_store_/v_store_
@@ -533,6 +541,9 @@ void DflashDraft::ForwardLayer(core::Stream& stream, core::Arena& arena, int64_t
                              static_cast<size_t>(il) < cfg_.attention.sliding_window_pattern.size() &&
                              cfg_.attention.sliding_window_pattern[static_cast<size_t>(il)]) ||
                             (cfg_.variant != "v1_identity" && cfg_.attention.block_causal);
+  const bool is_full = static_cast<size_t>(il) < cfg_.attention.sliding_window_pattern.size() &&
+                       !cfg_.attention.sliding_window_pattern[static_cast<size_t>(il)];
+  const int attn_window = static_cast<int>(is_full ? slots_ : cfg_.attention.sliding_window);
   if (use_dev_meta) {
     r4dx_dflash_attn_causal_bf16_devmeta(
         reinterpret_cast<int64_t>(q_.data()), reinterpret_cast<int64_t>(k_.data()),
@@ -542,7 +553,7 @@ void DflashDraft::ForwardLayer(core::Stream& stream, core::Arena& arena, int64_t
         reinterpret_cast<int64_t>(attn_.data()), static_cast<int>(B), static_cast<int>(heads_q),
         static_cast<int>(heads_kv), static_cast<int>(head_dim),
         reinterpret_cast<int64_t>(pos_dev_.data() + B),
-        static_cast<int>(cfg_.attention.sliding_window),
+        attn_window,
         static_cast<int>(slots_), scale, causal_block ? 1 : 0, s);
   } else {
     r4dx_dflash_attn_causal_bf16(
@@ -552,16 +563,17 @@ void DflashDraft::ForwardLayer(core::Stream& stream, core::Arena& arena, int64_t
         reinterpret_cast<int64_t>(v_store_.data() + il * slots_ * kv_row),
         reinterpret_cast<int64_t>(attn_.data()), static_cast<int>(B), static_cast<int>(heads_q),
         static_cast<int>(heads_kv), static_cast<int>(head_dim), static_cast<int>(n_injected_),
-        static_cast<int>(valid_from_), static_cast<int>(cfg_.attention.sliding_window),
+        static_cast<int>(valid_from_), attn_window,
         static_cast<int>(slots_), scale, causal_block ? 1 : 0, s);
   }
 
   ApplyLinear(stream, arena, lw.o_proj, attn_.data(), proj_.data(), B);
-  r4dx_dflash_conv_bf16(reinterpret_cast<int64_t>(proj_.data()),
-                        reinterpret_cast<int64_t>(dyn_.data()),
-                        reinterpret_cast<int64_t>(lw.attn_conv_base.data()),
-                        reinterpret_cast<int64_t>(conv_.data()), static_cast<int>(B),
-                        static_cast<int>(hidden), /*side=*/1, block_pow2, s);
+  r4dx_dflash_conv_taps_bf16(reinterpret_cast<int64_t>(proj_.data()),
+                             reinterpret_cast<int64_t>(dyn_.data()),
+                             reinterpret_cast<int64_t>(lw.attn_conv_base.data()),
+                             reinterpret_cast<int64_t>(conv_.data()), static_cast<int>(B),
+                             static_cast<int>(hidden), /*side=*/1, static_cast<int>(cfg_.conv_kernel_size),
+                             static_cast<int>(cfg_.conv_group_size), block_pow2, s);
   r4dx_residual_add_bf16(reinterpret_cast<int64_t>(x_.data()),
                          reinterpret_cast<int64_t>(conv_.data()),
                          reinterpret_cast<int64_t>(x_.data()), B * hidden, s);
@@ -575,10 +587,11 @@ void DflashDraft::ForwardLayer(core::Stream& stream, core::Arena& arena, int64_t
                           reinterpret_cast<int64_t>(lw.post_attention_layernorm.data()),
                           reinterpret_cast<int64_t>(h_.data()), B, hidden, eps, 0, s);
   ApplyLinear(stream, arena, lw.mlp_conv_proj, h_.data(), dyn_.data(), B);
-  r4dx_dflash_conv_bf16(reinterpret_cast<int64_t>(h_.data()), reinterpret_cast<int64_t>(dyn_.data()),
-                        reinterpret_cast<int64_t>(lw.mlp_conv_base.data()),
-                        reinterpret_cast<int64_t>(conv_.data()), static_cast<int>(B),
-                        static_cast<int>(hidden), /*side=*/0, block_pow2, s);
+  r4dx_dflash_conv_taps_bf16(reinterpret_cast<int64_t>(h_.data()), reinterpret_cast<int64_t>(dyn_.data()),
+                             reinterpret_cast<int64_t>(lw.mlp_conv_base.data()),
+                             reinterpret_cast<int64_t>(conv_.data()), static_cast<int>(B),
+                             static_cast<int>(hidden), /*side=*/0, static_cast<int>(cfg_.conv_kernel_size),
+                             static_cast<int>(cfg_.conv_group_size), block_pow2, s);
 
   ApplyLinear(stream, arena, lw.gate_proj, conv_.data(), gate_tmp_.data(), B);
   ApplyLinear(stream, arena, lw.up_proj, conv_.data(), up_tmp_.data(), B);
@@ -586,11 +599,12 @@ void DflashDraft::ForwardLayer(core::Stream& stream, core::Arena& arena, int64_t
                            reinterpret_cast<int64_t>(up_tmp_.data()),
                            reinterpret_cast<int64_t>(act_.data()), B, ffn, s);
   ApplyLinear(stream, arena, lw.down_proj, act_.data(), proj_.data(), B);
-  r4dx_dflash_conv_bf16(reinterpret_cast<int64_t>(proj_.data()),
-                        reinterpret_cast<int64_t>(dyn_.data()),
-                        reinterpret_cast<int64_t>(lw.mlp_conv_base.data()),
-                        reinterpret_cast<int64_t>(conv_.data()), static_cast<int>(B),
-                        static_cast<int>(hidden), /*side=*/1, block_pow2, s);
+  r4dx_dflash_conv_taps_bf16(reinterpret_cast<int64_t>(proj_.data()),
+                             reinterpret_cast<int64_t>(dyn_.data()),
+                             reinterpret_cast<int64_t>(lw.mlp_conv_base.data()),
+                             reinterpret_cast<int64_t>(conv_.data()), static_cast<int>(B),
+                             static_cast<int>(hidden), /*side=*/1, static_cast<int>(cfg_.conv_kernel_size),
+                             static_cast<int>(cfg_.conv_group_size), block_pow2, s);
   r4dx_residual_add_bf16(reinterpret_cast<int64_t>(x_.data()),
                          reinterpret_cast<int64_t>(conv_.data()),
                          reinterpret_cast<int64_t>(x_.data()), B * hidden, s);
@@ -604,7 +618,8 @@ DflashDraftResult DflashDraft::DraftRound(core::Stream& stream, core::Arena& are
                                           int32_t anchor_id, int64_t k, float p_min, int64_t n_min,
                                           const DflashEmbeddingProvider& embed,
                                           const DflashLmHeadProvider& lm_head,
-                                          DflashRoundTrace* trace, double* device_ms) {
+                                          DflashRoundTrace* trace, double* device_ms,
+                                          DflashTreeResult* tree_out, int64_t tree_max_nodes) {
   const int64_t B = cfg_.block_size;
   const int64_t hidden = cfg_.hidden_size;
   const int64_t rank = cfg_.selector_rank;
@@ -741,27 +756,34 @@ DflashDraftResult DflashDraft::DraftRound(core::Stream& stream, core::Arena& are
     run_draft_layers(/*use_dev_meta=*/false);
   }
 
-  // The SAME x_final feeds both the lm_head (via the target's own head) and the selector gate.
-  lm_head(stream, arena, xf_.data(), logits_dev_.data(), B);
+  // Only rows 0..k are ever consumed by the selector walk (trace mode still computes all B rows).
+  const int64_t active_rows = (trace != nullptr) ? B : (k > 0 ? std::min<int64_t>(B, k + 1) : 0);
+  if (active_rows > 0) {
+    // The SAME x_final feeds both the lm_head (via the target's own head) and the selector gate.
+    lm_head(stream, arena, xf_.data(), logits_dev_.data(), active_rows);
 
-  if (topk == 16) {
-    r4dx_topk16_f32(reinterpret_cast<int64_t>(logits_dev_.data()),
-                    reinterpret_cast<int64_t>(stage + sel_off_cand_),
-                    reinterpret_cast<int64_t>(stage + sel_off_unary_), static_cast<int>(B),
-                    lm_head_vocab_, s);
-  } else {
-    // Top-32: ranks 1..32 of the exact sorted top-64 (same total order as r4dx_topk16_f32, so the TP merge below and
-    // the walk see exactly what a top-32 kernel would give). The logsumexp output is a by-product, unused.
-    r4dx_topk_lse_f32_ws(reinterpret_cast<int64_t>(logits_dev_.data()),
-                         reinterpret_cast<int64_t>(top64_ids_dev_.data()),
-                         reinterpret_cast<int64_t>(top64_vals_dev_.data()),
-                         reinterpret_cast<int64_t>(top64_lse_dev_.data()), static_cast<int>(B), lm_head_vocab_,
-                         /*inv_temperature=*/1.0f, s, reinterpret_cast<int64_t>(top64_ws_dev_.data()));
-    const size_t row = static_cast<size_t>(topk) * 4;
-    R4DX_HIP_CHECK(hipMemcpy2DAsync(stage + sel_off_cand_, row, top64_ids_dev_.data(), R4DX_TOPK_LSE_K * 4, row,
-                                    static_cast<size_t>(B), hipMemcpyDeviceToDevice, stream.get()));
-    R4DX_HIP_CHECK(hipMemcpy2DAsync(stage + sel_off_unary_, row, top64_vals_dev_.data(), R4DX_TOPK_LSE_K * 4, row,
-                                    static_cast<size_t>(B), hipMemcpyDeviceToDevice, stream.get()));
+    if (topk == 16) {
+      r4dx_topk16_f32(reinterpret_cast<int64_t>(logits_dev_.data()),
+                      reinterpret_cast<int64_t>(stage + sel_off_cand_),
+                      reinterpret_cast<int64_t>(stage + sel_off_unary_), static_cast<int>(active_rows),
+                      lm_head_vocab_, s);
+    } else {
+      // Top-32: ranks 1..32 of the exact sorted top-64 (same total order as r4dx_topk16_f32).
+      // r4dx_topk_lse_f32_ws handles up to 8 rows per call, so loop in batches of 8.
+      for (int64_t r0 = 0; r0 < active_rows; r0 += 8) {
+        const int n_rows = static_cast<int>(std::min<int64_t>(8, active_rows - r0));
+        r4dx_topk_lse_f32_ws(reinterpret_cast<int64_t>(logits_dev_.data() + r0 * lm_head_vocab_),
+                             reinterpret_cast<int64_t>(top64_ids_dev_.data() + r0 * R4DX_TOPK_LSE_K),
+                             reinterpret_cast<int64_t>(top64_vals_dev_.data() + r0 * R4DX_TOPK_LSE_K),
+                             reinterpret_cast<int64_t>(top64_lse_dev_.data() + r0), n_rows, lm_head_vocab_,
+                             /*inv_temperature=*/1.0f, s, reinterpret_cast<int64_t>(top64_ws_dev_.data()));
+      }
+      const size_t row = static_cast<size_t>(topk) * 4;
+      R4DX_HIP_CHECK(hipMemcpy2DAsync(stage + sel_off_cand_, row, top64_ids_dev_.data(), R4DX_TOPK_LSE_K * 4, row,
+                                      static_cast<size_t>(active_rows), hipMemcpyDeviceToDevice, stream.get()));
+      R4DX_HIP_CHECK(hipMemcpy2DAsync(stage + sel_off_unary_, row, top64_vals_dev_.data(), R4DX_TOPK_LSE_K * 4, row,
+                                      static_cast<size_t>(active_rows), hipMemcpyDeviceToDevice, stream.get()));
+    }
   }
 
   // THE one device->host copy of the round, followed by THE one synchronize.
@@ -816,7 +838,111 @@ DflashDraftResult DflashDraft::DraftRound(core::Stream& stream, core::Arena& are
     }
   }
 
+  if (tree_out != nullptr && tree_max_nodes >= 2) {
+    *tree_out = SelectorTreeWalk(anchor_id, k, tree_max_nodes, cand, unary, gate);
+    DflashDraftResult r;
+    r.walk_len = static_cast<int64_t>(tree_out->tokens.size()) - 1;
+    return r;
+  }
   return SelectorWalk(anchor_id, k, p_min, n_min, cand, unary, gate, trace);
+}
+
+DflashTreeResult DflashDraft::SelectorTreeWalk(int32_t anchor_id, int64_t k, int64_t max_nodes,
+                                               const int32_t* cand, const float* unary,
+                                               const uint16_t* gate) const {
+  const int64_t B = cfg_.block_size;
+  const int64_t rank = cfg_.selector_rank;
+  const int64_t topk = cfg_.selector_top_k;
+  const int64_t cap = std::min<int64_t>(max_nodes, 16);
+  const int64_t max_depth = std::min<int64_t>(k, B - 1);
+
+  DflashTreeResult tree;
+  tree.tokens.reserve(static_cast<size_t>(cap));
+  tree.parent.reserve(static_cast<size_t>(cap));
+  tree.depth.reserve(static_cast<size_t>(cap));
+  tree.mask.reserve(static_cast<size_t>(cap));
+  tree.tokens.push_back(anchor_id);
+  tree.parent.push_back(-1);
+  tree.depth.push_back(0);
+  tree.mask.push_back(1u);
+
+  std::vector<int32_t> frontier{0};
+  std::vector<float> frontier_logp{0.0f};
+  std::vector<float> cond(static_cast<size_t>(rank));
+  std::vector<float> row(static_cast<size_t>(topk));
+
+  struct Edge {
+    int32_t parent_node;
+    int32_t tok;
+    float logp;
+  };
+
+  for (int64_t t = 1; t <= max_depth; ++t) {
+    const int64_t rem = cap - static_cast<int64_t>(tree.tokens.size());
+    if (rem <= 0 || frontier.empty()) break;
+
+    const int32_t* cand_t = cand + t * topk;
+    for (int64_t b = 0; b < topk; ++b) {
+      if (cand_t[b] < 0 || cand_t[b] >= global_vocab_) {
+        throw std::runtime_error("DflashDraft::SelectorTreeWalk: candidate id out of vocab range");
+      }
+    }
+    const float* unary_t = unary + t * topk;
+    const uint16_t* gate_t = gate + t * rank;
+
+    std::vector<Edge> edges;
+    edges.reserve(frontier.size() * static_cast<size_t>(std::min<int64_t>(topk, 4)));
+    for (size_t fi = 0; fi < frontier.size(); ++fi) {
+      const int32_t pnode = frontier[fi];
+      const uint16_t* pred_a = SelectorRow(codebooks_->predecessor, tree.tokens[static_cast<size_t>(pnode)]);
+      for (int64_t r = 0; r < rank; ++r) {
+        cond[static_cast<size_t>(r)] = core::Bf16ToFloat(pred_a[r]) * core::Bf16ToFloat(gate_t[r]);
+      }
+      float max_s = -1e30f;
+      for (int64_t b = 0; b < topk; ++b) {
+        const uint16_t* succ_b = SelectorRow(codebooks_->successor, cand_t[b]);
+        float acc = 0.0f;
+        for (int64_t r = 0; r < rank; ++r) {
+          acc += cond[static_cast<size_t>(r)] * core::Bf16ToFloat(succ_b[r]);
+        }
+        const float sc = acc + unary_t[b];
+        row[static_cast<size_t>(b)] = sc;
+        if (sc > max_s) max_s = sc;
+      }
+      float sum_e = 0.0f;
+      for (int64_t b = 0; b < topk; ++b) {
+        sum_e += std::exp(row[static_cast<size_t>(b)] - max_s);
+      }
+      const float log_z = max_s + std::log(sum_e);
+      for (int64_t b = 0; b < topk; ++b) {
+        edges.push_back({pnode, cand_t[b], frontier_logp[fi] + (row[static_cast<size_t>(b)] - log_z)});
+      }
+    }
+
+    std::sort(edges.begin(), edges.end(), [](const Edge& a, const Edge& b) { return a.logp > b.logp; });
+    const int64_t budget_left_steps = std::max<int64_t>(1, max_depth - t + 1);
+    int64_t keep = (t == 1) ? 3 : ((t == 2) ? 2 : 2);
+    if (rem <= budget_left_steps) keep = 1;
+    keep = std::min<int64_t>(keep, std::min<int64_t>(rem, static_cast<int64_t>(edges.size())));
+
+    std::vector<int32_t> next_frontier;
+    std::vector<float> next_logp;
+    next_frontier.reserve(static_cast<size_t>(keep));
+    next_logp.reserve(static_cast<size_t>(keep));
+    for (int64_t i = 0; i < keep; ++i) {
+      const int32_t idx = static_cast<int32_t>(tree.tokens.size());
+      tree.tokens.push_back(edges[static_cast<size_t>(i)].tok);
+      tree.parent.push_back(edges[static_cast<size_t>(i)].parent_node);
+      tree.depth.push_back(static_cast<int32_t>(t));
+      const uint32_t pmask = tree.mask[static_cast<size_t>(edges[static_cast<size_t>(i)].parent_node)];
+      tree.mask.push_back(pmask | (1u << idx));
+      next_frontier.push_back(idx);
+      next_logp.push_back(edges[static_cast<size_t>(i)].logp);
+    }
+    frontier = std::move(next_frontier);
+    frontier_logp = std::move(next_logp);
+  }
+  return tree;
 }
 
 void DflashDraft::MergeTop16AcrossRanks() {

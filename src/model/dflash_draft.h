@@ -178,6 +178,13 @@ struct DflashRoundTrace {
   std::vector<int32_t> walk_b;
 };
 
+struct DflashTreeResult {
+  std::vector<int32_t> tokens;   // [N], node 0 = anchor_id
+  std::vector<int32_t> parent;   // [N], parent[0] = -1, parent[i] < i
+  std::vector<int32_t> depth;    // [N], depth[0] = 0
+  std::vector<uint32_t> mask;    // [N], ancestor bitmask (bit j set iff j is ancestor or self)
+};
+
 struct DflashDraftResult {
   // The drafted token ids, 0..min(k, block_size-1) of them. EMPTY when the n_min gate discarded
   // the whole draft (docs/dflash2.md section 4.3's `n_min`): `walk_len` still reports what the walk
@@ -311,7 +318,8 @@ class DflashDraft {
                                int64_t k, float p_min, int64_t n_min,
                                const DflashEmbeddingProvider& embed,
                                const DflashLmHeadProvider& lm_head,
-                               DflashRoundTrace* trace = nullptr, double* device_ms = nullptr);
+                               DflashRoundTrace* trace = nullptr, double* device_ms = nullptr,
+                               DflashTreeResult* tree_out = nullptr, int64_t tree_max_nodes = 0);
 
   // Diagnostics. `DebugEncodedG` returns the encoder output of the most recent InjectFeatures call
   // ([rows, hidden] bf16); `DebugStoreK`/`DebugStoreV` read `count` consecutive ring slots starting
@@ -345,6 +353,9 @@ class DflashDraft {
   DflashDraftResult SelectorWalk(int32_t anchor_id, int64_t k, float p_min, int64_t n_min,
                                  const int32_t* cand, const float* unary, const uint16_t* gate,
                                  DflashRoundTrace* trace) const;
+  DflashTreeResult SelectorTreeWalk(int32_t anchor_id, int64_t k, int64_t max_nodes,
+                                    const int32_t* cand, const float* unary,
+                                    const uint16_t* gate) const;
 
   const uint16_t* SelectorRow(const std::vector<uint16_t>& book, int64_t id) const {
     return book.data() + id * cfg_.selector_rank;

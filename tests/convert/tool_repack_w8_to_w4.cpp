@@ -109,15 +109,32 @@ bool ShapeForBodyProj(const std::string& base, int H, int I, int Q, int KV, int&
 
 int main(int argc, char** argv) {
   try {
-    if (argc < 3 || argc > 5) {
-      std::cerr << "usage: " << argv[0] << " <input.r4dx> <output.r4dx> [threads=32] [--lm-head-w4]\n";
+    if (argc < 3) {
+      std::cerr << "usage: " << argv[0]
+                << " <input.r4dx> <output.r4dx> [threads=32] [--lm-head-w4] [--group 64|128]\n";
       return 2;
     }
     const std::string in_path = argv[1];
     const std::string out_path = argv[2];
-    const int nthreads = (argc >= 4) ? std::max(1, std::stoi(argv[3])) : 32;
-    const bool lm_head_w4 = (argc >= 5 && std::string(argv[4]) == "--lm-head-w4");
-    constexpr int kW4Group = 64;
+    int nthreads = 32;
+    bool lm_head_w4 = false;
+    int w4_group = 64;
+    for (int i = 3; i < argc; ++i) {
+      const std::string arg = argv[i];
+      if (arg == "--lm-head-w4") {
+        lm_head_w4 = true;
+      } else if (arg == "--group" && i + 1 < argc) {
+        w4_group = std::stoi(argv[++i]);
+      } else if (arg[0] != '-') {
+        nthreads = std::max(1, std::stoi(arg));
+      } else {
+        throw std::runtime_error("Unknown argument: " + arg);
+      }
+    }
+    if (w4_group != 64 && w4_group != 128) {
+      throw std::runtime_error("--group must be 64 or 128, got " + std::to_string(w4_group));
+    }
+    const std::string wsz_tail = (w4_group == 64) ? ".w4a16.wsz" : (".w4a16.wsz.g" + std::to_string(w4_group));
 
     const auto t_start = std::chrono::steady_clock::now();
     std::cout << "Opening " << in_path << " (threads=" << nthreads << ")...\n";
@@ -135,7 +152,7 @@ int main(int argc, char** argv) {
     const int KV = tc.at("num_key_value_heads").get<int>() * tc.at("head_dim").get<int>();
     const int V = tc.at("vocab_size").get<int>();
     std::cout << "text_config: H=" << H << " I=" << I << " Q=" << Q << " KV=" << KV << " V=" << V
-              << " w8_group=" << w8_group << " -> w4_group=" << kW4Group << "\n";
+              << " w8_group=" << w8_group << " -> w4_group=" << w4_group << "\n";
 
     std::vector<std::string> names = reader.Names();
     std::sort(names.begin(), names.end());
@@ -207,7 +224,7 @@ int main(int argc, char** argv) {
       }
     }
 
-    std::cout << "Planned: " << body_linears.size() << " body linears -> w4a16(g=" << kW4Group
+    std::cout << "Planned: " << body_linears.size() << " body linears -> w4a16(g=" << w4_group
               << "), lm_head="
               << (dequant_lm_head ? (lm_head_w4 ? "w4a16 (from w8a16)" : "bf16 (from w8a16)")
                                   : "verbatim")
@@ -217,15 +234,15 @@ int main(int argc, char** argv) {
     for (const auto& b : body_linears) {
       const int64_t NK = static_cast<int64_t>(b.N) * static_cast<int64_t>(b.K);
       writer.Plan(b.base + ".w4a16.wq", {NK / 2}, static_cast<uint64_t>(NK / 2));
-      writer.Plan(b.base + ".w4a16.wsz", {NK / kW4Group, 4},
-                  static_cast<uint64_t>(NK / kW4Group) * 4u);
+      writer.Plan(b.base + wsz_tail, {NK / w4_group, 4},
+                  static_cast<uint64_t>(NK / w4_group) * 4u);
     }
     if (dequant_lm_head) {
       const int64_t VH = static_cast<int64_t>(V) * static_cast<int64_t>(H);
       if (lm_head_w4) {
         writer.Plan("lm_head.w4a16.wq", {VH / 2}, static_cast<uint64_t>(VH / 2));
-        writer.Plan("lm_head.w4a16.wsz", {VH / kW4Group, 4},
-                    static_cast<uint64_t>(VH / kW4Group) * 4u);
+        writer.Plan("lm_head" + wsz_tail, {VH / w4_group, 4},
+                    static_cast<uint64_t>(VH / w4_group) * 4u);
       } else {
         writer.Plan("lm_head.bf16.w", {V, H, 2}, static_cast<uint64_t>(VH) * 2u);
       }
@@ -235,10 +252,19 @@ int main(int argc, char** argv) {
       writer.Plan(name, tm.shape, reader.ByteSpan(name));
     }
 
-    meta["quant"]["w4a16"]["group"] = kW4Group;
+    // Keep meta.quant.w4a16.group at 64 (the build default) and record per-tensor groups when g != 64.
+    meta["quant"]["w4a16"]["group"] = 64;
+    if (w4_group != 64) {
+      nlohmann::json groups_map = nlohmann::json::object();
+      for (const auto& b : body_linears) groups_map[b.base] = w4_group;
+      if (dequant_lm_head && lm_head_w4) groups_map["lm_head"] = w4_group;
+      meta["quant"]["w4a16"]["groups"] = std::move(groups_map);
+    } else if (meta["quant"]["w4a16"].contains("groups")) {
+      meta["quant"]["w4a16"].erase("groups");
+    }
     meta["r4dx_convert_run"]["layouts"] = "w4a16";
     meta["r4dx_convert_run"]["repacked_from"] = in_path;
-    meta["r4dx_convert_run"]["w4a16"] = {{"group", kW4Group}};
+    meta["r4dx_convert_run"]["w4a16"] = {{"group", w4_group}};
     if (dequant_lm_head) {
       meta["r4dx_convert_run"]["lm_head"] = lm_head_w4 ? "w4a16" : "bf16";
     }
@@ -257,11 +283,11 @@ int main(int argc, char** argv) {
       const uint8_t* wq8 = reader.Data(b.base + kWqTail);
       const uint16_t* ws8 = reinterpret_cast<const uint16_t*>(reader.Data(b.base + kWsTail));
       DequantW8a16Parallel(wq8, ws8, b.N, b.K, w8_group, nthreads, w);
-      r4dx_convert::QuantizeInt4Asymmetric(w.data(), b.N, b.K, kW4Group, nthreads, q, scale, zero);
+      r4dx_convert::QuantizeInt4Asymmetric(w.data(), b.N, b.K, w4_group, nthreads, q, scale, zero);
       auto wq4 = r4dx_convert::PackW4Nibbles(q, b.N, b.K, nthreads);
-      auto wsz4 = r4dx_convert::PackW4A16Scales(scale, zero, b.N, b.K, kW4Group);
+      auto wsz4 = r4dx_convert::PackW4A16Scales(scale, zero, b.N, b.K, w4_group);
       writer.WriteTensor(b.base + ".w4a16.wq", wq4.data(), static_cast<uint64_t>(wq4.size()) * 4u);
-      writer.WriteTensor(b.base + ".w4a16.wsz", wsz4.data(),
+      writer.WriteTensor(b.base + wsz_tail, wsz4.data(),
                          static_cast<uint64_t>(wsz4.size()) * 4u);
 
       if ((i + 1) % 50 == 0 || i + 1 == body_linears.size()) {
@@ -280,13 +306,13 @@ int main(int argc, char** argv) {
       if (lm_head_w4) {
         std::cout << "Repacking lm_head.w8a16 -> lm_head.w4a16 (" << V << "x" << H << ")...\n"
                   << std::flush;
-        r4dx_convert::QuantizeInt4Asymmetric(w.data(), V, H, kW4Group, nthreads, q, scale, zero);
+        r4dx_convert::QuantizeInt4Asymmetric(w.data(), V, H, w4_group, nthreads, q, scale, zero);
         auto wq4 = r4dx_convert::PackW4Nibbles(q, V, H, nthreads);
-        auto wsz4 = r4dx_convert::PackW4A16Scales(scale, zero, V, H, kW4Group);
+        auto wsz4 = r4dx_convert::PackW4A16Scales(scale, zero, V, H, w4_group);
         writer.WriteTensorChunked("lm_head.w4a16.wq",
                                   reinterpret_cast<const uint8_t*>(wq4.data()),
                                   static_cast<uint64_t>(wq4.size()) * 4u);
-        writer.WriteTensor("lm_head.w4a16.wsz", wsz4.data(),
+        writer.WriteTensor("lm_head" + wsz_tail, wsz4.data(),
                            static_cast<uint64_t>(wsz4.size()) * 4u);
       } else {
         std::cout << "Dequantizing lm_head.w8a16 -> lm_head.bf16.w (" << V << "x" << H << ")...\n"

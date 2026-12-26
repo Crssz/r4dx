@@ -1208,16 +1208,47 @@ bool W4a8UseFor(const QuantLinear& w, int64_t M) {
 }
 
 namespace {
-// R9700-tuned W4A8 m64 geometries (tool_w4a8_gemm_bench --group 64 --shapes glimmer).
+// R9700-tuned W4A8 m64 geometries (tool_w4a8_gemm_bench --group 64/128 --shapes glimmer).
 LinearTuning PickW4a8Tuning(int64_t N, int64_t K, int64_t M, int group,
                             const LinearTuning& fallback) {
-  if (group != 64) return fallback;
+  if (group != 64 && group != 128) return fallback;
+  const int64_t kdiv = std::max(group, 64);
   const auto fits = [&](const LinearTuning& t) {
-    return (K % (static_cast<int64_t>(t.SK) * 64) == 0) &&
+    return (K % (static_cast<int64_t>(t.SK) * kdiv) == 0) &&
            (N % (static_cast<int64_t>(16) * t.WV * t.NPW) == 0);
   };
   LinearTuning best = fallback;
   bool found = false;
+  if (group == 128) {
+    if (K == 6656 && N == 4096) {
+      best = M <= 16 ? LinearTuning{1, 4, 1, 1, 0}
+           : M <= 32 ? LinearTuning{1, 2, 1, 1, 1}
+                     : LinearTuning{1, 1, 2, 1, 1};
+      found = true;
+    } else if (K == 6656 && N == 256) {
+      best = M <= 32 ? LinearTuning{1, 4, 1, 1, 1}
+           : M <= 64 ? LinearTuning{2, 4, 1, 1, 1}
+                     : LinearTuning{4, 4, 2, 1, 1};
+      found = true;
+    } else if (K == 4096 && N == 6656) {
+      best = M <= 16 ? LinearTuning{1, 8, 1, 1, 1}
+           : M <= 32 ? LinearTuning{1, 8, 2, 1, 1}
+                     : LinearTuning{1, 1, 2, 1, 1};
+      found = true;
+    } else if (K == 6656 && N == 39936) {
+      best = M <= 16 ? LinearTuning{8, 2, 1, 4, 1}
+           : M <= 32 ? LinearTuning{1, 4, 2, 1, 1}
+                     : LinearTuning{2, 4, 4, 2, 1};
+      found = true;
+    } else if (K == 19968 && N == 6656) {
+      best = M <= 16 ? LinearTuning{4, 2, 1, 1, 1}
+           : M <= 32 ? LinearTuning{1, 1, 1, 1, 1}
+           : M <= 64 ? LinearTuning{1, 1, 1, 2, 0}
+                     : LinearTuning{1, 1, 2, 1, 0};
+      found = true;
+    }
+    return (found && fits(best)) ? best : fallback;
+  }
   if (K == 6656 && N == 4096) {
     best = M <= 16 ? LinearTuning{1, 8, 1, 2, 1} : LinearTuning{1, 2, 1, 1, 1};
     found = true;
@@ -1239,7 +1270,27 @@ LinearTuning PickW4a8Tuning(int64_t N, int64_t K, int64_t M, int group,
   return (found && fits(best)) ? best : fallback;
 }
 
-void PickW4a8M256(int64_t N, int64_t K, int M, int group, int* rg_out, int* skw_out) {
+bool PickW4a8M256(int64_t N, int64_t K, int M, int group, int* rg_out, int* skw_out) {
+  if (M < 64 || N % 32 != 0) return false;
+  if (group == 128 && M >= 128) {
+    // On G=128, m64 beats m256 on glimmer.k/v (89.3 TF/s).
+    if (K == 19968 && N == 6656) {
+      *rg_out = 2;
+      *skw_out = 2;
+      return true;
+    }
+    if (K == 6656 && N == 256) return false;
+    if (K == 6656 && N == 39936) {
+      *rg_out = 4;
+      *skw_out = 1;
+      return true;
+    }
+    if ((K == 6656 && N == 4096) || (K == 4096 && N == 6656)) {
+      *rg_out = 2;
+      *skw_out = 1;
+      return true;
+    }
+  }
   int rg = M >= 192 ? 4 : (M >= 96 ? 2 : 1);
   int skw = (K % (2 * std::max(group, 64)) == 0) ? 2 : 1;
   if (group == 64 && M >= 128) {
@@ -1260,6 +1311,7 @@ void PickW4a8M256(int64_t N, int64_t K, int M, int group, int* rg_out, int* skw_
   while (skw > 1 && K % (skw * std::max(group, 64)) != 0) skw /= 2;
   *rg_out = rg;
   *skw_out = skw;
+  return true;
 }
 }  // namespace
 
@@ -1659,9 +1711,8 @@ static void ApplyLinearUnrotated(hipStream_t stream, core::Arena& arena, const Q
   if (w4a8_pre) {
     const int g = pre->w4a8_group;
     const int mi = static_cast<int>(M);
-    if (mi >= 64 && N % 32 == 0) {
-      int rg = 1, skw = 1;
-      PickW4a8M256(N, K, mi, g, &rg, &skw);
+    int rg = 1, skw = 1;
+    if (PickW4a8M256(N, K, mi, g, &rg, &skw)) {
       core::r4d::GemmW4a8NtM256G(g, pre->a8, pre->sa, w.wq.data(), w.w4a16_wsz.data(), y, mi,
                                   static_cast<int>(K), static_cast<int>(N), rg, skw, s);
     } else {
@@ -1793,9 +1844,8 @@ static void ApplyLinearUnrotated(hipStream_t stream, core::Arena& arena, const Q
           core::r4d::W4a8QuantActBf16(g, xc, w4a8_a8_scratch, w4a8_sa_scratch, m,
                                       static_cast<int>(K), s);
           if (probe != nullptr) probe->MarkInput(s);
-          if (m >= 64 && N % 32 == 0) {
-            int rg = 1, skw = 1;
-            PickW4a8M256(N, K, m, g, &rg, &skw);
+          int rg = 1, skw = 1;
+          if (PickW4a8M256(N, K, m, g, &rg, &skw)) {
             core::r4d::GemmW4a8NtM256G(g, w4a8_a8_scratch, w4a8_sa_scratch, w.wq.data(),
                                         w.w4a16_wsz.data(), yc, m, static_cast<int>(K),
                                         static_cast<int>(N), rg, skw, s);

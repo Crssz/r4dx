@@ -417,7 +417,7 @@ void r4d_gemm_w4a16_nt_m64(int64_t a, int64_t wq, int64_t wsz, int64_t c, int M,
 // r4d_gemm_w4a16_nt_m64 alone, not here.  Asking for the build default here, when it is one of the
 // two, runs the same kernel r4d_gemm_w4a16_nt_m64 does.
 int r4d_gemm_w4a16_nt_m64_has_group(int group) {
-  return group == 32 || group == 64;
+  return group == 32 || group == 64 || group == 128;
 }
 
 void r4d_gemm_w4a16_nt_m64_g(int group, int64_t a, int64_t wq, int64_t wsz, int64_t c, int M, int K,
@@ -427,11 +427,12 @@ void r4d_gemm_w4a16_nt_m64_g(int group, int64_t a, int64_t wq, int64_t wsz, int6
   switch (group) {
     case 32: LAUNCH_G(32); return;
     case 64: LAUNCH_G(64); return;
+    case 128: LAUNCH_G(128); return;
     default: break;
   }
 #undef LAUNCH_G
   throw std::runtime_error("r4d gemm_w4a16_nt_m64_g: group " + std::to_string(group) +
-                           " is not instantiated (32, 64; the build default " +
+                           " is not instantiated (32, 64, 128; the build default " +
                            std::to_string(R4D_GEMM_W4_GROUP) +
                            " is r4d_gemm_w4a16_nt_m64's)");
 }

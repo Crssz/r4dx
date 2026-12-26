@@ -100,8 +100,8 @@ int main(int argc, char** argv) {
       G = std::atoi(argv[++i]);
     }
   }
-  if (G != 32 && G != 64) {
-    std::fprintf(stderr, "Usage: %s [--group 32|64]\n", argv[0]);
+  if (G != 32 && G != 64 && G != 128) {
+    std::fprintf(stderr, "Usage: %s [--group 32|64|128]\n", argv[0]);
     return 1;
   }
 
@@ -164,19 +164,21 @@ int main(int argc, char** argv) {
       const auto geos8 = CandidateGeos(M, s.K, G, /*allow_npw2=*/true);
 
       BenchResult best16;
-      for (const auto& g : geos16) {
-        const double ms_t = TimeMs(stream, ev0, ev1, warmup, iters, [&](int i) {
-          const int p = i % pool_n;
-          r4dx_model_cast_bf16_to_f16(reinterpret_cast<int64_t>(d_x_bf16.data()),
-                                      reinterpret_cast<int64_t>(d_a_f16.data()),
-                                      static_cast<int64_t>(M) * s.K,
-                                      reinterpret_cast<int64_t>(stream));
-          r4d::GemmW4a16NtM64G(G, d_a_f16.data(), wq_pool[p].data(), wsz_pool[p].data(), d_c.data(),
-                               M, s.K, s.N, g.WV, g.SK, g.MB, g.NPW, g.NT, stream);
-        });
-        if (ms_t < best16.ms) {
-          best16.ms = ms_t;
-          best16.geo = g;
+      if (r4d_gemm_w4a16_nt_m64_has_group(G) != 0) {
+        for (const auto& g : geos16) {
+          const double ms_t = TimeMs(stream, ev0, ev1, warmup, iters, [&](int i) {
+            const int p = i % pool_n;
+            r4dx_model_cast_bf16_to_f16(reinterpret_cast<int64_t>(d_x_bf16.data()),
+                                        reinterpret_cast<int64_t>(d_a_f16.data()),
+                                        static_cast<int64_t>(M) * s.K,
+                                        reinterpret_cast<int64_t>(stream));
+            r4d::GemmW4a16NtM64G(G, d_a_f16.data(), wq_pool[p].data(), wsz_pool[p].data(),
+                                 d_c.data(), M, s.K, s.N, g.WV, g.SK, g.MB, g.NPW, g.NT, stream);
+          });
+          if (ms_t < best16.ms) {
+            best16.ms = ms_t;
+            best16.geo = g;
+          }
         }
       }
 

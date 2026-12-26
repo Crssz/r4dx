@@ -1866,7 +1866,18 @@ __device__ __forceinline__ void W4a8QuantHalfWave(float v0, float v1, float v2, 
                                                   float* __restrict__ SA) {
   float maxabs = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
   float sum = (v0 + v1) + (v2 + v3);
-  if constexpr (G == 64) {
+  if constexpr (G == 128) {
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+      maxabs = fmaxf(maxabs, __shfl_xor(maxabs, off, 32));
+      sum += __shfl_xor(sum, off, 32);
+    }
+    if ((threadIdx.x & 31) == 0) {
+      const int g = kb >> 1;
+      SA[(size_t)g * M_pad + m] = (maxabs / 127.0f) * 0.0625f;
+      SA[(size_t)(groups_total + g) * M_pad + m] = sum;
+    }
+  } else if constexpr (G == 64) {
 #pragma unroll
     for (int off = 8; off >= 1; off >>= 1) {
       maxabs = fmaxf(maxabs, __shfl_xor(maxabs, off, 32));
@@ -2953,7 +2964,8 @@ void r4dx_vision_pos_embed_bf16(int64_t table, int64_t indices, int64_t weights,
 void r4dx_rmsnorm_w4a8_bf16(int64_t x, int64_t weight, int64_t out_bf16, int64_t a8, int64_t sa,
                             int64_t rows, int64_t hidden, float eps, int group, int64_t stream) {
   if (rows <= 0 || hidden <= 0) return;
-  if (rows > 1024 || hidden % 64 != 0 || (group != 32 && group != 64)) {
+  if (rows > 1024 || hidden % 64 != 0 || (group != 32 && group != 64 && group != 128) ||
+      (group == 128 && hidden % 128 != 0)) {
     throw std::runtime_error("r4dx_rmsnorm_w4a8_bf16: invalid rows/hidden/group");
   }
   const int M_pad = (int)(((rows + 15) / 16) * 16);
@@ -2963,8 +2975,13 @@ void r4dx_rmsnorm_w4a8_bf16(int64_t x, int64_t weight, int64_t out_bf16, int64_t
                        (hipStream_t)stream, (const __hip_bfloat16*)x,
                        (const __hip_bfloat16*)weight, (__hip_bfloat16*)out_bf16, (signed char*)a8,
                        (float*)sa, hidden, eps, M_pad);
-  } else {
+  } else if (group == 64) {
     hipLaunchKernelGGL(RmsNormW4a8Kernel<64>, dim3((unsigned)rows), dim3(kThreads), 0,
+                       (hipStream_t)stream, (const __hip_bfloat16*)x,
+                       (const __hip_bfloat16*)weight, (__hip_bfloat16*)out_bf16, (signed char*)a8,
+                       (float*)sa, hidden, eps, M_pad);
+  } else {
+    hipLaunchKernelGGL(RmsNormW4a8Kernel<128>, dim3((unsigned)rows), dim3(kThreads), 0,
                        (hipStream_t)stream, (const __hip_bfloat16*)x,
                        (const __hip_bfloat16*)weight, (__hip_bfloat16*)out_bf16, (signed char*)a8,
                        (float*)sa, hidden, eps, M_pad);
@@ -2976,7 +2993,8 @@ void r4dx_silu_mul_w4a8_bf16(int64_t gate_up, int64_t a8, int64_t sa, int64_t ro
                              int64_t intermediate, int64_t in_row_stride, int group,
                              int64_t stream) {
   if (rows <= 0 || intermediate <= 0) return;
-  if (rows > 1024 || intermediate % 64 != 0 || (group != 32 && group != 64)) {
+  if (rows > 1024 || intermediate % 64 != 0 || (group != 32 && group != 64 && group != 128) ||
+      (group == 128 && intermediate % 128 != 0)) {
     throw std::runtime_error("r4dx_silu_mul_w4a8_bf16: invalid rows/intermediate/group");
   }
   const int M_pad = (int)(((rows + 15) / 16) * 16);
@@ -2987,8 +3005,12 @@ void r4dx_silu_mul_w4a8_bf16(int64_t gate_up, int64_t a8, int64_t sa, int64_t ro
     hipLaunchKernelGGL(SiluMulW4a8Kernel<32>, grid, dim3(kThreads), 0, (hipStream_t)stream,
                        (const __hip_bfloat16*)gate_up, (signed char*)a8, (float*)sa, intermediate,
                        in_row_stride, M_pad);
-  } else {
+  } else if (group == 64) {
     hipLaunchKernelGGL(SiluMulW4a8Kernel<64>, grid, dim3(kThreads), 0, (hipStream_t)stream,
+                       (const __hip_bfloat16*)gate_up, (signed char*)a8, (float*)sa, intermediate,
+                       in_row_stride, M_pad);
+  } else {
+    hipLaunchKernelGGL(SiluMulW4a8Kernel<128>, grid, dim3(kThreads), 0, (hipStream_t)stream,
                        (const __hip_bfloat16*)gate_up, (signed char*)a8, (float*)sa, intermediate,
                        in_row_stride, M_pad);
   }
@@ -2998,7 +3020,8 @@ void r4dx_silu_mul_w4a8_bf16(int64_t gate_up, int64_t a8, int64_t sa, int64_t ro
 void r4dx_attn_gate_mul_w4a8_bf16(int64_t attn_out, int64_t gate, int64_t a8, int64_t sa,
                                   int64_t rows, int64_t K, int group, int64_t stream) {
   if (rows <= 0 || K <= 0) return;
-  if (rows > 1024 || K % 64 != 0 || (group != 32 && group != 64)) {
+  if (rows > 1024 || K % 64 != 0 || (group != 32 && group != 64 && group != 128) ||
+      (group == 128 && K % 128 != 0)) {
     throw std::runtime_error("r4dx_attn_gate_mul_w4a8_bf16: invalid rows/K/group");
   }
   const int M_pad = (int)(((rows + 15) / 16) * 16);
@@ -3009,8 +3032,12 @@ void r4dx_attn_gate_mul_w4a8_bf16(int64_t attn_out, int64_t gate, int64_t a8, in
     hipLaunchKernelGGL(AttnGateMulW4a8Kernel<32>, grid, dim3(kThreads), 0, (hipStream_t)stream,
                        (const __hip_bfloat16*)attn_out, (const __hip_bfloat16*)gate,
                        (signed char*)a8, (float*)sa, K, M_pad);
-  } else {
+  } else if (group == 64) {
     hipLaunchKernelGGL(AttnGateMulW4a8Kernel<64>, grid, dim3(kThreads), 0, (hipStream_t)stream,
+                       (const __hip_bfloat16*)attn_out, (const __hip_bfloat16*)gate,
+                       (signed char*)a8, (float*)sa, K, M_pad);
+  } else {
+    hipLaunchKernelGGL(AttnGateMulW4a8Kernel<128>, grid, dim3(kThreads), 0, (hipStream_t)stream,
                        (const __hip_bfloat16*)attn_out, (const __hip_bfloat16*)gate,
                        (signed char*)a8, (float*)sa, K, M_pad);
   }
@@ -3022,7 +3049,8 @@ void r4dx_post_norm_res_pre_norm_w4a8_bf16(int64_t sub, int64_t post_w, int64_t 
                                            float post_eps, float pre_eps, int group,
                                            int64_t stream) {
   if (rows <= 0 || hidden <= 0) return;
-  if (rows > 1024 || hidden % 64 != 0 || (group != 32 && group != 64)) {
+  if (rows > 1024 || hidden % 64 != 0 || (group != 32 && group != 64 && group != 128) ||
+      (group == 128 && hidden % 128 != 0)) {
     throw std::runtime_error("r4dx_post_norm_res_pre_norm_w4a8_bf16: invalid rows/hidden/group");
   }
   const int M_pad = (int)(((rows + 15) / 16) * 16);
@@ -3033,8 +3061,14 @@ void r4dx_post_norm_res_pre_norm_w4a8_bf16(int64_t sub, int64_t post_w, int64_t 
                        (const __hip_bfloat16*)post_w, (__hip_bfloat16*)h,
                        (const __hip_bfloat16*)pre_w, (signed char*)a8, (float*)sa, hidden,
                        post_eps, pre_eps, M_pad);
-  } else {
+  } else if (group == 64) {
     hipLaunchKernelGGL(PostNormResPreNormW4a8Kernel<64>, dim3((unsigned)rows), dim3(kThreads), 0,
+                       (hipStream_t)stream, (const __hip_bfloat16*)sub,
+                       (const __hip_bfloat16*)post_w, (__hip_bfloat16*)h,
+                       (const __hip_bfloat16*)pre_w, (signed char*)a8, (float*)sa, hidden,
+                       post_eps, pre_eps, M_pad);
+  } else {
+    hipLaunchKernelGGL(PostNormResPreNormW4a8Kernel<128>, dim3((unsigned)rows), dim3(kThreads), 0,
                        (hipStream_t)stream, (const __hip_bfloat16*)sub,
                        (const __hip_bfloat16*)post_w, (__hip_bfloat16*)h,
                        (const __hip_bfloat16*)pre_w, (signed char*)a8, (float*)sa, hidden,

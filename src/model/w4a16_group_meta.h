@@ -32,7 +32,7 @@ namespace r4dx::model {
 // The groups a map entry may name: the ones r4d_gemm_w4a16_nt_m64_g instantiates (r4d.h). The
 // kernel's own has_group() is still asked at load time (CheckW4a16MappedGroup); this is the
 // format's rule, checked on every load whether or not it reads w4a16.
-inline bool IsW4a16MapGroup(int g) { return g == 32 || g == 64; }
+inline bool IsW4a16MapGroup(int g) { return g == 32 || g == 64 || g == 128; }
 
 // `<base>.w4a16.wsz` at the container's default group, `<base>.w4a16.wsz.g<group>` at any other --
 // byte for byte the converter's W4a16WszName (linear_layouts.hpp), with the container's recorded

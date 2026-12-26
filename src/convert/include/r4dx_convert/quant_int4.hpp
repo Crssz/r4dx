@@ -50,7 +50,7 @@ inline constexpr int kW4A16Group = 64;
 // is validated at run time (K % 64 as well as K % 32, see PlanLinearLayouts). Both divide the LDLQ
 // block width (128), so --ldlq works at each of them.
 inline bool IsW4A16GroupSupported(int group) {
-  return group == 32 || group == 64;
+  return group == 32 || group == 64 || group == 128;
 }
 
 // k-offset (within a 16-wide WMMA step, before the lane's own 4*(lane>>4) term) of fragment

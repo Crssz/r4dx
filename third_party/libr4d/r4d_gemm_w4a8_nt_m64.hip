@@ -57,7 +57,7 @@ template <int G>
 __global__ __launch_bounds__(256) void r4d_w4a8_quant_act_bf16_kernel(
     const unsigned short* __restrict__ X, signed char* __restrict__ A8,
     float* __restrict__ SA, int M, int K, int M_pad) {
-  static_assert(G == 32 || G == 64, "G must be 32 or 64");
+  static_assert(G == 32 || G == 64 || G == 128, "G must be 32, 64, or 128");
   const int k_4 = threadIdx.x & 15;
   const int kb = blockIdx.x * 16 + (threadIdx.x >> 4);
   const int kpb = K / R4D_GEMM_W4A8_KPB;
@@ -78,7 +78,19 @@ __global__ __launch_bounds__(256) void r4d_w4a8_quant_act_bf16_kernel(
   float maxabs = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
   float sum = (v0 + v1) + (v2 + v3);
 
-  if constexpr (G == 64) {
+  if constexpr (G == 128) {
+    // 32 lanes = 128 K (2 adjacent 64-K blocks); xor 16..1 reduces across the whole wave32.
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+      maxabs = fmaxf(maxabs, __shfl_xor(maxabs, off));
+      sum += __shfl_xor(sum, off);
+    }
+    if ((threadIdx.x & 31) == 0) {
+      const int g = kb >> 1;
+      SA_eff[(size_t)g * M_pad + m] = (maxabs / 127.0f) * 0.0625f;
+      SA_sum[(size_t)g * M_pad + m] = sum;
+    }
+  } else if constexpr (G == 64) {
     // 16 lanes = 64 K; xor 8,4,2,1 stays strictly inside each 16-lane half-wave.
 #pragma unroll
     for (int off = 8; off >= 1; off >>= 1) {
@@ -349,7 +361,7 @@ void r4d_gemm_w4a8_nt_m256_kernel(
     const signed char* __restrict__ A8, const float* __restrict__ SA,
     const unsigned* __restrict__ Wq, const unsigned* __restrict__ Wsz,
     __hip_bfloat16* __restrict__ C, int M, int K, int N) {
-  static_assert(G == 32 || G == 64, "m256 supports G=32 or G=64");
+  static_assert(G == 32 || G == 64 || G == 128, "m256 supports G=32, G=64, or G=128");
   static_assert(RG == 1 || RG == 2 || RG == 4, "RG must be 1, 2 or 4");
   static_assert(SKW == 1 || SKW == 2 || SKW == 4, "SKW must be 1, 2 or 4");
 
@@ -396,7 +408,98 @@ void r4d_gemm_w4a8_nt_m256_kernel(
   const int lane_half2 = 2 * (lane >> 4);
   const r4d_v8i zero_i = (r4d_v8i)(0);
 
-  if constexpr (G == 64) {
+  if constexpr (G == 128) {
+    uint4v w_next0 = pw0[0];
+    uint4v w_next1 = pw1[0];
+    unsigned sz_next0 = ps0[0];
+    unsigned sz_next1 = ps1[0];
+
+    for (int g = 0; g < groups; ++g) {
+      const unsigned sz_cur0 = sz_next0;
+      const unsigned sz_cur1 = sz_next1;
+      if (g + 1 < groups) {
+        const size_t so = (size_t)(g + 1) * 16;
+        sz_next0 = ps0[so];
+        sz_next1 = ps1[so];
+      }
+
+      const float sc_w0 = __half2float(__ushort_as_half((unsigned short)(sz_cur0 & 0xFFFFu)));
+      const float sc_z0 =
+          sc_w0 * (1032.0f + __half2float(__ushort_as_half((unsigned short)(sz_cur0 >> 16))));
+      const float sc_w1 = __half2float(__ushort_as_half((unsigned short)(sz_cur1 & 0xFFFFu)));
+      const float sc_z1 =
+          sc_w1 * (1032.0f + __half2float(__ushort_as_half((unsigned short)(sz_cur1 >> 16))));
+
+      r4d_w4a8_gf4 pe_g = psa_eff + (size_t)g * mpad4;
+      r4d_w4a8_gf4 ps_g = psa_sum + (size_t)g * mpad4;
+      const int kt_g = kt0 + g * 8;
+
+      r4d_v8i pr0[4], pr1[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        pr0[i] = zero_i;
+        pr1[i] = zero_i;
+      }
+
+      // Single-block prefetch pipeline (h=0 then h=1): keeps only one uint4v pair live.
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const uint4v w_cur0 = w_next0;
+        const uint4v w_cur1 = w_next1;
+        if (h == 0) {
+          const size_t wo = (size_t)(g * 2 + 1) * WAVE32;
+          w_next0 = pw0[wo];
+          w_next1 = pw1[wo];
+        } else if (g + 1 < groups) {
+          const size_t wo = (size_t)((g + 1) * 2) * WAVE32;
+          w_next0 = pw0[wo];
+          w_next1 = pw1[wo];
+        }
+        r4d_v2i b0[4], b1[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          b0[s] = unpackW4ToI8(w_cur0[s]);
+          b1[s] = unpackW4ToI8(w_cur1[s]);
+        }
+        r4d_v2i af[4];
+        auto load_a = [&](int i) {
+          const int mt = (mt0 + i) < mtiles ? (mt0 + i) : (mtiles - 1);
+          r4d_w4a8_ga2 p = a8_base + ((size_t)mt * KT + kt_g + h * 4) * WAVE32 + lane;
+#pragma unroll
+          for (int s = 0; s < 4; ++s) af[s] = fragA8(p, s);
+        };
+        load_a(0);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          r4d_v2i afc[4];
+#pragma unroll
+          for (int s = 0; s < 4; ++s) afc[s] = af[s];
+          if (i + 1 < 4) load_a(i + 1);
+          __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+          for (int s = 0; s < 4; ++s) {
+            pr0[i] = mmai8(afc[s], b0[s], pr0[i]);
+            pr1[i] = mmai8(afc[s], b1[s], pr1[i]);
+          }
+        }
+      }
+
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int mt = (mt0 + i) < mtiles ? (mt0 + i) : (mtiles - 1);
+        const int off = mt * 4 + lane_half2;
+        const v8f sa8 = __builtin_shufflevector(pe_g[off], pe_g[off + 1], 0, 1, 2, 3, 4, 5, 6, 7);
+        const v8f as8 = __builtin_shufflevector(ps_g[off], ps_g[off + 1], 0, 1, 2, 3, 4, 5, 6, 7);
+        const v8f f0 = __builtin_convertvector(pr0[i], v8f);
+        const v8f f1 = __builtin_convertvector(pr1[i], v8f);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          acc[0][i][e] = fmaf(f0[e] * sa8[e], sc_w0, fmaf(as8[e], sc_z0, acc[0][i][e]));
+          acc[1][i][e] = fmaf(f1[e] * sa8[e], sc_w1, fmaf(as8[e], sc_z1, acc[1][i][e]));
+        }
+      }
+    }
+  } else if constexpr (G == 64) {
     uint4v w_next0 = pw0[0];
     uint4v w_next1 = pw1[0];
     unsigned sz_next0 = ps0[0];
@@ -710,8 +813,10 @@ void r4d_w4a8_quant_act_bf16(int group, int64_t x_bf16, int64_t a8, int64_t sa, 
     throw std::runtime_error("r4d w4a8_quant_act_bf16: M must be 1..1024");
   if (K <= 0 || K % R4D_GEMM_W4A8_KPB)
     throw std::runtime_error("r4d w4a8_quant_act_bf16: K must be a positive multiple of 64");
-  if (group != 32 && group != 64)
-    throw std::runtime_error("r4d w4a8_quant_act_bf16: group must be 32 or 64");
+  if (group != 32 && group != 64 && group != 128)
+    throw std::runtime_error("r4d w4a8_quant_act_bf16: group must be 32, 64, or 128");
+  if (group == 128 && K % 128)
+    throw std::runtime_error("r4d w4a8_quant_act_bf16: K must be divisible by 128 at group 128");
   if (!x_bf16 || !a8 || !sa)
     throw std::runtime_error("r4d w4a8_quant_act_bf16: null buffer");
   const int M_pad = ((M + 15) / 16) * 16;
@@ -721,8 +826,11 @@ void r4d_w4a8_quant_act_bf16(int group, int64_t x_bf16, int64_t a8, int64_t sa, 
   if (group == 32) {
     hipLaunchKernelGGL((r4d_w4a8_quant_act_bf16_kernel<32>), grid, block, 0, st,
                        (const unsigned short*)x_bf16, (signed char*)a8, (float*)sa, M, K, M_pad);
-  } else {
+  } else if (group == 64) {
     hipLaunchKernelGGL((r4d_w4a8_quant_act_bf16_kernel<64>), grid, block, 0, st,
+                       (const unsigned short*)x_bf16, (signed char*)a8, (float*)sa, M, K, M_pad);
+  } else {
+    hipLaunchKernelGGL((r4d_w4a8_quant_act_bf16_kernel<128>), grid, block, 0, st,
                        (const unsigned short*)x_bf16, (signed char*)a8, (float*)sa, M, K, M_pad);
   }
   const hipError_t e = hipGetLastError();
@@ -738,7 +846,7 @@ void r4d_gemm_w4a8_nt_m64(int64_t a8, int64_t sa, int64_t wq, int64_t wsz, int64
 }
 
 int r4d_gemm_w4a8_nt_m64_has_group(int group) {
-  return group == 32 || group == 64;
+  return group == 32 || group == 64 || group == 128;
 }
 
 void r4d_gemm_w4a8_nt_m64_g(int group, int64_t a8, int64_t sa, int64_t wq, int64_t wsz, int64_t c,
@@ -751,11 +859,14 @@ void r4d_gemm_w4a8_nt_m64_g(int group, int64_t a8, int64_t sa, int64_t wq, int64
     case 64:
       r4d_gemm_w4a8_nt_m64_launch<64>(a8, sa, wq, wsz, c, M, K, N, WV, SK, MB, NPW, NT, stream);
       return;
+    case 128:
+      r4d_gemm_w4a8_nt_m64_launch<128>(a8, sa, wq, wsz, c, M, K, N, WV, SK, MB, NPW, NT, stream);
+      return;
     default:
       break;
   }
   throw std::runtime_error("r4d gemm_w4a8_nt_m64_g: group " + std::to_string(group) +
-                           " is not instantiated (32, 64)");
+                           " is not instantiated (32, 64, 128)");
 }
 
 void r4d_gemm_w4a8_nt_m256_g(int group, int64_t a8, int64_t sa, int64_t wq, int64_t wsz,
@@ -767,9 +878,12 @@ void r4d_gemm_w4a8_nt_m256_g(int group, int64_t a8, int64_t sa, int64_t wq, int6
     case 64:
       r4d_gemm_w4a8_nt_m256_launch<64>(a8, sa, wq, wsz, c, M, K, N, RG, SKW, stream);
       return;
+    case 128:
+      r4d_gemm_w4a8_nt_m256_launch<128>(a8, sa, wq, wsz, c, M, K, N, RG, SKW, stream);
+      return;
     default:
       break;
   }
   throw std::runtime_error("r4d gemm_w4a8_nt_m256_g: group " + std::to_string(group) +
-                           " is not instantiated (32, 64)");
+                           " is not instantiated (32, 64, 128)");
 }

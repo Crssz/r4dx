@@ -219,24 +219,29 @@ void RunCase(const WeightFixture& wf, const std::vector<uint16_t>& x_bf16, int M
   r4d::W4a8QuantActBf16(G, d_x_bf16.data(), d_a8.data(), d_sa.data(), M, K, stream);
   r4d::GemmW4a8NtM64G(G, d_a8.data(), d_sa.data(), wf.d_wq.data(), wf.d_wsz.data(), d_c8.data(), M,
                       K, N, geo.WV, geo.SK, geo.MB, geo.NPW, geo.NT, stream);
-  // r4d_gemm_w4a16_nt_m64 supports NPW in {1, 4} only; compare against NPW=1 when geo.NPW==2.
-  const int w16_npw = (geo.NPW == 2) ? 1 : geo.NPW;
-  r4d::GemmW4a16NtM64G(G, d_x_f16.data(), wf.d_wq.data(), wf.d_wsz.data(), d_c16.data(), M, K, N,
-                       geo.WV, geo.SK, geo.MB, w16_npw, geo.NT, stream);
-  R4DX_HIP_CHECK(hipStreamSynchronize(stream));
-
+  const bool has_w16 = r4d_gemm_w4a16_nt_m64_has_group(G) != 0;
   std::vector<uint16_t> h_c8(static_cast<size_t>(M) * N);
-  std::vector<uint16_t> h_c16(static_cast<size_t>(M) * N);
-  d_c8.CopyToHost(h_c8.data(), h_c8.size());
-  d_c16.CopyToHost(h_c16.data(), h_c16.size());
-
-  const auto vs_w4a16 = CompareBf16Pair(h_c8, h_c16);
+  bool ok = true;
+  std::string detail;
+  if (has_w16) {
+    // r4d_gemm_w4a16_nt_m64 supports NPW in {1, 4} only; compare against NPW=1 when geo.NPW==2.
+    const int w16_npw = (geo.NPW == 2) ? 1 : geo.NPW;
+    r4d::GemmW4a16NtM64G(G, d_x_f16.data(), wf.d_wq.data(), wf.d_wsz.data(), d_c16.data(), M, K, N,
+                         geo.WV, geo.SK, geo.MB, w16_npw, geo.NT, stream);
+    R4DX_HIP_CHECK(hipStreamSynchronize(stream));
+    std::vector<uint16_t> h_c16(static_cast<size_t>(M) * N);
+    d_c8.CopyToHost(h_c8.data(), h_c8.size());
+    d_c16.CopyToHost(h_c16.data(), h_c16.size());
+    const auto vs_w4a16 = CompareBf16Pair(h_c8, h_c16);
+    ok = std::isfinite(vs_w4a16.rel_l2) && vs_w4a16.rel_l2 < 0.015;
+    detail = " vs_w4a16=" + std::to_string(vs_w4a16.rel_l2);
+  } else {
+    R4DX_HIP_CHECK(hipStreamSynchronize(stream));
+    d_c8.CopyToHost(h_c8.data(), h_c8.size());
+  }
   std::string label = "G" + std::to_string(G) + (zero_row_test ? " zrow" : "") + " " +
                       std::to_string(N) + "x" + std::to_string(K) + " M=" + std::to_string(M) +
                       " " + GeoStr(geo);
-
-  bool ok = std::isfinite(vs_w4a16.rel_l2) && vs_w4a16.rel_l2 < 0.015;
-  std::string detail = " vs_w4a16=" + std::to_string(vs_w4a16.rel_l2);
 
   if (check_cpu_ref) {
     // Check GPU quantizer bit-exactness against CPU quantizer.
@@ -290,21 +295,27 @@ void RunCaseM256(const WeightFixture& wf, const std::vector<uint16_t>& x_bf16, i
   r4d::W4a8QuantActBf16(G, d_x_bf16.data(), d_a8.data(), d_sa.data(), M, K, stream);
   r4d::GemmW4a8NtM256G(G, d_a8.data(), d_sa.data(), wf.d_wq.data(), wf.d_wsz.data(), d_c8.data(),
                        M, K, N, RG, SKW, stream);
-  r4d::GemmW4a16NtM64G(G, d_x_f16.data(), wf.d_wq.data(), wf.d_wsz.data(), d_c16.data(), M, K, N,
-                       2, SKW, std::min(4, (M + 15) / 16), 4, 0, stream);
-  R4DX_HIP_CHECK(hipStreamSynchronize(stream));
-
+  const bool has_w16 = r4d_gemm_w4a16_nt_m64_has_group(G) != 0;
   std::vector<uint16_t> h_c8(static_cast<size_t>(M) * N);
-  std::vector<uint16_t> h_c16(static_cast<size_t>(M) * N);
-  d_c8.CopyToHost(h_c8.data(), h_c8.size());
-  d_c16.CopyToHost(h_c16.data(), h_c16.size());
-
-  const auto vs_w4a16 = CompareBf16Pair(h_c8, h_c16);
+  bool ok = true;
+  std::string detail;
+  if (has_w16) {
+    r4d::GemmW4a16NtM64G(G, d_x_f16.data(), wf.d_wq.data(), wf.d_wsz.data(), d_c16.data(), M, K, N,
+                         2, SKW, std::min(4, (M + 15) / 16), 4, 0, stream);
+    R4DX_HIP_CHECK(hipStreamSynchronize(stream));
+    std::vector<uint16_t> h_c16(static_cast<size_t>(M) * N);
+    d_c8.CopyToHost(h_c8.data(), h_c8.size());
+    d_c16.CopyToHost(h_c16.data(), h_c16.size());
+    const auto vs_w4a16 = CompareBf16Pair(h_c8, h_c16);
+    ok = std::isfinite(vs_w4a16.rel_l2) && vs_w4a16.rel_l2 < 0.015;
+    detail = " vs_w4a16=" + std::to_string(vs_w4a16.rel_l2);
+  } else {
+    R4DX_HIP_CHECK(hipStreamSynchronize(stream));
+    d_c8.CopyToHost(h_c8.data(), h_c8.size());
+  }
   std::string label = "m256 G" + std::to_string(G) + " " + std::to_string(N) + "x" +
                       std::to_string(K) + " M=" + std::to_string(M) + " RG" + std::to_string(RG) +
                       " SKW" + std::to_string(SKW);
-  bool ok = std::isfinite(vs_w4a16.rel_l2) && vs_w4a16.rel_l2 < 0.015;
-  std::string detail = " vs_w4a16=" + std::to_string(vs_w4a16.rel_l2);
 
   if (check_cpu_ref) {
     std::vector<int8_t> a8_ref;
@@ -376,7 +387,7 @@ void TestFusedProducers(hipStream_t stream) {
           label + " a8_diff=" + std::to_string(a8_diff) + " sa_rel=" + std::to_string(sa_rel));
   };
 
-  for (int G : {64, 32}) {
+  for (int G : {64, 32, 128}) {
     for (int M : {1, 8, 16, 64, 256}) {
       const int M_pad = ((M + 15) / 16) * 16;
       const int K = 6656;
@@ -467,10 +478,11 @@ int main() {
     hipStream_t stream = nullptr;
     R4DX_HIP_CHECK(hipStreamCreate(&stream));
 
-    Check(r4d_gemm_w4a8_nt_m64_has_group(32) == 1 && r4d_gemm_w4a8_nt_m64_has_group(64) == 1,
-          "has_group(32/64) == 1");
-    Check(r4d_gemm_w4a8_nt_m64_has_group(16) == 0 && r4d_gemm_w4a8_nt_m64_has_group(128) == 0,
-          "has_group(16/128) == 0");
+    Check(r4d_gemm_w4a8_nt_m64_has_group(32) == 1 && r4d_gemm_w4a8_nt_m64_has_group(64) == 1 &&
+              r4d_gemm_w4a8_nt_m64_has_group(128) == 1,
+          "has_group(32/64/128) == 1");
+    Check(r4d_gemm_w4a8_nt_m64_has_group(16) == 0 && r4d_gemm_w4a8_nt_m64_has_group(256) == 0,
+          "has_group(16/256) == 0");
 
     // 1. Exhaustive matrix on a fast shape (512 x 6656) for both G=64 and G=32.
     const std::vector<int> ms = {1, 7, 8, 15, 16, 17, 32, 48, 64, 128, 256};
@@ -536,6 +548,24 @@ int main() {
         for (int RG : {1, 2, 4}) {
           for (int SKW : {1, 2, 4}) {
             RunCaseM256(wf, x, M, RG, SKW, sample_cols_512, stream, /*check_cpu_ref=*/(SKW == 2));
+          }
+        }
+      }
+    }
+
+    // 4b. G=128 (m64 + m256) verified directly against CPU reference.
+    {
+      auto wf = MakeWeights(512, 6656, 128, /*symmetric=*/false, 1300u);
+      for (int M : {1, 8, 16, 64}) {
+        auto x = MakeAct(M, 6656, 13100u + static_cast<uint32_t>(M));
+        Geo geo = (M <= 16) ? Geo{1, 4, 1, 2, 1} : Geo{2, 2, 4, 4, 0};
+        RunCase(wf, x, M, geo, sample_cols_512, stream, /*check_cpu_ref=*/true);
+      }
+      for (int M : {64, 128, 192, 256}) {
+        auto x = MakeAct(M, 6656, 13200u + static_cast<uint32_t>(M));
+        for (int RG : {1, 2, 4}) {
+          for (int SKW : {1, 2, 4}) {
+            RunCaseM256(wf, x, M, RG, SKW, sample_cols_512, stream, /*check_cpu_ref=*/true);
           }
         }
       }

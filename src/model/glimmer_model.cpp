@@ -706,6 +706,7 @@ std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids,
          verify_graph_skip_softcap_ != skip_softcap || verify_graph_capture_ != capture)) {
       stream_.Synchronize();
       verify_graph_.Destroy();
+      verify_graph_rounds_seen_ = 0;
     }
     if (verify_graph_.exec == nullptr && verify_graph_rounds_seen_ >= 1) {
       const void* base_before = arena_.base();

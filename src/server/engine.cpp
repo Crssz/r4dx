@@ -632,6 +632,9 @@ void Engine::RunRequest(PendingRequest& req, r4dx::model::TextModel* port) {
       }
       try {
         rendered = tmpl_->render(messages, /*add_generation_prompt=*/true, req.tools, extra_context);
+        if (dialect.kind == DialectKind::kGlimmer && !enable_thinking) {
+          rendered += " to=user<|message|>";
+        }
       } catch (const std::exception& e) {
         // Any ChatTemplate::render() failure here is a caller-shape problem, not an engine bug:
         // the template itself already parsed successfully at load time (ChatTemplate::from_
@@ -1100,6 +1103,9 @@ void Engine::RunRequest(PendingRequest& req, r4dx::model::TextModel* port) {
     Inkling2StreamParser inkling_parser;
     GlimmerStreamParser glimmer_parser;
     const bool structured_glimmer = dialect.kind == DialectKind::kGlimmer;
+    if (structured_glimmer && !enable_thinking) {
+      (void)glimmer_parser.Push(" to=user<|message|>");
+    }
     auto StructuredPush = [&](std::string_view piece) {
       return structured_glimmer ? glimmer_parser.Push(piece) : inkling_parser.Push(piece);
     };

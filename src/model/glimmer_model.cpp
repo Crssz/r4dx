@@ -261,6 +261,15 @@ GlimmerModel GlimmerModel::Load(const GlimmerModelOptions& opts) {
     for (size_t i = 0; i < dc.target_layers.size(); ++i) std::cerr << (i ? "," : "") << dc.target_layers[i];
     std::cerr << "])\n";
   }
+  // ---- Vision tower (optional; rank 0 only under TP=2) ----
+  if (opts.vision_mode >= 0 && opts.vision_weights_on_this_rank) {
+    GlimmerVisionTower vt = GlimmerVisionTower::TryLoad(opts.container_path, hidden);
+    if (vt.Loaded()) {
+      m.vision_.emplace(std::move(vt));
+    } else if (opts.vision_mode == 1) {
+      throw std::runtime_error("GlimmerModel::Load: --vision on, but container has no vision_tower tensors");
+    }
+  }
   // R4DX_PREFILL_INT8 (prefill_int8.h; ON by default): 256-row super-chunks run the int8 trellis GEMM.
   // No ModelOptions override on this arch (env only); 64-row chunks and tails always run f16.
   m.prefill_int8_ = false;
@@ -581,7 +590,8 @@ std::vector<uint16_t> GlimmerModel::DebugLayerForward(int64_t layer, const std::
 
 std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids, bool want_logits, int32_t* greedy_out,
                                         const SummaryRequest* summary_out, SpanAccumulator* prof, bool is_prefill,
-                                        const VerifyRequest* verify) {
+                                        const VerifyRequest* verify,
+                                        const std::vector<ImageSpan>* images, int64_t chunk_tok_off) {
   const int64_t T = static_cast<int64_t>(token_ids.size());
   if (verify != nullptr && (T > 16 || prof != nullptr || want_logits || greedy_out != nullptr || summary_out != nullptr)) {
     throw std::logic_error("GlimmerModel::RunChunk: a verify window is 1..16 rows, unprofiled, with no other logits request");
@@ -807,6 +817,24 @@ std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids,
                                cfg.vocab_size, s);
     r4dx_rmsnorm_bf16(P(h), P(zeros_hidden_.data()), P(h), T, hidden, eps, s);
   });
+  if (images != nullptr && !images->empty()) {
+    const int64_t c0 = chunk_tok_off;
+    const int64_t c1 = chunk_tok_off + T;
+    for (const ImageSpan& sp : *images) {
+      const int64_t s0 = sp.offset;
+      const int64_t s1 = sp.offset + sp.tokens;
+      const int64_t ov0 = std::max(c0, s0);
+      const int64_t ov1 = std::min(c1, s1);
+      if (ov0 >= ov1) continue;
+      const int64_t dst_row = ov0 - c0;
+      const int64_t src_row = ov0 - s0;
+      const int64_t cnt = ov1 - ov0;
+      R4DX_HIP_CHECK(hipMemcpyAsync(
+          h + dst_row * hidden, sp.embeds + src_row * hidden,
+          static_cast<size_t>(cnt * hidden) * sizeof(uint16_t),
+          sp.embeds_on_host ? hipMemcpyHostToDevice : hipMemcpyDeviceToDevice, s_raw));
+    }
+  }
 
   // R4DX_PREFILL_INT8 (+ the M = 256 f16 path): a full 256-row prefill chunk is a super-chunk; tails,
   // decode rows and verify windows run the slicing path. Mirrors Model::Prefill's scopes.
@@ -1013,6 +1041,53 @@ void GlimmerModel::FetchRowSummary(float inv_temperature, kernels::RowSummary* o
 }
 
 // ---- public forward -------------------------------------------------------------------------------------------------
+
+void GlimmerModel::EncodeImages(const float* pixel_values, int64_t total_patches,
+                                const std::vector<vision::GridThw>& grids,
+                                core::DeviceBuffer<uint16_t>* out_bf16) {
+  if (!HasVision()) {
+    throw std::runtime_error("GlimmerModel::EncodeImages: no vision tower loaded");
+  }
+  const float eps = static_cast<float>(container_.Config().rms_norm_eps);
+  // Reuse arena_ for typical images (<= 2048 patches ~ 90 MiB scratch); allocate a temporary arena for larger ones.
+  if (total_patches <= 2048) {
+    vision_->Encode(pixel_values, total_patches, grids, out_bf16, stream_, arena_, eps);
+  } else {
+    core::Arena tmp;
+    const size_t need = static_cast<size_t>(total_patches) * 40960ull + 64ull * 1024 * 1024;
+    tmp.Reserve(need);
+    vision_->Encode(pixel_values, total_patches, grids, out_bf16, stream_, tmp, eps);
+  }
+}
+
+std::vector<float> GlimmerModel::PrefillMultimodal(const std::vector<int32_t>& token_ids,
+                                                   const std::vector<ImageSpan>& images) {
+  if (images.empty()) return Prefill(token_ids);
+  if (token_ids.empty()) throw std::runtime_error("GlimmerModel::PrefillMultimodal: token_ids is empty");
+  // Zero out <|patch|> rows before embedding lookup (matches modeling_muse_glimmer.py:995); real rows are spliced after norm.
+  std::vector<int32_t> clean_ids = token_ids;
+  for (const ImageSpan& sp : images) {
+    if (sp.embeds == nullptr || sp.tokens <= 0 || sp.offset < 0 ||
+        sp.offset + sp.tokens > static_cast<int64_t>(clean_ids.size())) {
+      throw std::runtime_error("GlimmerModel::PrefillMultimodal: invalid image span");
+    }
+    for (int64_t k = 0; k < sp.tokens; ++k) {
+      clean_ids[static_cast<size_t>(sp.offset + k)] = 0;
+    }
+  }
+  std::vector<float> logits;
+  for (size_t off = 0; off < clean_ids.size();) {
+    const size_t n = std::min(static_cast<size_t>(max_chunk_), clean_ids.size() - off);
+    const std::vector<int32_t> chunk(clean_ids.begin() + static_cast<ptrdiff_t>(off),
+                                     clean_ids.begin() + static_cast<ptrdiff_t>(off + n));
+    const bool last = off + n == clean_ids.size();
+    std::vector<float> l = RunChunk(chunk, last, nullptr, nullptr, nullptr, /*is_prefill=*/true,
+                                    nullptr, &images, static_cast<int64_t>(off));
+    off += n;
+    if (last) logits = std::move(l);
+  }
+  return logits;
+}
 
 std::vector<float> GlimmerModel::Prefill(const std::vector<int32_t>& token_ids) {
   if (token_ids.empty()) throw std::runtime_error("GlimmerModel::Prefill: token_ids is empty");

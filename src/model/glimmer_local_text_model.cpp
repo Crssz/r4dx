@@ -4,6 +4,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <chrono>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -29,17 +30,30 @@ std::vector<VramReport> GlimmerLocalTextModel::Vram() const {
   return {r};
 }
 
-void GlimmerLocalTextModel::EncodeImages(const float*, int64_t, const std::vector<vision::GridThw>&, ImageRows*,
-                                      vision::VisionEncodeStats*) {
-  throw std::runtime_error("GlimmerLocalTextModel: a Glimmer container is text only (no vision embedder)");
+void GlimmerLocalTextModel::EncodeImages(const float* pixel_values, int64_t total_patches,
+                                         const std::vector<vision::GridThw>& grids, ImageRows* out,
+                                         vision::VisionEncodeStats* stats) {
+  if (!m_.HasVision()) {
+    throw std::runtime_error("GlimmerLocalTextModel::EncodeImages: container has no vision tower (or --vision off)");
+  }
+  if (pixel_values == nullptr || out == nullptr || grids.empty()) {
+    throw std::invalid_argument("GlimmerLocalTextModel::EncodeImages: invalid arguments");
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  m_.EncodeImages(pixel_values, total_patches, grids, &out->dev);
+  const int64_t merged = static_cast<int64_t>(out->dev.size()) / m_.Config().hidden_size;
+  out->SetFilled(/*on_host=*/false, merged);
+  if (stats != nullptr) {
+    stats->total_patches = total_patches;
+    stats->merged_tokens = merged;
+    stats->num_segments = static_cast<int64_t>(grids.size());
+    stats->encode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  }
 }
 
 std::vector<float> GlimmerLocalTextModel::PrefillMultimodal(const std::vector<int32_t>& token_ids,
-                                                         const std::vector<ImageSpan>& images) {
-  if (!images.empty()) {
-    throw std::runtime_error("GlimmerLocalTextModel::PrefillMultimodal: a Glimmer container is text only (image spans given)");
-  }
-  return m_.Prefill(token_ids);
+                                                            const std::vector<ImageSpan>& images) {
+  return m_.PrefillMultimodal(token_ids, images);
 }
 
 std::vector<int32_t> GlimmerLocalTextModel::DecodeStepMtpGreedy(int32_t, int64_t) {
@@ -76,9 +90,9 @@ GlimmerModelOptions MakeGlimmerModelOptions(const ModelOptions& opts) {
   }
   o.dflash_container = opts.dflash_container;
   o.dflash_draft_k = opts.dflash_container.empty() ? 0 : opts.dflash_draft_k;
-  if (opts.vision == ModelOptions::VisionMode::kOn) {
-    throw std::invalid_argument("LoadTextModel: --vision on, but a Glimmer container is text only");
-  }
+  o.vision_mode = opts.vision == ModelOptions::VisionMode::kOn   ? 1
+                : opts.vision == ModelOptions::VisionMode::kOff  ? -1
+                                                                 : 0;
   return o;
 }
 

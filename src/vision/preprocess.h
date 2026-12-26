@@ -69,6 +69,8 @@ struct ImageProcessorConfig {
   bool gemma = false;
   int gemma_soft_tokens = 280;  // 70 | 140 | 280 | 560 | 1120
   bool inkling2 = false;        // Inkling-2-Mini 20x20 native patch, 2x2 merge (40px factor)
+  bool glimmer = false;         // Muse Glimmer 1.5: 14x14 patch, 2x2 merge, raster (t, c, py, px)
+  int glimmer_max_tokens = 4096;
 
   int Factor() const { return patch_size * merge_size; }
   int64_t PatchDim() const {

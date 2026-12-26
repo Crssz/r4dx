@@ -26,9 +26,11 @@ class GlimmerLocalTextModel final : public TextModel {
 
   const ModelConfig& Config() const override { return m_.GetContainer().GenericConfig(); }
   const std::string& ModelId() const override { return m_.GetContainer().ModelId(); }
-  int64_t ImageTokenId() const override { return -1; }
-  int64_t VisionMergeSize() const override { return 2; }  // "2 if no vision" (text_model.h)
-  bool HasVision() const override { return false; }
+  int64_t ImageTokenId() const override { return 200092; }      // <|patch|>
+  int64_t ImageBoiTokenId() const override { return 200080; }   // <|image_start|>
+  int64_t ImageEoiTokenId() const override { return 200081; }   // <|image_end|>
+  int64_t VisionMergeSize() const override { return 2; }
+  bool HasVision() const override { return m_.HasVision(); }
   bool MtpEnabled() const override { return false; }
   bool MtpUsingReducedVocabDraft() const override { return false; }
   bool DflashEnabled() const override { return m_.DflashEnabled(); }

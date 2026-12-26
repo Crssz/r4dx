@@ -62,9 +62,11 @@ class GlimmerTpModel final : public TextModel, public TpDiagnostics {
   // ---- identity / capabilities: cached at load, legal in every state ------------------------------
   const ModelConfig& Config() const override { return global_config_; }
   const std::string& ModelId() const override { return model_id_; }
-  int64_t ImageTokenId() const override { return -1; }
+  int64_t ImageTokenId() const override { return 200092; }      // <|patch|>
+  int64_t ImageBoiTokenId() const override { return 200080; }   // <|image_start|>
+  int64_t ImageEoiTokenId() const override { return 200081; }   // <|image_end|>
   int64_t VisionMergeSize() const override { return 2; }
-  bool HasVision() const override { return false; }
+  bool HasVision() const override { return has_vision_; }
   bool MtpEnabled() const override { return false; }
   bool MtpUsingReducedVocabDraft() const override { return false; }
   bool DflashEnabled() const override { return dflash_enabled_; }
@@ -244,6 +246,7 @@ class GlimmerTpModel final : public TextModel, public TpDiagnostics {
   int64_t num_loaded_layers_ = 0;
   int64_t cached_position_ = 0;
   int64_t cached_fallback_rows_ = 0;
+  bool has_vision_ = false;        // rank 0 loaded the vision tower (cached at load)
   bool dflash_enabled_ = false;    // every rank loaded the drafter (cached at load)
   bool dflash_injection_ = true;   // the GlimmerModel default
   mutable std::vector<VramReport> cached_vram_;

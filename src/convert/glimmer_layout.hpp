@@ -84,12 +84,13 @@ struct Kit {
 // name it consumed.
 std::set<std::string> AddTextStack(Kit& kit, const TextShape& s, int64_t layers);
 
-// The coverage audit: checkpoint tensors AddTextStack did not consume and that are not allow-listed. Allow-listed:
-// layers >= `layers` (--layers), `*.self_attn.rotary_emb.inv_freq` (the runtime computes the rope), and the whole
-// vision tower (`model.vision_tower.*`, `model.vision_projection.*`, `model.vision_adapter.*`: text-only v1 does not
-// convert it, docs/glimmer-plan.md 2.3). Anything else -- a mis-guessed name, a tensor the checkpoint grew -- must
-// fail the run before a long conversion.
+// Registers all 809 BF16 vision tensors (`model.vision_tower.*`, `model.vision_adapter.*`,
+// `model.vision_projection.weight`), stripping the leading `model.` prefix. Shape-checked against `full_cfg`.
+std::set<std::string> AddVisionStack(Kit& kit, const nlohmann::json& full_cfg);
+
+// The coverage audit: checkpoint tensors not consumed and not allow-listed.
 std::vector<std::string> UnconsumedTensors(const std::vector<std::string>& all_names,
-                                           const std::set<std::string>& consumed, int64_t layers);
+                                           const std::set<std::string>& consumed, int64_t layers,
+                                           bool allow_skipped_vision = true);
 
 }  // namespace r4dx_convert::glimmer

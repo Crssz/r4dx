@@ -165,12 +165,76 @@ std::set<std::string> AddTextStack(Kit& kit, const TextShape& s, int64_t layers)
   return consumed;
 }
 
+std::set<std::string> AddVisionStack(Kit& kit, const nlohmann::json& full_cfg) {
+  if (!full_cfg.contains("vision_config") || !full_cfg.at("vision_config").is_object()) {
+    throw std::runtime_error(kWho + "config.json missing 'vision_config' object");
+  }
+  const nlohmann::json& vc = full_cfg.at("vision_config");
+  const nlohmann::json& tc = full_cfg.at("text_config");
+  const int64_t D = vc.at("hidden_size").get<int64_t>();
+  const int64_t I = vc.at("intermediate_size").get<int64_t>();
+  const int64_t L = vc.at("num_hidden_layers").get<int64_t>();
+  const int64_t P = vc.at("patch_size").get<int64_t>();
+  const int64_t Pt = vc.at("patch_temporal").get<int64_t>();
+  const int64_t Ph = vc.at("pos_emb_height").get<int64_t>();
+  const int64_t Pw = vc.at("pos_emb_width").get<int64_t>();
+  const int64_t out_h = full_cfg.at("out_hidden_size").get<int64_t>();
+  const int64_t proj_h = full_cfg.at("projector_hidden_size").get<int64_t>();
+  const int64_t text_h = tc.at("hidden_size").get<int64_t>();
+  const int64_t patch_dim = Pt * 3 * P * P;
+
+  std::set<std::string> consumed;
+  auto expect = [&](const std::string& name, std::vector<int64_t> want) {
+    if (!kit.has(name)) throw std::runtime_error(kWho + "checkpoint has no tensor '" + name + "'");
+    const std::vector<int64_t> got = kit.shape(name);
+    if (got != want)
+      throw std::runtime_error(kWho + "'" + name + "' has shape " + ShapeStr(got) + ", config says " + ShapeStr(want));
+  };
+  auto bf16 = [&](const std::string& hf, std::vector<int64_t> want) {
+    expect(hf, std::move(want));
+    consumed.insert(hf);
+    // Strip leading "model." prefix.
+    kit.add_bf16(hf, hf.substr(6));
+  };
+
+  bf16("model.vision_tower.patch_embedder.patch_embedding.weight", {D, patch_dim});
+  bf16("model.vision_tower.patch_embedder.position_embedding_table.weight", {Ph * Pw, D});
+  bf16("model.vision_tower.ln_pre.weight", {D});
+  bf16("model.vision_tower.ln_pre.bias", {D});
+  bf16("model.vision_tower.ln_post.weight", {D});
+  bf16("model.vision_tower.ln_post.bias", {D});
+  for (int64_t i = 0; i < L; ++i) {
+    const std::string p = "model.vision_tower.layers." + std::to_string(i) + ".";
+    bf16(p + "norm1.weight", {D});
+    bf16(p + "norm1.bias", {D});
+    bf16(p + "norm2.weight", {D});
+    bf16(p + "norm2.bias", {D});
+    bf16(p + "attn.q_proj.weight", {D, D});
+    bf16(p + "attn.q_proj.bias", {D});
+    bf16(p + "attn.k_proj.weight", {D, D});
+    bf16(p + "attn.k_proj.bias", {D});
+    bf16(p + "attn.v_proj.weight", {D, D});
+    bf16(p + "attn.v_proj.bias", {D});
+    bf16(p + "attn.proj.weight", {D, D});
+    bf16(p + "attn.proj.bias", {D});
+    bf16(p + "mlp.fc1.weight", {I, D});
+    bf16(p + "mlp.fc1.bias", {I});
+    bf16(p + "mlp.fc2.weight", {D, I});
+    bf16(p + "mlp.fc2.bias", {D});
+  }
+  bf16("model.vision_adapter.fc1.weight", {proj_h, out_h});
+  bf16("model.vision_adapter.fc2.weight", {proj_h, proj_h});
+  bf16("model.vision_projection.weight", {text_h, proj_h});
+  return consumed;
+}
+
 std::vector<std::string> UnconsumedTensors(const std::vector<std::string>& all_names,
-                                           const std::set<std::string>& consumed, int64_t layers) {
+                                           const std::set<std::string>& consumed, int64_t layers,
+                                           bool allow_skipped_vision) {
   std::vector<std::string> out;
   for (const std::string& name : all_names) {
     if (consumed.count(name) != 0) continue;
-    if (IsVisionTensor(name)) continue;  // text-only v1: the perception encoder is not converted
+    if (allow_skipped_vision && IsVisionTensor(name)) continue;
     const int64_t layer = LayerOf(name);
     if (layer >= layers) continue;  // --layers: not converted by request
     if (layer >= 0 && EndsWith(name, ".self_attn.rotary_emb.inv_freq")) continue;  // the runtime computes the rope

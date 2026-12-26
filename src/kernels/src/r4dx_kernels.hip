@@ -3096,6 +3096,180 @@ void r4dx_glimmer_qk_norm_rope_kv_write_bf16(int64_t q, int64_t k, int64_t v, in
   R4DX_HIP_CHECK(hipGetLastError());
 }
 
+// ---- Muse Glimmer 1.5 Vision Tower kernels (bf16) ---------------------------------------------
+
+__global__ void GlimmerVitRopeKernel(__hip_bfloat16* __restrict__ q,
+                                     __hip_bfloat16* __restrict__ k,
+                                     const float* __restrict__ cos_tab,
+                                     const float* __restrict__ sin_tab,
+                                     int tokens, int heads, int head_dim) {
+  const int t = static_cast<int>(blockIdx.x);
+  const int h = static_cast<int>(blockIdx.y);
+  const int half = head_dim >> 1;
+  const int i = static_cast<int>(threadIdx.x);
+  if (t >= tokens || h >= heads || i >= half) return;
+  const size_t base = (static_cast<size_t>(t) * heads + h) * head_dim;
+  const float c0 = cos_tab[static_cast<size_t>(t) * head_dim + i];
+  const float s0 = sin_tab[static_cast<size_t>(t) * head_dim + i];
+  const float c1 = cos_tab[static_cast<size_t>(t) * head_dim + i + half];
+  const float s1 = sin_tab[static_cast<size_t>(t) * head_dim + i + half];
+  {
+    const float q0 = __bfloat162float(q[base + i]);
+    const float q1 = __bfloat162float(q[base + i + half]);
+    q[base + i] = __float2bfloat16(q0 * c0 - q1 * s0);
+    q[base + i + half] = __float2bfloat16(q1 * c1 + q0 * s1);
+  }
+  {
+    const float k0 = __bfloat162float(k[base + i]);
+    const float k1 = __bfloat162float(k[base + i + half]);
+    k[base + i] = __float2bfloat16(k0 * c0 - k1 * s0);
+    k[base + i + half] = __float2bfloat16(k1 * c1 + k0 * s1);
+  }
+}
+
+__global__ __launch_bounds__(32) void GlimmerVitAttnH96Kernel(
+    const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ k,
+    const __hip_bfloat16* __restrict__ v, __hip_bfloat16* __restrict__ out,
+    const int32_t* __restrict__ cu_seqlens, int num_segs, int heads, float scale) {
+  const int qr = static_cast<int>(blockIdx.x);
+  const int h = static_cast<int>(blockIdx.y);
+  const int lane = static_cast<int>(threadIdx.x);
+  constexpr int D = 96;
+  const int64_t row_stride = static_cast<int64_t>(heads) * D;
+
+  // Binary search segment containing qr.
+  int lo_s = 0, hi_s = num_segs - 1;
+  while (lo_s < hi_s) {
+    const int mid = (lo_s + hi_s + 1) >> 1;
+    if (cu_seqlens[mid] <= qr) lo_s = mid;
+    else hi_s = mid - 1;
+  }
+  const int seg_lo = cu_seqlens[lo_s];
+  const int seg_hi = cu_seqlens[lo_s + 1];
+
+  const int64_t qbase = static_cast<int64_t>(qr) * row_stride + static_cast<int64_t>(h) * D;
+  const float q0 = __bfloat162float(q[qbase + lane]);
+  const float q1 = __bfloat162float(q[qbase + lane + 32]);
+  const float q2 = __bfloat162float(q[qbase + lane + 64]);
+
+  float m = -INFINITY;
+  float denom = 0.0f;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+
+  for (int kr = seg_lo; kr < seg_hi; ++kr) {
+    const int64_t kbase = static_cast<int64_t>(kr) * row_stride + static_cast<int64_t>(h) * D;
+    float dot = q0 * __bfloat162float(k[kbase + lane]) +
+                q1 * __bfloat162float(k[kbase + lane + 32]) +
+                q2 * __bfloat162float(k[kbase + lane + 64]);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      dot += __shfl_xor_sync(0xffffffffull, dot, off);
+    }
+    const float score = dot * scale;
+    const float m_new = fmaxf(m, score);
+    const float alpha = __expf(m - m_new);
+    const float p = __expf(score - m_new);
+    a0 = a0 * alpha + p * __bfloat162float(v[kbase + lane]);
+    a1 = a1 * alpha + p * __bfloat162float(v[kbase + lane + 32]);
+    a2 = a2 * alpha + p * __bfloat162float(v[kbase + lane + 64]);
+    denom = denom * alpha + p;
+    m = m_new;
+  }
+  const float inv_d = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+  out[qbase + lane] = __float2bfloat16(a0 * inv_d);
+  out[qbase + lane + 32] = __float2bfloat16(a1 * inv_d);
+  out[qbase + lane + 64] = __float2bfloat16(a2 * inv_d);
+}
+
+__global__ void GlimmerVitGatherKernel(const __hip_bfloat16* __restrict__ src,
+                                       const int32_t* __restrict__ indices,
+                                       __hip_bfloat16* __restrict__ dst,
+                                       int64_t rows, int64_t cols) {
+  const int64_t r = static_cast<int64_t>(blockIdx.y);
+  const int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (r >= rows || c >= cols) return;
+  const int32_t sr = indices[r];
+  dst[r * cols + c] = src[static_cast<int64_t>(sr) * cols + c];
+}
+
+__global__ void GlimmerVitPixelShuffleKernel(const __hip_bfloat16* __restrict__ src,
+                                             const int32_t* __restrict__ shuffle_idx,
+                                             __hip_bfloat16* __restrict__ dst,
+                                             int64_t num_merged, int64_t dim, int m2) {
+  const int64_t m = static_cast<int64_t>(blockIdx.y);
+  const int64_t d = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (m >= num_merged || d >= dim) return;
+  const int64_t out_row = m * (dim * m2);
+  for (int k = 0; k < m2; ++k) {
+    const int32_t sr = shuffle_idx[m * m2 + k];
+    dst[out_row + d * m2 + k] = src[static_cast<int64_t>(sr) * dim + d];
+  }
+}
+
+void r4dx_glimmer_vit_rope_bf16(int64_t q, int64_t k, int64_t cos, int64_t sin, int tokens,
+                                int heads, int head_dim, int64_t stream) {
+  if (tokens <= 0 || heads <= 0) return;
+  if (head_dim <= 0 || (head_dim & 1) != 0 || (head_dim / 2) > 1024) {
+    throw std::runtime_error("r4dx_glimmer_vit_rope_bf16: invalid head_dim");
+  }
+  const int half = head_dim >> 1;
+  CountLaunches(1);
+  hipLaunchKernelGGL(GlimmerVitRopeKernel, dim3(static_cast<unsigned>(tokens), static_cast<unsigned>(heads)),
+                     dim3(static_cast<unsigned>(half)), 0, reinterpret_cast<hipStream_t>(stream),
+                     reinterpret_cast<__hip_bfloat16*>(q), reinterpret_cast<__hip_bfloat16*>(k),
+                     reinterpret_cast<const float*>(cos), reinterpret_cast<const float*>(sin),
+                     tokens, heads, head_dim);
+  R4DX_HIP_CHECK(hipGetLastError());
+}
+
+void r4dx_glimmer_vit_attn_bf16(int64_t q, int64_t k, int64_t v, int64_t out, int64_t cu_seqlens,
+                                int total_tokens, int num_segs, int heads, int head_dim,
+                                float scale, int64_t stream) {
+  if (total_tokens <= 0 || num_segs <= 0 || heads <= 0) return;
+  if (head_dim != 96) {
+    throw std::runtime_error("r4dx_glimmer_vit_attn_bf16: head_dim must be 96");
+  }
+  CountLaunches(1);
+  hipLaunchKernelGGL(GlimmerVitAttnH96Kernel,
+                     dim3(static_cast<unsigned>(total_tokens), static_cast<unsigned>(heads)),
+                     dim3(32), 0, reinterpret_cast<hipStream_t>(stream),
+                     reinterpret_cast<const __hip_bfloat16*>(q),
+                     reinterpret_cast<const __hip_bfloat16*>(k),
+                     reinterpret_cast<const __hip_bfloat16*>(v),
+                     reinterpret_cast<__hip_bfloat16*>(out),
+                     reinterpret_cast<const int32_t*>(cu_seqlens),
+                     num_segs, heads, scale);
+  R4DX_HIP_CHECK(hipGetLastError());
+}
+
+void r4dx_glimmer_vit_gather_bf16(int64_t src, int64_t indices, int64_t dst, int64_t rows,
+                                  int64_t cols, int64_t stream) {
+  if (rows <= 0 || cols <= 0) return;
+  const dim3 block(256);
+  const dim3 grid(static_cast<unsigned>((cols + 255) / 256), static_cast<unsigned>(rows));
+  CountLaunches(1);
+  hipLaunchKernelGGL(GlimmerVitGatherKernel, grid, block, 0, reinterpret_cast<hipStream_t>(stream),
+                     reinterpret_cast<const __hip_bfloat16*>(src),
+                     reinterpret_cast<const int32_t*>(indices),
+                     reinterpret_cast<__hip_bfloat16*>(dst), rows, cols);
+  R4DX_HIP_CHECK(hipGetLastError());
+}
+
+void r4dx_glimmer_vit_pixel_shuffle_bf16(int64_t src, int64_t shuffle_idx, int64_t dst,
+                                         int64_t num_merged, int64_t dim, int merge_size,
+                                         int64_t stream) {
+  if (num_merged <= 0 || dim <= 0 || merge_size <= 0) return;
+  const int m2 = merge_size * merge_size;
+  const dim3 block(256);
+  const dim3 grid(static_cast<unsigned>((dim + 255) / 256), static_cast<unsigned>(num_merged));
+  CountLaunches(1);
+  hipLaunchKernelGGL(GlimmerVitPixelShuffleKernel, grid, block, 0, reinterpret_cast<hipStream_t>(stream),
+                     reinterpret_cast<const __hip_bfloat16*>(src),
+                     reinterpret_cast<const int32_t*>(shuffle_idx),
+                     reinterpret_cast<__hip_bfloat16*>(dst), num_merged, dim, m2);
+  R4DX_HIP_CHECK(hipGetLastError());
+}
+
 void r4dx_kernel_launch_counter_reset() { g_launch_count.store(0, std::memory_order_relaxed); }
 
 int64_t r4dx_kernel_launch_counter_get() { return g_launch_count.load(std::memory_order_relaxed); }

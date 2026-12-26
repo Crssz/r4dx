@@ -239,6 +239,7 @@ std::unique_ptr<GlimmerTpModel> GlimmerTpModel::Load(const ModelOptions& opts, c
     std::string id;
     int64_t layers = 0, vocab = 0, hidden = 0;
     bool dflash = false;
+    bool has_vision = false;
   };
   std::vector<Caps> caps(static_cast<size_t>(n_slots));
   ModelConfig rank0_global_config;
@@ -345,6 +346,7 @@ std::unique_ptr<GlimmerTpModel> GlimmerTpModel::Load(const ModelOptions& opts, c
            ro.tp_comm = s.Comm();
            ro.tp_submit_layers = tp.submit_layers;
            ro.tp_max_inflight_units = tp.max_inflight_units;
+           ro.vision_weights_on_this_rank = (s.rank == 0);
            s.model.emplace(GlimmerModel::Load(ro));
          },
          CmdKind::kPlain, kNoStall);
@@ -399,6 +401,7 @@ std::unique_ptr<GlimmerTpModel> GlimmerTpModel::Load(const ModelOptions& opts, c
            c.vocab = mm.Config().vocab_size;
            c.hidden = mm.Config().hidden_size;
            c.dflash = mm.DflashEnabled();
+           c.has_vision = mm.HasVision();
            if (s.index == 0) rank0_global_config = mm.GetContainer().GenericConfig();
          },
          CmdKind::kPlain, kNoStall);
@@ -411,6 +414,7 @@ std::unique_ptr<GlimmerTpModel> GlimmerTpModel::Load(const ModelOptions& opts, c
   }
   m->model_id_ = caps[0].id;
   m->num_loaded_layers_ = caps[0].layers;
+  m->has_vision_ = caps[0].has_vision;
   m->dflash_enabled_ = caps[0].dflash;
   m->dflash_injection_ = true;  // the GlimmerModel default
   m->cached_position_ = 0;
@@ -749,18 +753,95 @@ void GlimmerTpModel::RunCollectiveForTest(const std::function<void(GlimmerModel&
 
 // ---- unsupported features / profiling -----------------------------------------------------------
 
-void GlimmerTpModel::EncodeImages(const float*, int64_t, const std::vector<vision::GridThw>&, ImageRows*,
-                               vision::VisionEncodeStats*) {
-  throw std::runtime_error("GlimmerTpModel: a Glimmer container is text only (no vision embedder)");
+void GlimmerTpModel::EncodeImages(const float* pixel_values, int64_t total_patches,
+                                  const std::vector<vision::GridThw>& grids, ImageRows* out,
+                                  vision::VisionEncodeStats* stats) {
+  RequireReady();
+  if (!has_vision_) {
+    throw std::runtime_error("GlimmerTpModel::EncodeImages: container has no vision tower (or --vision off)");
+  }
+  if (pixel_values == nullptr || out == nullptr || grids.empty()) {
+    throw std::invalid_argument("GlimmerTpModel::EncodeImages: invalid arguments");
+  }
+  int64_t sum = 0;
+  for (const auto& g : grids) {
+    if (g.t != 1 || g.h <= 0 || g.w <= 0 || (g.h % 2) != 0 || (g.w % 2) != 0) {
+      throw std::invalid_argument("GlimmerTpModel::EncodeImages: bad grid");
+    }
+    sum += g.h * g.w;
+  }
+  if (sum != total_patches) {
+    throw std::invalid_argument("GlimmerTpModel::EncodeImages: total_patches mismatch");
+  }
+  struct EncodeState {
+    std::vector<float> pixels;
+    std::vector<vision::GridThw> grids;
+    std::vector<uint16_t> rows;
+    int64_t merged_tokens = 0;
+  };
+  constexpr int64_t kGlimmerPatchDim = 2 * 3 * 14 * 14;  // 1176
+  auto st = std::make_shared<EncodeState>();
+  st->pixels.assign(pixel_values, pixel_values + total_patches * kGlimmerPatchDim);
+  st->grids = grids;
+  const auto t0 = std::chrono::steady_clock::now();
+  constexpr std::chrono::milliseconds kEncodeStallLimit{10 * 60 * 1000};
+  RunGuarded({0},
+             [st, total_patches](RankSlot& s) {
+               core::DeviceBuffer<uint16_t> dev;
+               s.model->EncodeImages(st->pixels.data(), total_patches, st->grids, &dev);
+               st->rows.resize(dev.size());
+               if (!dev.empty()) dev.CopyToHost(st->rows.data(), dev.size());
+               st->merged_tokens = static_cast<int64_t>(dev.size()) / s.model->Config().hidden_size;
+             },
+             CmdKind::kPlain, std::max(stall_limit_, kEncodeStallLimit));
+  out->host = std::move(st->rows);
+  out->SetFilled(/*on_host=*/true, st->merged_tokens);
+  if (stats != nullptr) {
+    stats->total_patches = total_patches;
+    stats->merged_tokens = st->merged_tokens;
+    stats->num_segments = static_cast<int64_t>(grids.size());
+    stats->encode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  }
 }
 
 std::vector<float> GlimmerTpModel::PrefillMultimodal(const std::vector<int32_t>& token_ids,
-                                                  const std::vector<ImageSpan>& images) {
-  // Refused on the facade (a client error must not put the group into kNeedsRecovery).
-  if (!images.empty()) {
-    throw std::runtime_error("GlimmerTpModel::PrefillMultimodal: a Glimmer container is text only (image spans given)");
+                                                     const std::vector<ImageSpan>& images) {
+  if (images.empty()) return Prefill(token_ids);
+  if (!has_vision_) {
+    throw std::runtime_error("GlimmerTpModel::PrefillMultimodal: image spans given but model has no vision tower");
   }
-  return Prefill(token_ids);
+  struct OwnedRows {
+    std::vector<uint16_t> data;
+    std::vector<size_t> at;
+  };
+  const int64_t hidden = global_config_.hidden_size;
+  auto owned = std::make_shared<OwnedRows>();
+  size_t total = 0;
+  for (const ImageSpan& sp : images) {
+    if (!sp.embeds_on_host) {
+      throw std::invalid_argument("GlimmerTpModel::PrefillMultimodal: image rows must be host-resident under TP");
+    }
+    if (sp.embeds == nullptr || sp.tokens <= 0 || sp.offset < 0 ||
+        sp.offset + sp.tokens > static_cast<int64_t>(token_ids.size())) {
+      throw std::invalid_argument("GlimmerTpModel::PrefillMultimodal: invalid image span");
+    }
+    owned->at.push_back(total);
+    total += static_cast<size_t>(sp.tokens * hidden);
+  }
+  owned->data.resize(total);
+  std::vector<ImageSpan> spans = images;
+  for (size_t i = 0; i < spans.size(); ++i) {
+    std::memcpy(owned->data.data() + owned->at[i], spans[i].embeds,
+                static_cast<size_t>(spans[i].tokens * hidden) * sizeof(uint16_t));
+    spans[i].embeds = owned->data.data() + owned->at[i];
+  }
+  std::vector<std::vector<float>> r =
+      RunCollective([ids = token_ids, spans = std::move(spans), owned](GlimmerModel& m, int) {
+        (void)owned;
+        return m.PrefillMultimodal(ids, spans);
+      });
+  RequireAllEqual(r, "PrefillMultimodal logits");
+  return std::move(r[0]);
 }
 
 std::vector<int32_t> GlimmerTpModel::DecodeStepMtpGreedy(int32_t, int64_t) {

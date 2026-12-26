@@ -32,6 +32,7 @@
 
 #include "dflash_draft.h"
 #include "glimmer_container.h"
+#include "glimmer_vision_tower.h"
 #include "model_types.h"
 #include "r4dx/core/arena.hpp"
 #include "r4dx/core/device_buffer.hpp"
@@ -70,6 +71,9 @@ struct GlimmerModelOptions {
   int64_t dflash_draft_k = 0;
   // TP only: the process's one host copy of the selector codebooks (DflashDraft::LoadHostCodebooks), shared by the ranks.
   std::shared_ptr<const DflashHostCodebooks> dflash_codebooks;
+  // Vision (0 = auto, 1 = on, -1 = off). Under TP=2 only rank 0 loads vision weights.
+  int vision_mode = 0;
+  bool vision_weights_on_this_rank = true;
 };
 
 // What DebugLayerForward reports besides the layer output (host copies; device synchronized).
@@ -112,7 +116,13 @@ class GlimmerModel {
 
   // Feeds `token_ids` in chunks of <= prefill_chunk rows; returns the fp32 logits[vocab] of the last row
   // (x output_multiplier, tanh-softcapped).
+  bool HasVision() const { return vision_.has_value() && vision_->Loaded(); }
+  void EncodeImages(const float* pixel_values, int64_t total_patches,
+                    const std::vector<vision::GridThw>& grids,
+                    core::DeviceBuffer<uint16_t>* out_bf16);
   std::vector<float> Prefill(const std::vector<int32_t>& token_ids);
+  std::vector<float> PrefillMultimodal(const std::vector<int32_t>& token_ids,
+                                       const std::vector<ImageSpan>& images);
   std::vector<float> DecodeStep(int32_t token_id);
   int32_t DecodeStepGreedy(int32_t token_id);
   int32_t DecodeStepSampled(int32_t token_id, const kernels::SampleParams& params, std::mt19937_64& rng);
@@ -167,7 +177,8 @@ class GlimmerModel {
   };
   std::vector<float> RunChunk(const std::vector<int32_t>& token_ids, bool want_logits, int32_t* greedy_out,
                               const SummaryRequest* summary_out, SpanAccumulator* prof, bool is_prefill = false,
-                              const VerifyRequest* verify = nullptr);
+                              const VerifyRequest* verify = nullptr,
+                              const std::vector<ImageSpan>* images = nullptr, int64_t chunk_tok_off = 0);
   std::vector<int32_t> DecodeStepDflashImpl(int32_t token_id, int64_t k, float p_min, int64_t n_min,
                                             const kernels::SampleParams* params, std::mt19937_64* rng,
                                             int64_t* walk_len_out);
@@ -227,6 +238,9 @@ class GlimmerModel {
   core::DeviceBuffer<int32_t> argmax_dev_, summary_ids_dev_;
   core::DeviceBuffer<float> summary_vals_dev_, summary_lse_dev_;
   std::vector<float> sampled_row_scratch_;
+
+  // ---- Vision ----
+  std::optional<GlimmerVisionTower> vision_;
 
   // ---- DFlash2 ----
   std::optional<DflashDraft> dflash_;

@@ -237,7 +237,7 @@ void Engine::LoadAndStart() {
   // and building it at load time is also what makes a bad value fail at startup rather than on the
   // first request with an image.
   image_preproc_ = r4dx::vision::MakeImageProcessorConfig(opts_.image_max_pixels);
-  if (model_->ImageBoiTokenId() >= 0) {
+  if (model_->Config().arch == r4dx::model::Arch::kGemma4) {
     // Gemma 4 (docs/gemma4-plan.md M2): Gemma4UnifiedImageProcessor, sized by a soft-token budget instead of a
     // pixel cap. 70 / 140 / 280 only: an image is one prefill chunk of <= 288 rows.
     if (opts_.image_soft_tokens != 70 && opts_.image_soft_tokens != 140 && opts_.image_soft_tokens != 280) {
@@ -247,6 +247,8 @@ void Engine::LoadAndStart() {
     }
     image_preproc_.gemma = true;
     image_preproc_.gemma_soft_tokens = opts_.image_soft_tokens;
+  } else if (model_->Config().arch == r4dx::model::Arch::kGlimmer) {
+    image_preproc_.glimmer = true;
   } else if (model_->ImageTokenId() == 200054) {
     image_preproc_.inkling2 = true;
   }
@@ -256,6 +258,11 @@ void Engine::LoadAndStart() {
                    "[r4dx-server] vision embedder ready (Gemma 4, %d soft tokens per image at most; an image is "
                    "resized to the largest 48-multiple size inside that budget)\n",
                    opts_.image_soft_tokens);
+    } else if (image_preproc_.glimmer) {
+      std::fprintf(stderr,
+                   "[r4dx-server] vision tower ready (Muse Glimmer 1.5 50-layer ViT, 14px patch, 2x2 merge, "
+                   "max_tokens=%d)\n",
+                   image_preproc_.glimmer_max_tokens);
     } else if (image_preproc_.inkling2) {
       std::fprintf(stderr,
                    "[r4dx-server] vision tower ready (Inkling-2-Mini 23-layer ViT, 20px patch, 2x2 merge, "

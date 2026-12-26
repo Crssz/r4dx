@@ -281,10 +281,107 @@ ImageProcessorConfig MakeImageProcessorConfig(int64_t image_max_pixels) {
   return cfg;
 }
 
+namespace {
+
+void GlimmerSmartResize(int64_t height, int64_t width, int64_t factor, int64_t max_tokens,
+                        int64_t* out_height, int64_t* out_width) {
+  if (height <= 0 || width <= 0 || factor <= 0 || max_tokens <= 0) {
+    throw std::runtime_error("GlimmerSmartResize: dimensions, factor, and max_tokens must be > 0");
+  }
+  double ideal_h = static_cast<double>(height) / static_cast<double>(factor);
+  double ideal_w = static_cast<double>(width) / static_cast<double>(factor);
+  const double ratio = (ideal_h > 0.0) ? (ideal_w / ideal_h) : 1.0;
+  if (ideal_h * ideal_w > static_cast<double>(max_tokens)) {
+    ideal_h = std::sqrt(static_cast<double>(max_tokens) / ratio);
+    ideal_w = ideal_h * ratio;
+  }
+  const int64_t h_vals[2] = {static_cast<int64_t>(std::floor(ideal_h)),
+                             static_cast<int64_t>(std::ceil(ideal_h))};
+  const int64_t w_vals[2] = {static_cast<int64_t>(std::floor(ideal_w)),
+                             static_cast<int64_t>(std::ceil(ideal_w))};
+  const double target_ar = static_cast<double>(height) / static_cast<double>(width);
+  bool found = false;
+  int64_t best_h = 1, best_w = 1;
+  double best_err = 0.0;
+  for (int64_t ph : h_vals) {
+    for (int64_t pw : w_vals) {
+      if (ph < 1 || pw < 1 || ph * pw > max_tokens) continue;
+      const double err = std::abs(static_cast<double>(ph) / static_cast<double>(pw) - target_ar);
+      if (!found || err < best_err) {
+        found = true;
+        best_h = ph;
+        best_w = pw;
+        best_err = err;
+      }
+    }
+  }
+  if (!found) {
+    best_h = std::max<int64_t>(1, static_cast<int64_t>(std::llround(ideal_h)));
+    best_w = std::max<int64_t>(1, static_cast<int64_t>(std::llround(ideal_w)));
+  }
+  *out_height = best_h * factor;
+  *out_width = best_w * factor;
+}
+
+void PatchifyGlimmerInto(const DecodedImage& img, int patch_size, int temporal_patch_size,
+                         const GridThw& grid, std::vector<float>* out) {
+  const int64_t patch_dim =
+      static_cast<int64_t>(temporal_patch_size) * 3 * patch_size * patch_size;
+  const size_t base = out->size();
+  out->resize(base + static_cast<size_t>(grid.h * grid.w * patch_dim));
+  const int64_t W = img.width;
+  for (int64_t gy = 0; gy < grid.h; ++gy) {
+    for (int64_t gx = 0; gx < grid.w; ++gx) {
+      float* dst = out->data() + base + static_cast<size_t>((gy * grid.w + gx) * patch_dim);
+      for (int t = 0; t < temporal_patch_size; ++t) {
+        for (int c = 0; c < 3; ++c) {
+          for (int py = 0; py < patch_size; ++py) {
+            const int64_t sy = gy * patch_size + py;
+            for (int px = 0; px < patch_size; ++px) {
+              const int64_t sx = gx * patch_size + px;
+              const uint8_t v = img.rgb[static_cast<size_t>((sy * W + sx) * 3 + c)];
+              *dst++ = (static_cast<float>(v) - 127.5f) / 127.5f;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+}  // namespace
+
 PreprocessedImages PreprocessImages(const std::vector<DecodedImage>& images,
                                      const ImageProcessorConfig& cfg) {
   PreprocessedImages out;
   out.grid_thw.reserve(images.size());
+  if (cfg.glimmer) {
+    constexpr int kPatch = 14;
+    constexpr int kMerge = 2;
+    constexpr int kTemporal = 2;
+    constexpr int64_t kFactor = kPatch * kMerge;
+    int64_t max_tokens = cfg.glimmer_max_tokens;
+    if (cfg.max_pixels > 0) {
+      const int64_t from_px = cfg.max_pixels / (kFactor * kFactor);
+      if (from_px >= 1 && from_px < max_tokens) max_tokens = from_px;
+    }
+    out.patch_dim = static_cast<int64_t>(kTemporal) * 3 * kPatch * kPatch;  // 1176
+    for (const DecodedImage& img : images) {
+      if (img.rgb.size() != img.PixelCount() * 3) {
+        throw std::runtime_error("PreprocessImages: DecodedImage buffer size does not match w*h*3");
+      }
+      int64_t rh = 0, rw = 0;
+      GlimmerSmartResize(img.height, img.width, kFactor, max_tokens, &rh, &rw);
+      const DecodedImage resized = ResizeU8(img, static_cast<int>(rw), static_cast<int>(rh));
+      GridThw grid;
+      grid.t = 1;
+      grid.h = rh / kPatch;
+      grid.w = rw / kPatch;
+      PatchifyGlimmerInto(resized, kPatch, kTemporal, grid, &out.pixel_values);
+      out.grid_thw.push_back(grid);
+    }
+    return out;
+  }
   if (cfg.inkling2) {
     Inkling2ImageConfig ic;
     if (cfg.max_pixels > 0) ic.max_pixels = cfg.max_pixels;

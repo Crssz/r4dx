@@ -2011,10 +2011,8 @@ int RunConvert(const AppArgs& args) {
   }
   r4dx_convert::llama::TextShape llshape;
   if (is_glimmer) {
-    // The Glimmer layout is the plain bf16 / w4a16 / w8a16 body plus --kv-calib's descales; text only (docs/glimmer-plan.md
-    // 4). Everything else belongs to another family or a later milestone. Refused rather than half-applied.
-    const char* refused = args.vision == 1       ? "--vision on (text-only v1: the vision tower is allow-listed, not converted)"
-                          : args.mtp == 1        ? "--mtp on (a muse_glimmer checkpoint has no MTP head)"
+    // The Glimmer layout is the plain bf16 / w4a16 / w8a16 body plus --kv-calib's descales and optional vision tower.
+    const char* refused = args.mtp == 1        ? "--mtp on (a muse_glimmer checkpoint has no MTP head)"
                           : r4dx_convert::ParseRotationKind(args.rotate) != r4dx_convert::RotationKind::kNone
                               ? "--rotate (the centered sandwich norms have no rotation fold)"
                           : (args.record_reuse_guard || !args.reuse_from.empty())
@@ -2071,7 +2069,8 @@ int RunConvert(const AppArgs& args) {
   }
   const bool do_audio = is_gemma && args.audio == 1;
   // qwen3_5_moe: the tower is opt-in (--vision on), default off, so a container converted without the flag is byte-identical to before.
-  const bool do_vision = (is_lfm2 || is_llama || is_inkling2 || is_glimmer) ? false
+  const bool do_vision = (is_lfm2 || is_llama || is_inkling2) ? false
+                         : is_glimmer ? (args.vision != 0 && config.contains("vision_config"))
                          : (is_gemma || is_qwen4 || is_q35moe) ? (args.vision == 1)
                                                   : (args.vision >= 0 ? (args.vision == 1) : full_run);
   const bool do_mtp =
@@ -2755,9 +2754,20 @@ int RunConvert(const AppArgs& args) {
         add_descale(container_name, n_kv, layer_idx, kind, /*calib_applicable=*/true);
       };
     }
-    const std::set<std::string> consumed = gl::AddTextStack(kit, glshape, layers);
+    std::set<std::string> consumed = gl::AddTextStack(kit, glshape, layers);
+    const bool convert_glimmer_vision =
+        do_vision && model.Has("model.vision_tower.patch_embedder.patch_embedding.weight");
+    if (args.vision == 1 && !convert_glimmer_vision) {
+      throw std::runtime_error("r4dx-convert (glimmer): --vision on requested, but checkpoint has no vision tower");
+    }
+    if (convert_glimmer_vision) {
+      const std::set<std::string> vconsumed = gl::AddVisionStack(kit, config);
+      consumed.insert(vconsumed.begin(), vconsumed.end());
+      std::cout << "[r4dx-convert] glimmer vision: " << vconsumed.size() << " bf16 tensors\n";
+    }
     // The coverage audit: nothing in the checkpoint may be silently left out of the container.
-    const std::vector<std::string> unconsumed = gl::UnconsumedTensors(model.AllNames(), consumed, layers);
+    const std::vector<std::string> unconsumed =
+        gl::UnconsumedTensors(model.AllNames(), consumed, layers, !convert_glimmer_vision);
     if (!unconsumed.empty()) {
       std::string msg = "r4dx-convert (glimmer): " + std::to_string(unconsumed.size()) +
                         " checkpoint tensor(s) are not converted and not allow-listed (a mis-guessed tensor "
@@ -3402,6 +3412,23 @@ int RunConvert(const AppArgs& args) {
     };
     if (have_kv_calib)
       metadata["quant_summary"]["text.layers.*.attn.k_descale|v_descale"] = "fp32 [kv_heads] (--kv-calib: fp8 KV)";
+    if (do_vision && config.contains("vision_config")) {
+      metadata["vision"] = {
+          {"patch_size", config.at("vision_config").at("patch_size")},
+          {"merge_size", config.at("vision_config").at("merge_size")},
+          {"patch_temporal", config.at("vision_config").at("patch_temporal")},
+          {"hidden_size", config.at("vision_config").at("hidden_size")},
+          {"num_hidden_layers", config.at("vision_config").at("num_hidden_layers")},
+          {"num_attention_heads", config.at("vision_config").at("num_attention_heads")},
+          {"intermediate_size", config.at("vision_config").at("intermediate_size")},
+          {"pos_emb_height", config.at("vision_config").at("pos_emb_height")},
+          {"pos_emb_width", config.at("vision_config").at("pos_emb_width")},
+          {"out_hidden_size", config.at("out_hidden_size")},
+          {"projector_hidden_size", config.at("projector_hidden_size")},
+          {"layer_norm_eps", config.at("vision_config").value("layer_norm_eps", 1e-5)},
+          {"rope_theta", config.at("vision_config").at("rope_parameters").value("rope_theta", 10000.0)},
+      };
+    }
   }
   if (is_llama) {
     namespace fs = std::filesystem;

@@ -717,6 +717,18 @@ void r4dx_glimmer_qk_norm_rope_kv_write_bf16(int64_t q, int64_t k, int64_t v, in
                                              int block_size, int64_t kv_block_stride,
                                              int64_t kv_head_stride, int64_t stream);
 
+// ---- Muse Glimmer 1.5 Vision Tower kernels (bf16, head_dim = 96) ------------------------------
+void r4dx_glimmer_vit_rope_bf16(int64_t q, int64_t k, int64_t cos, int64_t sin, int tokens,
+                                int heads, int head_dim, int64_t stream);
+void r4dx_glimmer_vit_attn_bf16(int64_t q, int64_t k, int64_t v, int64_t out, int64_t cu_seqlens,
+                                int total_tokens, int num_segs, int heads, int head_dim,
+                                float scale, int64_t stream);
+void r4dx_glimmer_vit_gather_bf16(int64_t src, int64_t indices, int64_t dst, int64_t rows,
+                                  int64_t cols, int64_t stream);
+void r4dx_glimmer_vit_pixel_shuffle_bf16(int64_t src, int64_t shuffle_idx, int64_t dst,
+                                         int64_t num_merged, int64_t dim, int merge_size,
+                                         int64_t stream);
+
 void r4dx_kernel_launch_counter_reset();
 int64_t r4dx_kernel_launch_counter_get();
 // For r4dx_kernels' OTHER hipcc translation units (rotate_residual.hip, whose entry points are

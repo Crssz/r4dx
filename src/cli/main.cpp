@@ -712,8 +712,10 @@ int RunMain(int argc, char** argv) {
     // Gemma 4 (ImageBoiTokenId() >= 0, docs/gemma4-plan.md M2): the Gemma4UnifiedImageProcessor at
     // its default 280 soft-token budget (the server's --image-soft-tokens equivalent is not a CLI
     // flag); Qwen is untouched.
-    if (model->ImageBoiTokenId() >= 0)
+    if (model->Config().arch == r4dx::model::Arch::kGemma4)
         image_preproc_cfg.gemma = true;
+    else if (model->Config().arch == r4dx::model::Arch::kGlimmer)
+        image_preproc_cfg.glimmer = true;
     const r4dx::vision::ImageProcessorConfig image_preproc = image_preproc_cfg;
     if (model->HasVision()) {
         std::fprintf(stderr,

@@ -2061,7 +2061,8 @@ __global__ __launch_bounds__(64) void GlimmerQkNormRopeKvWriteKernel(
     __hip_bfloat16* __restrict__ q, __hip_bfloat16* __restrict__ k,
     const __hip_bfloat16* __restrict__ v, const int32_t* __restrict__ pos_ids,
     __hip_bfloat16* __restrict__ kv_cache, int heads_q, int heads_kv, float eps, int use_rope,
-    float theta, int block_size, int64_t kv_block_stride, int64_t kv_head_stride) {
+    float theta, int block_size, int64_t kv_block_stride, int64_t kv_head_stride,
+    int kv_ring_cap) {
   constexpr int kD = 128;
   constexpr int kHalf = 64;
   const int t = (int)blockIdx.x;
@@ -2100,8 +2101,9 @@ __global__ __launch_bounds__(64) void GlimmerQkNormRopeKvWriteKernel(
     const int kh = hy - heads_q;
     row[d] = b0;
     row[d + kHalf] = b1;
-    const int slot = pos_ids[t];
-    if (slot >= 0) {
+    const int pos = pos_ids[t];
+    if (pos >= 0) {
+      const int slot = (kv_ring_cap > 0) ? (pos % kv_ring_cap) : pos;
       const __hip_bfloat16* vrow = v + ((int64_t)t * heads_kv + kh) * kD;
       const int64_t base = (int64_t)(slot / block_size) * kv_block_stride +
                            (int64_t)kh * kv_head_stride +
@@ -3081,7 +3083,8 @@ void r4dx_glimmer_qk_norm_rope_kv_write_bf16(int64_t q, int64_t k, int64_t v, in
                                              int64_t kv_cache, int rows, int heads_q, int heads_kv,
                                              int head_dim, float eps, int use_rope, float theta,
                                              int block_size, int64_t kv_block_stride,
-                                             int64_t kv_head_stride, int64_t stream) {
+                                             int64_t kv_head_stride, int64_t stream,
+                                             int kv_ring_cap) {
   if (rows <= 0) return;
   if (head_dim != 128 || block_size <= 0 || heads_q <= 0 || heads_kv <= 0) {
     throw std::runtime_error("r4dx_glimmer_qk_norm_rope_kv_write_bf16: invalid geometry");
@@ -3092,7 +3095,7 @@ void r4dx_glimmer_qk_norm_rope_kv_write_bf16(int64_t q, int64_t k, int64_t v, in
                      (hipStream_t)stream, (__hip_bfloat16*)q, (__hip_bfloat16*)k,
                      (const __hip_bfloat16*)v, (const int32_t*)pos_ids, (__hip_bfloat16*)kv_cache,
                      heads_q, heads_kv, eps, use_rope, theta, block_size, kv_block_stride,
-                     kv_head_stride);
+                     kv_head_stride, kv_ring_cap);
   R4DX_HIP_CHECK(hipGetLastError());
 }
 

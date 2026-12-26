@@ -41,6 +41,7 @@
 #include "r4dx/core/tp_comm.hpp"
 #include "r4dx/kernels/summary_sampler.hpp"
 #include "r4dx/model/attention/glimmer_attention_layer.hpp"
+#include "r4dx/model/attention/sliding_kv_cache.hpp"
 #include "tp/tp_submit.h"  // tp::SubmitBounder (inert at TP=1)
 #include "tp/tp_vocab.h"   // tp::ArgmaxPair, the vocab-split merges
 
@@ -221,7 +222,10 @@ class GlimmerModel {
   std::vector<float> gather_shard_host_;
 
   std::vector<attention::GlimmerAttnLayer> attn_;   // per layer
-  std::vector<attention::GemmaKvCache> kv_;         // per layer (bf16, contiguous)
+  std::optional<attention::SlidingRingGeometry> geo_;
+  std::optional<attention::SlidingBlockTable> ring_table_;       // shared by every sliding layer
+  std::vector<attention::GemmaKvCache> kv_;         // per layer (bf16: contiguous global, ring sliding)
+  std::vector<std::optional<attention::GemmaKvCache>> kv_ckpt_;  // sliding-layer checkpoint copies
   int64_t ckpt_pos_ = -1;
 
   core::DeviceBuffer<uint16_t> zeros_hidden_;    // bf16 [hidden] zeros: the weightless norms' (1 + w), w = 0

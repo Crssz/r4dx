@@ -715,7 +715,8 @@ void r4dx_glimmer_qk_norm_rope_kv_write_bf16(int64_t q, int64_t k, int64_t v, in
                                              int64_t kv_cache, int rows, int heads_q, int heads_kv,
                                              int head_dim, float eps, int use_rope, float theta,
                                              int block_size, int64_t kv_block_stride,
-                                             int64_t kv_head_stride, int64_t stream);
+                                             int64_t kv_head_stride, int64_t stream,
+                                             int kv_ring_cap = 0);
 
 // ---- Muse Glimmer 1.5 Vision Tower kernels (bf16, head_dim = 96) ------------------------------
 void r4dx_glimmer_vit_rope_bf16(int64_t q, int64_t k, int64_t cos, int64_t sin, int tokens,

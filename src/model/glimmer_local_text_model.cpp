@@ -79,8 +79,7 @@ GlimmerModelOptions MakeGlimmerModelOptions(const ModelOptions& opts) {
   o.layout = opts.layout;
   o.layer_limit = opts.layer_limit;
   o.prompt_checkpoint = opts.prompt_checkpoint;
-  const ModelOptions defaults;
-  if (opts.max_ctx != defaults.max_ctx) o.max_ctx = opts.max_ctx;  // ResolveMaxCtx refuses anything above max_position_embeddings
+  if (opts.max_ctx > 0) o.max_ctx = opts.max_ctx;  // ResolveMaxCtx refuses anything above kMaxSupportedCtx
   if (opts.prefill_chunk >= 1 && opts.prefill_chunk <= 256) o.prefill_chunk = opts.prefill_chunk;
   if (opts.mtp_draft_k > 0) {
     throw std::invalid_argument("LoadTextModel: MTP is not available for Glimmer (the checkpoint has no MTP head)");

@@ -175,11 +175,25 @@ GlimmerModel GlimmerModel::Load(const GlimmerModelOptions& opts) {
   // attention out (3 x 256 x 4096 + 256 x 256), plus the GEMM scratch (w8a16 split-K partials, a few MiB).
   m.arena_.Reserve(256ull * 1024 * 1024);
 
+  m.geo_.emplace(static_cast<int>(cfg.sliding_window), /*max_chunk_rows=*/256,
+                 attention::GemmaKvCache::kBlockSize, static_cast<int>(m.max_ctx_));
+  m.ring_table_.emplace(*m.geo_);
   m.attn_.reserve(static_cast<size_t>(layers));
   m.kv_.reserve(static_cast<size_t>(layers));
+  m.kv_ckpt_.resize(static_cast<size_t>(layers));
   const int kvh = static_cast<int>(cfg.num_key_value_heads), hd = static_cast<int>(cfg.head_dim);
   for (int64_t i = 0; i < layers; ++i) {
-    m.kv_.push_back(attention::GemmaKvCache::Contiguous(kvh, hd, m.max_ctx_, attention::GemmaKvDtype::kBf16));
+    const bool full = cfg.IsFullLayer(i);
+    if (full) {
+      m.kv_.push_back(attention::GemmaKvCache::Contiguous(kvh, hd, m.max_ctx_, attention::GemmaKvDtype::kBf16));
+    } else {
+      m.kv_.push_back(attention::GemmaKvCache::Ring(kvh, hd, *m.geo_, m.ring_table_->Data(),
+                                                    m.ring_table_->Entries(), attention::GemmaKvDtype::kBf16));
+      if (opts.prompt_checkpoint) {
+        m.kv_ckpt_[static_cast<size_t>(i)].emplace(attention::GemmaKvCache::Ring(
+            kvh, hd, *m.geo_, m.ring_table_->Data(), m.ring_table_->Entries(), attention::GemmaKvDtype::kBf16));
+      }
+    }
     m.kv_bytes_ += static_cast<int64_t>(m.kv_.back().Bytes());
     attention::GlimmerAttnConfig ac;
     ac.hidden = static_cast<int>(hidden);
@@ -190,7 +204,7 @@ GlimmerModel GlimmerModel::Load(const GlimmerModelOptions& opts) {
     ac.qk_scale_factor = static_cast<float>(cfg.qk_scale_factor);
     ac.rms_norm_eps = static_cast<float>(cfg.rms_norm_eps);
     // A --layers prefix keeps the global rhythm (layer_types is global), so the per-layer kind is positional.
-    ac.use_rope = cfg.UsesRope(i);
+    ac.use_rope = !full;
     ac.sliding_window = ac.use_rope ? static_cast<int>(cfg.sliding_window) : 0;
     m.attn_.emplace_back(ac);
   }
@@ -361,6 +375,10 @@ void GlimmerModel::Reset() {
 void GlimmerModel::SaveCheckpoint() {
   if (!opts_.prompt_checkpoint) throw std::runtime_error("GlimmerModel::SaveCheckpoint: loaded without prompt_checkpoint");
   if (!started_) throw std::runtime_error("GlimmerModel::SaveCheckpoint: nothing has been fed yet");
+  stream_.Synchronize();
+  for (size_t i = 0; i < kv_.size(); ++i) {
+    if (kv_ckpt_[i]) kv_ckpt_[i]->CopyFrom(kv_[i]);
+  }
   ckpt_pos_ = pos_;
 }
 
@@ -368,6 +386,9 @@ void GlimmerModel::RestoreCheckpoint() {
   if (!opts_.prompt_checkpoint) throw std::runtime_error("GlimmerModel::RestoreCheckpoint: loaded without prompt_checkpoint");
   if (ckpt_pos_ < 0) throw std::runtime_error("GlimmerModel::RestoreCheckpoint: no checkpoint since Load()/Reset()");
   stream_.Synchronize();
+  for (size_t i = 0; i < kv_.size(); ++i) {
+    if (kv_ckpt_[i]) kv_[i].CopyFrom(*kv_ckpt_[i]);
+  }
   pos_ = ckpt_pos_;
   started_ = true;
   arena_.Reset();

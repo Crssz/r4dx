@@ -120,8 +120,8 @@ class GlimmerAttnLayer {
                const PreQuantizedActivation* x_pre = nullptr) const {
     const int H = cfg_.heads, Hk = cfg_.kv_heads, D = cfg_.head_dim;
     if (T < 1) throw std::invalid_argument("GlimmerAttnLayer::Forward: T must be >= 1");
-    if (kv.KvHeads() != Hk || kv.HeadDim() != D || kv.IsRing()) {
-      throw std::invalid_argument("GlimmerAttnLayer::Forward: the cache must be a contiguous cache of this geometry");
+    if (kv.KvHeads() != Hk || kv.HeadDim() != D) {
+      throw std::invalid_argument("GlimmerAttnLayer::Forward: cache geometry mismatch");
     }
     if (w.q == nullptr || w.k == nullptr || w.v == nullptr || w.o == nullptr || w.gate == nullptr ||
         w.zeros_head_dim == nullptr) {
@@ -141,10 +141,11 @@ class GlimmerAttnLayer {
     ProfiledCall(prof, stream, "gemm:attn.gate_proj", [&] { ApplyLinear(stream, arena, *w.gate, x_normed, g, T, x_pre); });
     if (D == 128) {
       ProfiledCall(prof, stream, "attn.qk_norm_rope_kv", [&] {
+        const int ring_cap = kv.IsRing() ? static_cast<int>(kv.Blocks() * GemmaKvCache::kBlockSize) : 0;
         r4dx_glimmer_qk_norm_rope_kv_write_bf16(P(q), P(k), P(v), P(positions), P(kv.Data()), T, H,
                                                 Hk, D, eps, cfg_.use_rope ? 1 : 0, cfg_.rope_theta,
                                                 GemmaKvCache::kBlockSize, kv.KvBlockStride(),
-                                                kv.KvHeadStride(), s);
+                                                kv.KvHeadStride(), s, ring_cap);
       });
     } else {
       // Weightless QK RMSNorm, in place (r4dx_rmsnorm_bf16's x==out path, the (1 + w) with w = 0 is x * rstd).

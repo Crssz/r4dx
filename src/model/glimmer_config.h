@@ -30,8 +30,9 @@ struct GlimmerConfig {
   // 1048576): v1 keeps a contiguous KV cache on every layer (no sliding ring yet, docs/glimmer-plan.md 2.2),
   // so the default is what both shipping layouts hold comfortably.
   static constexpr int64_t kDefaultMaxCtx = 32768;
-  // v1 contiguous-KV cap for an explicit --max-ctx (docs/glimmer-plan.md 2.2, open question 1).
-  static constexpr int64_t kMaxSupportedCtx = 131072;
+  // Max supported context with sliding-window KV rings (39 sliding layers use ~2528-slot rings;
+  // 13 global layers remain contiguous, so 512K uses ~6.6 GiB KV total on TP=1).
+  static constexpr int64_t kMaxSupportedCtx = 524288;
   static constexpr const char* kSliding = "sliding_attention";
   static constexpr const char* kFull = "full_attention";
 
@@ -90,14 +91,13 @@ struct GlimmerConfig {
   }
 
   // The context a run gets: `requested` <= 0 -> kDefaultMaxCtx (32768); an explicit value up to
-  // kMaxSupportedCtx (131072) is allowed; above it throws (v1 has no sliding ring: the contiguous KV
-  // of every layer is 52 KiB per token, docs/glimmer-plan.md 2.2).
+  // kMaxSupportedCtx (524288) is allowed with sliding-window KV rings.
   int64_t ResolveMaxCtx(int64_t requested) const {
     if (requested <= 0) return std::min(kDefaultMaxCtx, max_position_embeddings);
-    if (requested <= kMaxSupportedCtx && requested <= max_position_embeddings) return requested;
+    if (requested <= kMaxSupportedCtx) return std::min(requested, max_position_embeddings);
     throw std::invalid_argument("GlimmerConfig::ResolveMaxCtx: " + std::to_string(requested) +
-                                " exceeds the v1 supported maximum " + std::to_string(kMaxSupportedCtx) +
-                                " (contiguous KV, no sliding ring yet; native max_position_embeddings is " +
+                                " exceeds the supported maximum " + std::to_string(kMaxSupportedCtx) +
+                                " (native max_position_embeddings is " +
                                 std::to_string(max_position_embeddings) + ")");
   }
 

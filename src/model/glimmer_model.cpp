@@ -30,6 +30,37 @@ namespace {
 
 inline int64_t P(const void* p) { return reinterpret_cast<int64_t>(p); }
 
+bool DflashTimingEnabled() {
+  static const bool enabled = []() {
+    const char* v = std::getenv("R4DX_DFLASH_TIMING");
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+  }();
+  return enabled;
+}
+
+struct DflashTimingAccum {
+  int64_t rounds = 0;
+  double draft_ms = 0.0;
+  double layers_ms = 0.0;
+  double head_ms = 0.0;
+  double inject_ms = 0.0;
+  ~DflashTimingAccum() {
+    if (rounds > 0) {
+      const double n = static_cast<double>(rounds);
+      const double total = draft_ms + layers_ms + head_ms + inject_ms;
+      std::fprintf(stderr,
+                   "[dflash-timing] rounds=%lld | draft=%.2f ms | verify_layers=%.2f ms | verify_lm_head=%.2f ms | inject=%.2f ms | sum=%.2f ms/round\n",
+                   static_cast<long long>(rounds), draft_ms / n, layers_ms / n, head_ms / n, inject_ms / n,
+                   total / n);
+    }
+  }
+};
+
+DflashTimingAccum& DflashTiming() {
+  static DflashTimingAccum acc;
+  return acc;
+}
+
 // Below this temperature the device summary is skipped (the full-logits path takes the draw), as Lfm2Model / Model.
 constexpr float kMinSummaryTemperature = 0.01f;
 
@@ -119,6 +150,9 @@ GlimmerModel GlimmerModel::Load(const GlimmerModelOptions& opts) {
   m.seqused_rows_dev_ = core::DeviceBuffer<int32_t>(static_cast<size_t>(rows));
   m.seqused_k_dev_ = core::DeviceBuffer<int32_t>(1);
   m.buf_h_ = core::DeviceBuffer<uint16_t>(static_cast<size_t>(rows * hidden));
+  const int64_t m_pad_max = ((rows + 15) / 16) * 16;
+  m.next_a8_dev_ = core::DeviceBuffer<uint8_t>(static_cast<size_t>(m_pad_max * hidden));
+  m.next_sa_dev_ = core::DeviceBuffer<float>(static_cast<size_t>((hidden / 32) * m_pad_max * 2));
   m.logits_dev_ = core::DeviceBuffer<float>(static_cast<size_t>(m.vocab_local_));
   m.argmax_dev_ = core::DeviceBuffer<int32_t>(1);
   if (is_tp) {
@@ -161,12 +195,13 @@ GlimmerModel GlimmerModel::Load(const GlimmerModelOptions& opts) {
     m.attn_.emplace_back(ac);
   }
   // ---- DFlash2 drafter (meta-models/Muse-Glimmer-1.5-30B-INT4-assistant): its own weights + ring, fed by the
-  // feature capture. The verify window is k + 1 <= 8 rows (k in [1, 7]).
+  // feature capture. The verify window is k + 1 <= 16 rows (k in [1, 15]).
   if (!opts.dflash_container.empty()) {
-    if (opts.dflash_draft_k <= 0 || opts.dflash_draft_k > 7)
-      throw std::invalid_argument("GlimmerModel::Load: dflash_draft_k must be in [1, 7], got " +
+    if (opts.dflash_draft_k <= 0 || opts.dflash_draft_k > 15)
+      throw std::invalid_argument("GlimmerModel::Load: dflash_draft_k must be in [1, 15], got " +
                                   std::to_string(opts.dflash_draft_k));
-    if (m.max_chunk_ < 8) throw std::invalid_argument("GlimmerModel::Load: DFlash needs prefill_chunk >= 8 (the verify window)");
+    if (m.max_chunk_ < opts.dflash_draft_k + 1)
+      throw std::invalid_argument("GlimmerModel::Load: DFlash needs prefill_chunk >= dflash_draft_k + 1 (the verify window)");
     const DflashDraftWeights peek = DflashDraftWeights::Open(opts.dflash_container);  // CPU: metadata + directory only
     const Dflash2Config& dc = peek.Config();
     if (dc.layout.empty()) throw std::runtime_error("GlimmerModel::Load: dflash container has no layout in its __metadata__.dflash2 block");
@@ -210,7 +245,7 @@ GlimmerModel GlimmerModel::Load(const GlimmerModelOptions& opts) {
     m.feature_layers_ = dc.target_layers;
     m.features_dev_ = core::DeviceBuffer<uint16_t>(static_cast<size_t>(rows) * m.feature_layers_.size() *
                                                    static_cast<size_t>(hidden));
-    constexpr int64_t kW = 8;
+    const int64_t kW = opts.dflash_draft_k + 1;
     m.verify_logits_dev_ = core::DeviceBuffer<float>(static_cast<size_t>(kW * m.vocab_local_));
     m.verify_argmax_dev_ = core::DeviceBuffer<int32_t>(kW);
     m.verify_pair_dev_ = core::DeviceBuffer<int32_t>(2 * kW);
@@ -357,7 +392,10 @@ void GlimmerModel::MaskPaddingLogits(float* logits_local, int64_t rows, int64_t 
 // ---- one decoder layer ----------------------------------------------------------------------------------------------
 
 void GlimmerModel::RunLayer(int64_t i, uint16_t* h, int64_t T, int64_t start_pos, SpanAccumulator* prof,
-                          GlimmerLayerDebug* dbg, const int32_t* seqused_rows) {
+                          GlimmerLayerDebug* dbg, const int32_t* seqused_rows,
+                          const PreQuantizedActivation* pre_attn_in,
+                          PreQuantizedActivation* pre_attn_next_out,
+                          int64_t num_layers_total) {
   const GlimmerConfig& cfg = container_.Config();
   const int64_t hidden = cfg.hidden_size;
   const int64_t I = cfg.intermediate_size;  // the rank's
@@ -377,8 +415,31 @@ void GlimmerModel::RunLayer(int64_t i, uint16_t* h, int64_t T, int64_t start_pos
   uint16_t* x = arena_.Alloc<uint16_t>(n, 16);
   uint16_t* sub = arena_.Alloc<uint16_t>(n, 16);
   // ---- attention half: post norm BEFORE the residual add (not fused) ----
-  ProfiledCall(prof, s_raw, "layer.input_norm",
-               [&] { r4dx_rmsnorm_bf16(P(h), P(lw.input_norm.data()), P(x), T, hidden, eps, s); });
+  const int g_q = EffectiveW4a16Group(lw.attn.q.w4a16_group);
+  const bool fuse_attn_w4a8 =
+      hidden % 64 == 0 && W4a8UseFor(lw.attn.q, T) && W4a8UseFor(lw.attn.k, T) &&
+      W4a8UseFor(lw.attn.v, T) && W4a8UseFor(lw.attn.gate, T) &&
+      EffectiveW4a16Group(lw.attn.k.w4a16_group) == g_q &&
+      EffectiveW4a16Group(lw.attn.v.w4a16_group) == g_q &&
+      EffectiveW4a16Group(lw.attn.gate.w4a16_group) == g_q;
+  PreQuantizedActivation pre_attn;
+  if (pre_attn_in != nullptr && pre_attn_in->a8 != nullptr && pre_attn_in->w4a8_group == g_q) {
+    pre_attn = *pre_attn_in;
+  } else if (fuse_attn_w4a8) {
+    const int64_t m_pad = ((T + 15) / 16) * 16;
+    uint8_t* a8 = arena_.Alloc<uint8_t>(static_cast<size_t>(m_pad * hidden), 16);
+    float* sa = arena_.Alloc<float>(static_cast<size_t>((hidden / g_q) * m_pad * 2), 16);
+    ProfiledCall(prof, s_raw, "layer.input_norm_w4a8", [&] {
+      r4dx_rmsnorm_w4a8_bf16(P(h), P(lw.input_norm.data()), dbg ? P(x) : 0, P(a8), P(sa), T, hidden,
+                             eps, g_q, s);
+    });
+    pre_attn.a8 = a8;
+    pre_attn.sa = sa;
+    pre_attn.w4a8_group = g_q;
+  } else {
+    ProfiledCall(prof, s_raw, "layer.input_norm",
+                 [&] { r4dx_rmsnorm_bf16(P(h), P(lw.input_norm.data()), P(x), T, hidden, eps, s); });
+  }
   take(dbg ? &dbg->input_norm_out : nullptr, x);
   attention::GlimmerAttnLayerWeights aw;
   aw.q = &lw.attn.q;
@@ -389,28 +450,104 @@ void GlimmerModel::RunLayer(int64_t i, uint16_t* h, int64_t T, int64_t start_pos
   aw.zeros_head_dim = zeros_head_dim_.data();  // the weightless QK norm's (1 + w), w = 0
   attn_[static_cast<size_t>(i)].Forward(arena_, x, sub, aw, kv_[static_cast<size_t>(i)], static_cast<int>(T),
                                         static_cast<int>(start_pos), positions_dev_.data(), seqused_k_dev_.data(),
-                                        s_raw, prof, comm_, seqused_rows);
-  ProfiledCall(prof, s_raw, "layer.post_attn_norm",
-               [&] { r4dx_rmsnorm_bf16(P(sub), P(lw.post_attn_norm.data()), P(sub), T, hidden, post_eps, s); });
-  take(dbg ? &dbg->attn_out : nullptr, sub);
-  ProfiledCall(prof, s_raw, "layer.residual_add", [&] { r4dx_residual_add_bf16(P(h), P(sub), P(h), T * hidden, s); });
-  take(dbg ? &dbg->mid_residual : nullptr, h);
-  // ---- MLP half: x = pre_ffn(h); f = post_ffn(down(silu(gate(x)) * up(x))); h += f ----
-  ProfiledCall(prof, s_raw, "layer.pre_ffn_norm",
-               [&] { r4dx_rmsnorm_bf16(P(h), P(lw.pre_ffn_norm.data()), P(x), T, hidden, eps, s); });
-  take(dbg ? &dbg->post_norm_out : nullptr, x);
+                                        s_raw, prof, comm_, seqused_rows, fuse_attn_w4a8 ? &pre_attn : nullptr);
   uint16_t* gu = arena_.Alloc<uint16_t>(static_cast<size_t>(T * 2 * I), 16);
-  uint16_t* act = arena_.Alloc<uint16_t>(static_cast<size_t>(T * I), 16);
-  ProfiledCall(prof, s_raw, "gemm:mlp.gate_up", [&] { ApplyLinear(s_raw, arena_, lw.mlp.gate_up, x, gu, T); });
-  ProfiledCall(prof, s_raw, "mlp.silu_mul", [&] { r4dx_silu_mul_bf16(P(gu), P(act), T, I, 2 * I, s); });
-  ProfiledCall(prof, s_raw, "gemm:mlp.down", [&] { ApplyLinear(s_raw, arena_, lw.mlp.down, act, sub, T); });
+  if (dbg == nullptr && hidden % 64 == 0 && W4a8UseFor(lw.mlp.gate_up, T)) {
+    const int g_gu = EffectiveW4a16Group(lw.mlp.gate_up.w4a16_group);
+    const int64_t m_pad = ((T + 15) / 16) * 16;
+    uint8_t* a8 = arena_.Alloc<uint8_t>(static_cast<size_t>(m_pad * hidden), 16);
+    float* sa = arena_.Alloc<float>(static_cast<size_t>((hidden / g_gu) * m_pad * 2), 16);
+    ProfiledCall(prof, s_raw, "layer.post_res_pre_ffn_w4a8", [&] {
+      r4dx_post_norm_res_pre_norm_w4a8_bf16(P(sub), P(lw.post_attn_norm.data()), P(h),
+                                            P(lw.pre_ffn_norm.data()), P(a8), P(sa), T, hidden,
+                                            post_eps, eps, g_gu, s);
+    });
+    PreQuantizedActivation pre_ffn;
+    pre_ffn.a8 = a8;
+    pre_ffn.sa = sa;
+    pre_ffn.w4a8_group = g_gu;
+    ProfiledCall(prof, s_raw, "gemm:mlp.gate_up",
+                 [&] { ApplyLinear(s_raw, arena_, lw.mlp.gate_up, x, gu, T, &pre_ffn); });
+  } else {
+    ProfiledCall(prof, s_raw, "layer.post_attn_norm",
+                 [&] { r4dx_rmsnorm_bf16(P(sub), P(lw.post_attn_norm.data()), P(sub), T, hidden, post_eps, s); });
+    take(dbg ? &dbg->attn_out : nullptr, sub);
+    ProfiledCall(prof, s_raw, "layer.residual_add", [&] { r4dx_residual_add_bf16(P(h), P(sub), P(h), T * hidden, s); });
+    take(dbg ? &dbg->mid_residual : nullptr, h);
+    // ---- MLP half: x = pre_ffn(h); f = post_ffn(down(silu(gate(x)) * up(x))); h += f ----
+    if (hidden % 64 == 0 && W4a8UseFor(lw.mlp.gate_up, T)) {
+      const int g_gu = EffectiveW4a16Group(lw.mlp.gate_up.w4a16_group);
+      const int64_t m_pad = ((T + 15) / 16) * 16;
+      uint8_t* a8 = arena_.Alloc<uint8_t>(static_cast<size_t>(m_pad * hidden), 16);
+      float* sa = arena_.Alloc<float>(static_cast<size_t>((hidden / g_gu) * m_pad * 2), 16);
+      ProfiledCall(prof, s_raw, "layer.pre_ffn_norm_w4a8", [&] {
+        r4dx_rmsnorm_w4a8_bf16(P(h), P(lw.pre_ffn_norm.data()), dbg ? P(x) : 0, P(a8), P(sa), T,
+                               hidden, eps, g_gu, s);
+      });
+      take(dbg ? &dbg->post_norm_out : nullptr, x);
+      PreQuantizedActivation pre_ffn;
+      pre_ffn.a8 = a8;
+      pre_ffn.sa = sa;
+      pre_ffn.w4a8_group = g_gu;
+      ProfiledCall(prof, s_raw, "gemm:mlp.gate_up",
+                   [&] { ApplyLinear(s_raw, arena_, lw.mlp.gate_up, x, gu, T, &pre_ffn); });
+    } else {
+      ProfiledCall(prof, s_raw, "layer.pre_ffn_norm",
+                   [&] { r4dx_rmsnorm_bf16(P(h), P(lw.pre_ffn_norm.data()), P(x), T, hidden, eps, s); });
+      take(dbg ? &dbg->post_norm_out : nullptr, x);
+      ProfiledCall(prof, s_raw, "gemm:mlp.gate_up", [&] { ApplyLinear(s_raw, arena_, lw.mlp.gate_up, x, gu, T); });
+    }
+  }
+  if (I % 64 == 0 && W4a8UseFor(lw.mlp.down, T)) {
+    const int g_dn = EffectiveW4a16Group(lw.mlp.down.w4a16_group);
+    const int64_t m_pad = ((T + 15) / 16) * 16;
+    uint8_t* a8 = arena_.Alloc<uint8_t>(static_cast<size_t>(m_pad * I), 16);
+    float* sa = arena_.Alloc<float>(static_cast<size_t>((I / g_dn) * m_pad * 2), 16);
+    ProfiledCall(prof, s_raw, "mlp.silu_mul_w4a8",
+                 [&] { r4dx_silu_mul_w4a8_bf16(P(gu), P(a8), P(sa), T, I, 2 * I, g_dn, s); });
+    PreQuantizedActivation pre_down;
+    pre_down.a8 = a8;
+    pre_down.sa = sa;
+    pre_down.w4a8_group = g_dn;
+    ProfiledCall(prof, s_raw, "gemm:mlp.down",
+                 [&] { ApplyLinear(s_raw, arena_, lw.mlp.down, gu, sub, T, &pre_down); });
+  } else {
+    uint16_t* act = arena_.Alloc<uint16_t>(static_cast<size_t>(T * I), 16);
+    ProfiledCall(prof, s_raw, "mlp.silu_mul", [&] { r4dx_silu_mul_bf16(P(gu), P(act), T, I, 2 * I, s); });
+    ProfiledCall(prof, s_raw, "gemm:mlp.down", [&] { ApplyLinear(s_raw, arena_, lw.mlp.down, act, sub, T); });
+  }
   if (comm_ != nullptr) {
     ProfiledCall(prof, s_raw, "tp.allreduce", [&] { comm_->AllReduceSumBf16Rows(sub, T, hidden, s_raw); });
   }
-  ProfiledCall(prof, s_raw, "layer.post_ffn_norm",
-               [&] { r4dx_rmsnorm_bf16(P(sub), P(lw.post_ffn_norm.data()), P(sub), T, hidden, post_eps, s); });
-  take(dbg ? &dbg->mlp_out : nullptr, sub);
-  ProfiledCall(prof, s_raw, "layer.residual_add", [&] { r4dx_residual_add_bf16(P(h), P(sub), P(h), T * hidden, s); });
+  bool fused_next = false;
+  if (pre_attn_next_out != nullptr && dbg == nullptr && i + 1 < num_layers_total && hidden % 64 == 0) {
+    const GlimmerLayerWeights& nl = container_.Layer(i + 1);
+    const int ng = EffectiveW4a16Group(nl.attn.q.w4a16_group);
+    const bool next_ok =
+        W4a8UseFor(nl.attn.q, T) && W4a8UseFor(nl.attn.k, T) && W4a8UseFor(nl.attn.v, T) &&
+        W4a8UseFor(nl.attn.gate, T) && EffectiveW4a16Group(nl.attn.k.w4a16_group) == ng &&
+        EffectiveW4a16Group(nl.attn.v.w4a16_group) == ng &&
+        EffectiveW4a16Group(nl.attn.gate.w4a16_group) == ng;
+    if (next_ok) {
+      ProfiledCall(prof, s_raw, "layer.post_res_next_in_w4a8", [&] {
+        r4dx_post_norm_res_pre_norm_w4a8_bf16(P(sub), P(lw.post_ffn_norm.data()), P(h),
+                                              P(nl.input_norm.data()), P(next_a8_dev_.data()),
+                                              P(next_sa_dev_.data()), T, hidden, post_eps, eps, ng,
+                                              s);
+      });
+      pre_attn_next_out->a8 = next_a8_dev_.data();
+      pre_attn_next_out->sa = next_sa_dev_.data();
+      pre_attn_next_out->w4a8_group = ng;
+      fused_next = true;
+    }
+  }
+  if (!fused_next) {
+    if (pre_attn_next_out != nullptr) *pre_attn_next_out = PreQuantizedActivation{};
+    ProfiledCall(prof, s_raw, "layer.post_ffn_norm",
+                 [&] { r4dx_rmsnorm_bf16(P(sub), P(lw.post_ffn_norm.data()), P(sub), T, hidden, post_eps, s); });
+    take(dbg ? &dbg->mlp_out : nullptr, sub);
+    ProfiledCall(prof, s_raw, "layer.residual_add", [&] { r4dx_residual_add_bf16(P(h), P(sub), P(h), T * hidden, s); });
+  }
   arena_.Reset();
 }
 
@@ -439,8 +576,8 @@ std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids,
                                         const SummaryRequest* summary_out, SpanAccumulator* prof, bool is_prefill,
                                         const VerifyRequest* verify) {
   const int64_t T = static_cast<int64_t>(token_ids.size());
-  if (verify != nullptr && (T > 8 || prof != nullptr || want_logits || greedy_out != nullptr || summary_out != nullptr)) {
-    throw std::logic_error("GlimmerModel::RunChunk: a verify window is 1..8 rows, unprofiled, with no other logits request");
+  if (verify != nullptr && (T > 16 || prof != nullptr || want_logits || greedy_out != nullptr || summary_out != nullptr)) {
+    throw std::logic_error("GlimmerModel::RunChunk: a verify window is 1..16 rows, unprofiled, with no other logits request");
   }
   if (T < 1 || T > max_chunk_) {
     throw std::runtime_error("GlimmerModel::RunChunk: token_ids.size() must be in [1, " + std::to_string(max_chunk_) + "]");
@@ -466,23 +603,8 @@ std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids,
   std::copy(token_ids.begin(), token_ids.end(), ids_host_.data());
   ids_dev_.CopyFromHostAsync(ids_host_.data(), static_cast<size_t>(T), stream_);
   uint16_t* h = buf_h_.data();
-  ProfiledCall(prof, s_raw, "embed", [&] {
-    r4dx_embedding_gather_bf16(P(container_.EmbedTokensDevice().data()), P(ids_dev_.data()), P(h), T, hidden,
-                               cfg.vocab_size, s);
-    r4dx_rmsnorm_bf16(P(h), P(zeros_hidden_.data()), P(h), T, hidden, eps, s);
-  });
   UploadPositions(pos_, T, /*upload_seqused_rows=*/verify != nullptr);
 
-  // R4DX_PREFILL_INT8 (+ the M = 256 f16 path): a full 256-row prefill chunk is a super-chunk; tails,
-  // decode rows and verify windows run the slicing path. Mirrors Model::Prefill's scopes.
-  const bool super = is_prefill && T == 256 && max_chunk_ == 256;
-  const ScopedTrellisM256 trellis_m256_scope(super);
-  const ScopedTrellisI8 trellis_i8_scope(super && prefill_int8_);
-  // Bounded prefill submission under TP (tp/tp_submit.h), cut the same way on both ranks.
-  const bool bounded = comm_ != nullptr && is_prefill && submit_.Active();
-  int64_t unit_layers = bounded ? tp::UnitLayersForContext(submit_layers_, pos_ + T) : 0;
-  if (bounded && T > 64) unit_layers = std::max<int64_t>(1, unit_layers * 64 / T);
-  if (bounded) submit_.Reset();
   // DFlash feature capture: the residual ENTERING each listed layer, packed [T, n_layers * hidden] (the drafter's fc input).
   const bool capture = !feature_layers_.empty() && prof == nullptr;
   const int64_t n_feat = static_cast<int64_t>(feature_layers_.size());
@@ -496,15 +618,186 @@ std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids,
                                     static_cast<size_t>(hidden) * sizeof(uint16_t), static_cast<size_t>(T),
                                     hipMemcpyDeviceToDevice, s_raw));
   };
+
+  // ---- verify window: optionally HIP-graph-captured across embed + 52 layers + lm_head + argmax/topk ----
+  static const bool kGlimmerGraphOn = [] {
+    const char* e = std::getenv("R4DX_GLIMMER_GRAPH");
+    return e == nullptr || *e == '\0' || std::string(e) != "0";
+  }();
+  const bool use_verify_graph =
+      kGlimmerGraphOn && verify != nullptr && T > 8 && comm_ == nullptr && prof == nullptr &&
+      !want_logits && greedy_out == nullptr && summary_out == nullptr && arena_.used_bytes() == 0;
+
+  if (use_verify_graph) {
+    const bool dt = DflashTimingEnabled();
+    const auto dt_t0 = dt ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const int global_splits = attention::Lfm2PrefillSplits(
+        static_cast<int>(pos_ + T), static_cast<int>(T), static_cast<int>(cfg.num_key_value_heads));
+    const bool inv_t_pos = verify->inv_temperature > 0.0f;
+    const bool skip_softcap = verify->skip_softcap;
+    const float mult = static_cast<float>(cfg.output_multiplier);
+    const float cap = static_cast<float>(cfg.final_logit_softcapping);
+    const int64_t vocab = vocab_local_;
+
+    auto run_verify_body = [&]() {
+      r4dx_embedding_gather_bf16(P(container_.EmbedTokensDevice().data()), P(ids_dev_.data()), P(h), T, hidden,
+                                 cfg.vocab_size, s);
+      r4dx_rmsnorm_bf16(P(h), P(zeros_hidden_.data()), P(h), T, hidden, eps, s);
+      PreQuantizedActivation pre_in, pre_next;
+      for (int64_t i = 0; i < num_layers; ++i) {
+        capture_layer_input(i);
+        RunLayer(i, h, T, pos_, nullptr, nullptr, seqused_rows_dev_.data(),
+                 pre_in.a8 != nullptr ? &pre_in : nullptr, &pre_next, num_layers);
+        pre_in = pre_next;
+      }
+      capture_layer_input(num_layers);
+      uint16_t* xn = arena_.Alloc<uint16_t>(static_cast<size_t>(T * hidden), 16);
+      uint16_t* logits_bf16 = arena_.Alloc<uint16_t>(static_cast<size_t>(T * vocab), 16);
+      r4dx_rmsnorm_plain_bf16(P(h), P(container_.FinalNorm().data()), P(xn), T, hidden, eps, 0, s);
+      ApplyLinear(stream_, arena_, container_.LmHead(), xn, logits_bf16, T);
+      if (cap > 0.0f && !skip_softcap) {
+        r4dx_model_widen_mult_softcap_bf16_to_f32(P(logits_bf16), P(verify_logits_dev_.data()), T * vocab, mult, cap, s);
+      } else {
+        r4dx_model_widen_bf16_to_f32(P(logits_bf16), P(verify_logits_dev_.data()), T * vocab, s);
+      }
+      MaskPaddingLogits(verify_logits_dev_.data(), T, vocab);
+      if (inv_t_pos) {
+        r4dx_topk_lse_f32_ws(P(verify_logits_dev_.data()), P(verify_sum_ids_dev_.data()), P(verify_sum_vals_dev_.data()),
+                             P(verify_sum_lse_dev_.data()), static_cast<int>(T), vocab, verify->inv_temperature, s,
+                             P(topk_lse_ws_.data()));
+      } else {
+        for (int64_t t = 0; t < T; ++t) {
+          r4dx_argmax_f32(P(verify_logits_dev_.data() + t * vocab), P(verify_argmax_dev_.data() + t), vocab, s);
+        }
+      }
+    };
+
+    if (verify_graph_.exec != nullptr &&
+        (verify_graph_arena_base_ != arena_.base() || verify_graph_T_ != T ||
+         verify_graph_splits_ != global_splits || verify_graph_inv_t_ != inv_t_pos ||
+         verify_graph_skip_softcap_ != skip_softcap || verify_graph_capture_ != capture)) {
+      stream_.Synchronize();
+      verify_graph_.Destroy();
+    }
+    if (verify_graph_.exec == nullptr && verify_graph_rounds_seen_ >= 1) {
+      const void* base_before = arena_.base();
+      if (hipStreamBeginCapture(s_raw, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+        struct CaptureGuard {
+          hipStream_t st;
+          bool capturing = true;
+          hipGraph_t graph = nullptr;
+          ~CaptureGuard() {
+            if (capturing) {
+              static_cast<void>(hipStreamEndCapture(st, &graph));
+              static_cast<void>(hipGetLastError());
+            }
+            if (graph != nullptr) static_cast<void>(hipGraphDestroy(graph));
+          }
+        } guard{s_raw};
+        run_verify_body();
+        guard.capturing = false;
+        if (hipStreamEndCapture(s_raw, &guard.graph) == hipSuccess && guard.graph != nullptr) {
+          if (arena_.base() == base_before) {
+            hipGraphExec_t exec = nullptr;
+            if (hipGraphInstantiate(&exec, guard.graph, nullptr, nullptr, 0) == hipSuccess) {
+              verify_graph_.exec = exec;
+              verify_graph_arena_base_ = base_before;
+              verify_graph_T_ = T;
+              verify_graph_splits_ = global_splits;
+              verify_graph_inv_t_ = inv_t_pos;
+              verify_graph_skip_softcap_ = skip_softcap;
+              verify_graph_capture_ = capture;
+            } else {
+              static_cast<void>(hipGetLastError());
+            }
+          }
+        } else {
+          static_cast<void>(hipGetLastError());
+        }
+      } else {
+        static_cast<void>(hipGetLastError());
+      }
+      if (verify_graph_.exec != nullptr) {
+        R4DX_HIP_CHECK(hipGraphLaunch(verify_graph_.exec, s_raw));
+      } else {
+        arena_.Reset();
+        run_verify_body();
+      }
+    } else if (verify_graph_.exec != nullptr) {
+      R4DX_HIP_CHECK(hipGraphLaunch(verify_graph_.exec, s_raw));
+    } else {
+      run_verify_body();
+    }
+    ++verify_graph_rounds_seen_;
+    arena_.Reset();
+    stream_.Synchronize();
+    if (dt) {
+      const auto dt_t2 = std::chrono::steady_clock::now();
+      DflashTiming().layers_ms += std::chrono::duration<double, std::milli>(dt_t2 - dt_t0).count();
+    }
+    if (inv_t_pos) {
+      std::vector<int32_t> ids(static_cast<size_t>(T * R4DX_TOPK_LSE_K));
+      std::vector<float> vals(static_cast<size_t>(T * R4DX_TOPK_LSE_K)), lse(static_cast<size_t>(T));
+      verify_sum_ids_dev_.CopyToHost(ids.data(), ids.size());
+      verify_sum_vals_dev_.CopyToHost(vals.data(), vals.size());
+      verify_sum_lse_dev_.CopyToHost(lse.data(), lse.size());
+      verify->summaries->resize(static_cast<size_t>(T));
+      for (int64_t t = 0; t < T; ++t) {
+        kernels::RowSummary& r = (*verify->summaries)[static_cast<size_t>(t)];
+        r.k = R4DX_TOPK_LSE_K;
+        r.vocab = vocab;
+        r.inv_temperature = verify->inv_temperature;
+        r.lse = lse[static_cast<size_t>(t)];
+        for (int j = 0; j < R4DX_TOPK_LSE_K; ++j) {
+          r.ids[j] = ids[static_cast<size_t>(t * R4DX_TOPK_LSE_K + j)];
+          r.vals[j] = vals[static_cast<size_t>(t * R4DX_TOPK_LSE_K + j)];
+        }
+      }
+    } else {
+      verify->argmax->resize(static_cast<size_t>(T));
+      verify_argmax_dev_.CopyToHost(verify->argmax->data(), static_cast<size_t>(T));
+    }
+    feature_rows_ = capture ? T : 0;
+    started_ = true;
+    return {};
+  }
+
+  ProfiledCall(prof, s_raw, "embed", [&] {
+    r4dx_embedding_gather_bf16(P(container_.EmbedTokensDevice().data()), P(ids_dev_.data()), P(h), T, hidden,
+                               cfg.vocab_size, s);
+    r4dx_rmsnorm_bf16(P(h), P(zeros_hidden_.data()), P(h), T, hidden, eps, s);
+  });
+
+  // R4DX_PREFILL_INT8 (+ the M = 256 f16 path): a full 256-row prefill chunk is a super-chunk; tails,
+  // decode rows and verify windows run the slicing path. Mirrors Model::Prefill's scopes.
+  const bool super = is_prefill && T == 256 && max_chunk_ == 256;
+  const ScopedTrellisM256 trellis_m256_scope(super);
+  const ScopedTrellisI8 trellis_i8_scope(super && prefill_int8_);
+  // Bounded prefill submission under TP (tp/tp_submit.h), cut the same way on both ranks.
+  const bool bounded = comm_ != nullptr && is_prefill && submit_.Active();
+  int64_t unit_layers = bounded ? tp::UnitLayersForContext(submit_layers_, pos_ + T) : 0;
+  if (bounded && T > 64) unit_layers = std::max<int64_t>(1, unit_layers * 64 / T);
+  if (bounded) submit_.Reset();
+  const bool dt = (verify != nullptr) && DflashTimingEnabled();
+  const auto dt_t0 = dt ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  PreQuantizedActivation pre_in, pre_next;
   for (int64_t i = 0; i < num_layers; ++i) {
     if (bounded && i > 0 && i % unit_layers == 0) submit_.EndUnit(s_raw);
     capture_layer_input(i);
-    RunLayer(i, h, T, pos_, prof, nullptr, verify != nullptr ? seqused_rows_dev_.data() : nullptr);
+    RunLayer(i, h, T, pos_, prof, nullptr, verify != nullptr ? seqused_rows_dev_.data() : nullptr,
+             pre_in.a8 != nullptr ? &pre_in : nullptr, &pre_next, num_layers);
+    pre_in = pre_next;
   }
   capture_layer_input(num_layers);
 
   // ---- verify window: final norm + lm_head + softcap on EVERY row, then per-row argmax or row summaries ----
   if (verify != nullptr) {
+    std::chrono::steady_clock::time_point dt_t1{};
+    if (dt) {
+      stream_.Synchronize();
+      dt_t1 = std::chrono::steady_clock::now();
+      DflashTiming().layers_ms += std::chrono::duration<double, std::milli>(dt_t1 - dt_t0).count();
+    }
     const float mult = static_cast<float>(cfg.output_multiplier);
     const float cap = static_cast<float>(cfg.final_logit_softcapping);
     const int64_t vocab = vocab_local_;
@@ -534,6 +827,10 @@ std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids,
     }
     arena_.Reset();
     stream_.Synchronize();
+    if (dt) {
+      const auto dt_t2 = std::chrono::steady_clock::now();
+      DflashTiming().head_ms += std::chrono::duration<double, std::milli>(dt_t2 - dt_t1).count();
+    }
     if (verify->inv_temperature > 0.0f) {
       std::vector<int32_t> ids(static_cast<size_t>(T * R4DX_TOPK_LSE_K));
       std::vector<float> vals(static_cast<size_t>(T * R4DX_TOPK_LSE_K)), lse(static_cast<size_t>(T));
@@ -558,7 +855,7 @@ std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids,
         static_assert(std::is_trivially_copyable_v<kernels::RowSummary>,
                       "row summaries cross the host exchange as raw bytes");
         const int world = comm_->World();
-        constexpr int64_t kW = 8;
+        constexpr int64_t kW = 16;
         std::array<kernels::RowSummary, 2 * kW> all{};
         comm_->HostAllGather(verify->summaries->data(), static_cast<size_t>(T) * sizeof(kernels::RowSummary),
                              all.data());
@@ -776,17 +1073,18 @@ void GlimmerModel::InjectDflashRows(int64_t rows, int64_t start_pos) {
 
 void GlimmerModel::MergeVerifyPairs(int64_t rows, std::vector<int32_t>* out) {
   static_assert(sizeof(tp::ArgmaxPair) == 8, "8 B per greedy row (docs/tp.md 7.3)");
-  if (rows < 1 || rows > 8) throw std::logic_error("GlimmerModel::MergeVerifyPairs: 1..8 rows");
-  std::array<tp::ArgmaxPair, 8> mine{};
+  constexpr int64_t kW = 16;
+  if (rows < 1 || rows > kW) throw std::logic_error("GlimmerModel::MergeVerifyPairs: 1..16 rows");
+  std::array<tp::ArgmaxPair, kW> mine{};
   R4DX_HIP_CHECK(hipMemcpy(mine.data(), verify_pair_dev_.data(), static_cast<size_t>(rows) * sizeof(tp::ArgmaxPair),
                            hipMemcpyDeviceToHost));
   for (int64_t t = 0; t < rows; ++t) mine[static_cast<size_t>(t)].idx += static_cast<int32_t>(vocab_offset_);
   const int world = comm_->World();
-  std::array<tp::ArgmaxPair, 16> all{};  // [world <= 2][8]: every rank contributes a fixed 8-pair block
+  std::array<tp::ArgmaxPair, 2 * kW> all{};  // [world <= 2][kW]: every rank contributes a fixed kW-pair block
   comm_->HostAllGather(mine.data(), mine.size() * sizeof(tp::ArgmaxPair), all.data());
-  std::array<tp::ArgmaxPair, 16> packed{};
+  std::array<tp::ArgmaxPair, 2 * kW> packed{};
   for (int r = 0; r < world; ++r) {
-    for (int64_t t = 0; t < rows; ++t) packed[static_cast<size_t>(r * rows + t)] = all[static_cast<size_t>(r * 8 + t)];
+    for (int64_t t = 0; t < rows; ++t) packed[static_cast<size_t>(r * rows + t)] = all[static_cast<size_t>(r * kW + t)];
   }
   out->resize(static_cast<size_t>(rows));
   tp::MergeArgmaxRows(packed.data(), world, static_cast<int>(rows), out->data());
@@ -842,7 +1140,14 @@ std::vector<int32_t> GlimmerModel::DecodeStepDflashImpl(int32_t token_id, int64_
   const DflashEmbeddingProvider embed = MakeEmbeddingProviderFromTable(container_.EmbedTokensDevice().data(), cfg.hidden_size,
                                                                        cfg.vocab_size, dflash_embed_scale_);
   const DflashLmHeadProvider lm_head = MakeLmHeadProviderFromLinear(&container_.LmHead());
+  const bool dt = DflashTimingEnabled();
+  const auto dt_d0 = dt ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   const DflashDraftResult draft = dflash_->DraftRound(stream_, arena_, token_id, k, p_min, n_min, embed, lm_head);
+  if (dt) {
+    stream_.Synchronize();
+    const auto dt_d1 = std::chrono::steady_clock::now();
+    DflashTiming().draft_ms += std::chrono::duration<double, std::milli>(dt_d1 - dt_d0).count();
+  }
   arena_.Reset();
   if (walk_len_out != nullptr) *walk_len_out = draft.walk_len;
 
@@ -894,7 +1199,14 @@ std::vector<int32_t> GlimmerModel::DecodeStepDflashImpl(int32_t token_id, int64_
   // Inject the committed rows' features (rows 0..committed-1 of the window just captured) at the drafter's frontier, then
   // commit. Rejected rows are never injected; their KV rows are overwritten by the next feed.
   if (feature_rows_ < committed) throw std::runtime_error("GlimmerModel::DecodeStepDflash: internal error, capture short");
+  const auto dt_i0 = dt ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   InjectDflashRows(committed, dflash_->InjectedCount());
+  if (dt) {
+    stream_.Synchronize();
+    const auto dt_i1 = std::chrono::steady_clock::now();
+    DflashTiming().inject_ms += std::chrono::duration<double, std::milli>(dt_i1 - dt_i0).count();
+    ++DflashTiming().rounds;
+  }
   pos_ += committed;
   return result;
 }

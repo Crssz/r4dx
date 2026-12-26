@@ -57,6 +57,7 @@ set(R4D_UNITS
   r4d_gdn_gated_rmsnorm_h128_bf16
   r4d_gemm_bf16_nt_m64
   r4d_gemm_w4a16_nt_m64
+  r4d_gemm_w4a8_nt_m64
   r4d_gemm_w4a4_nt_m256
   r4d_gemm_trellis_nt_m64
   r4d_gemm_trellis_nt_m256

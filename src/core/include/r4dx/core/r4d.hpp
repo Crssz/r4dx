@@ -424,6 +424,35 @@ inline void GemmW4a16NtM64G(int group, const void* a, const void* wq, const void
                            reinterpret_cast<int64_t>(wsz), reinterpret_cast<int64_t>(c), M, K, N,
                            WV, SK, MB, NPW, NT, reinterpret_cast<int64_t>(stream));
 }
+inline void W4a8QuantActBf16(int group, const void* x_bf16, void* a8, void* sa, int M, int K,
+                             hipStream_t stream) {
+  r4d_w4a8_quant_act_bf16(group, reinterpret_cast<int64_t>(x_bf16), reinterpret_cast<int64_t>(a8),
+                          reinterpret_cast<int64_t>(sa), M, K, reinterpret_cast<int64_t>(stream));
+}
+inline void GemmW4a8NtM64(const void* a8, const void* sa, const void* wq, const void* wsz, void* c,
+                           int M, int K, int N, int WV, int SK, int MB, int NPW, int NT,
+                           hipStream_t stream) {
+  r4d_gemm_w4a8_nt_m64(reinterpret_cast<int64_t>(a8), reinterpret_cast<int64_t>(sa),
+                        reinterpret_cast<int64_t>(wq), reinterpret_cast<int64_t>(wsz),
+                        reinterpret_cast<int64_t>(c), M, K, N, WV, SK, MB, NPW, NT,
+                        reinterpret_cast<int64_t>(stream));
+}
+inline void GemmW4a8NtM64G(int group, const void* a8, const void* sa, const void* wq,
+                            const void* wsz, void* c, int M, int K, int N, int WV, int SK, int MB,
+                            int NPW, int NT, hipStream_t stream) {
+  r4d_gemm_w4a8_nt_m64_g(group, reinterpret_cast<int64_t>(a8), reinterpret_cast<int64_t>(sa),
+                          reinterpret_cast<int64_t>(wq), reinterpret_cast<int64_t>(wsz),
+                          reinterpret_cast<int64_t>(c), M, K, N, WV, SK, MB, NPW, NT,
+                          reinterpret_cast<int64_t>(stream));
+}
+inline void GemmW4a8NtM256G(int group, const void* a8, const void* sa, const void* wq,
+                             const void* wsz, void* c, int M, int K, int N, int RG, int SKW,
+                             hipStream_t stream) {
+  r4d_gemm_w4a8_nt_m256_g(group, reinterpret_cast<int64_t>(a8), reinterpret_cast<int64_t>(sa),
+                           reinterpret_cast<int64_t>(wq), reinterpret_cast<int64_t>(wsz),
+                           reinterpret_cast<int64_t>(c), M, K, N, RG, SKW,
+                           reinterpret_cast<int64_t>(stream));
+}
 // Trellis-coded weight (docs/trellis-kernel.md 4.3-4.5; r4d.h has the whole contract): C[M][N]
 // bf16 = bf16((FWHT128(A_p @ Q)[m][n] * svh[n]) * out_scale). a0 / a1: f16 [M][K], row stride K,
 // ALREADY input-transformed (r4dx_trellis_input_bf16); output columns >= n_split read a1 (a1

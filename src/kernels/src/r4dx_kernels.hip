@@ -1858,6 +1858,310 @@ void LaunchArgmaxMulti(const T* logits, int64_t row_stride, int32_t* out_idx, in
   R4DX_HIP_CHECK(hipGetLastError());
 }
 
+// ---- Fused W4A8 producers (exact A8_frag [mtile][kt][lane][8] + split-plane SA [2, K/G, M_pad]) ----
+template <int G>
+__device__ __forceinline__ void W4a8QuantHalfWave(float v0, float v1, float v2, float v3, int m,
+                                                  int kb, int k_4, int KT, int M_pad,
+                                                  int groups_total, signed char* __restrict__ A8,
+                                                  float* __restrict__ SA) {
+  float maxabs = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+  float sum = (v0 + v1) + (v2 + v3);
+  if constexpr (G == 64) {
+#pragma unroll
+    for (int off = 8; off >= 1; off >>= 1) {
+      maxabs = fmaxf(maxabs, __shfl_xor(maxabs, off, 32));
+      sum += __shfl_xor(sum, off, 32);
+    }
+    if (k_4 == 0) {
+      SA[(size_t)kb * M_pad + m] = (maxabs / 127.0f) * 0.0625f;
+      SA[(size_t)(groups_total + kb) * M_pad + m] = sum;
+    }
+  } else {
+#pragma unroll
+    for (int off = 4; off >= 1; off >>= 1) {
+      maxabs = fmaxf(maxabs, __shfl_xor(maxabs, off, 32));
+      sum += __shfl_xor(sum, off, 32);
+    }
+    if ((k_4 & 7) == 0) {
+      const int g = kb * 2 + (k_4 >> 3);
+      SA[(size_t)g * M_pad + m] = (maxabs / 127.0f) * 0.0625f;
+      SA[(size_t)(groups_total + g) * M_pad + m] = sum;
+    }
+  }
+  const float inv_s = maxabs > 0.0f ? (127.0f / maxabs) : 0.0f;
+  int q0 = (int)rintf(v0 * inv_s);
+  int q1 = (int)rintf(v1 * inv_s);
+  int q2 = (int)rintf(v2 * inv_s);
+  int q3 = (int)rintf(v3 * inv_s);
+  if (q0 > 127) q0 = 127;
+  if (q0 < -127) q0 = -127;
+  if (q1 > 127) q1 = 127;
+  if (q1 < -127) q1 = -127;
+  if (q2 > 127) q2 = 127;
+  if (q2 < -127) q2 = -127;
+  if (q3 > 127) q3 = 127;
+  if (q3 < -127) q3 = -127;
+
+  const unsigned p = ((unsigned)(unsigned char)(signed char)q0) |
+                     (((unsigned)(unsigned char)(signed char)q1) << 8) |
+                     (((unsigned)(unsigned char)(signed char)q2) << 16) |
+                     (((unsigned)(unsigned char)(signed char)q3) << 24);
+  const int s = k_4 >> 2;
+  const int m4 = k_4 & 3;
+  const int h = m4 & 1;
+  const int e0 = 4 * (m4 >> 1);
+  const int kt = kb * 4 + s;
+  const int lane_l = (m & 15) + 16 * h;
+  *(unsigned*)(A8 + (((size_t)(m >> 4) * KT + kt) * 32 + lane_l) * 8 + e0) = p;
+}
+
+template <int G>
+__global__ __launch_bounds__(kThreads) void RmsNormW4a8Kernel(
+    const __hip_bfloat16* __restrict__ x, const __hip_bfloat16* __restrict__ w,
+    __hip_bfloat16* __restrict__ out_bf16, signed char* __restrict__ A8, float* __restrict__ SA,
+    int64_t hidden, float eps, int M_pad) {
+  const int m = (int)blockIdx.x;
+  const int k_4 = threadIdx.x & 15;
+  const int hw = threadIdx.x >> 4;
+  const int kpb = (int)(hidden / 64);
+  const int KT = (int)(hidden >> 4);
+  const int groups_total = (int)(hidden / G);
+
+  const __hip_bfloat16* xr = x + (size_t)m * hidden;
+  float sum_sq = 0.0f;
+  const uint4* __restrict__ xr4 = reinterpret_cast<const uint4*>(xr);
+  const int64_t n4 = hidden >> 3;
+  for (int64_t i = threadIdx.x; i < n4; i += kThreads) {
+    const uint4 c = xr4[i];
+    const unsigned dw[4] = {c.x, c.y, c.z, c.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      __hip_bfloat16 lo, hi;
+      UnpackBf16x2(dw[j], &lo, &hi);
+      const float fl = __bfloat162float(lo), fh = __bfloat162float(hi);
+      sum_sq += fl * fl + fh * fh;
+    }
+  }
+  const float total = BlockReduceSum(sum_sq);
+  const float rstd = rsqrtf(total / static_cast<float>(hidden) + eps);
+
+  __hip_bfloat16* orow = out_bf16 ? (out_bf16 + (size_t)m * hidden) : nullptr;
+  for (int kb = hw; kb < kpb; kb += 16) {
+    const int64_t k0 = (int64_t)kb * 64 + k_4 * 4;
+    const uint2 rx = *(const uint2*)(xr + k0);
+    const uint2 rw = *(const uint2*)(w + k0);
+    __hip_bfloat16 x0, x1, x2, x3, w0, w1, w2, w3;
+    UnpackBf16x2(rx.x, &x0, &x1);
+    UnpackBf16x2(rx.y, &x2, &x3);
+    UnpackBf16x2(rw.x, &w0, &w1);
+    UnpackBf16x2(rw.y, &w2, &w3);
+    const __hip_bfloat16 y0 = __float2bfloat16(__bfloat162float(x0) * rstd * (1.0f + __bfloat162float(w0)));
+    const __hip_bfloat16 y1 = __float2bfloat16(__bfloat162float(x1) * rstd * (1.0f + __bfloat162float(w1)));
+    const __hip_bfloat16 y2 = __float2bfloat16(__bfloat162float(x2) * rstd * (1.0f + __bfloat162float(w2)));
+    const __hip_bfloat16 y3 = __float2bfloat16(__bfloat162float(x3) * rstd * (1.0f + __bfloat162float(w3)));
+    if (orow != nullptr) {
+      *(uint2*)(orow + k0) = make_uint2(PackBf16x2(y0, y1), PackBf16x2(y2, y3));
+    }
+    W4a8QuantHalfWave<G>(__bfloat162float(y0), __bfloat162float(y1), __bfloat162float(y2),
+                         __bfloat162float(y3), m, kb, k_4, KT, M_pad, groups_total, A8, SA);
+  }
+}
+
+template <int G>
+__global__ __launch_bounds__(kThreads) void PostNormResPreNormW4a8Kernel(
+    const __hip_bfloat16* __restrict__ sub, const __hip_bfloat16* __restrict__ post_w,
+    __hip_bfloat16* __restrict__ h, const __hip_bfloat16* __restrict__ pre_w,
+    signed char* __restrict__ A8, float* __restrict__ SA, int64_t hidden, float post_eps,
+    float pre_eps, int M_pad) {
+  const int m = (int)blockIdx.x;
+  const int k_4 = threadIdx.x & 15;
+  const int hw = threadIdx.x >> 4;
+  const int kpb = (int)(hidden / 64);
+  const int KT = (int)(hidden >> 4);
+  const int groups_total = (int)(hidden / G);
+
+  const __hip_bfloat16* srow = sub + (size_t)m * hidden;
+  __hip_bfloat16* hrow = h + (size_t)m * hidden;
+  const uint4* __restrict__ sr4 = reinterpret_cast<const uint4*>(srow);
+  const uint4* __restrict__ pw4 = reinterpret_cast<const uint4*>(post_w);
+  uint4* __restrict__ hr4 = reinterpret_cast<uint4*>(hrow);
+  const int64_t n4 = hidden >> 3;
+
+  float sum_sq_post = 0.0f;
+  for (int64_t i = threadIdx.x; i < n4; i += kThreads) {
+    const uint4 c = sr4[i];
+    const unsigned dw[4] = {c.x, c.y, c.z, c.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      __hip_bfloat16 lo, hi;
+      UnpackBf16x2(dw[j], &lo, &hi);
+      const float fl = __bfloat162float(lo), fh = __bfloat162float(hi);
+      sum_sq_post += fl * fl + fh * fh;
+    }
+  }
+  const float rstd_post = rsqrtf(BlockReduceSum(sum_sq_post) / static_cast<float>(hidden) + post_eps);
+
+  float sum_sq_pre = 0.0f;
+  for (int64_t i = threadIdx.x; i < n4; i += kThreads) {
+    const uint4 cs = sr4[i];
+    const uint4 cw = pw4[i];
+    const uint4 ch = hr4[i];
+    const unsigned ds[4] = {cs.x, cs.y, cs.z, cs.w};
+    const unsigned dw[4] = {cw.x, cw.y, cw.z, cw.w};
+    const unsigned dh[4] = {ch.x, ch.y, ch.z, ch.w};
+    unsigned out[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      __hip_bfloat16 s0, s1, w0, w1, h0, h1;
+      UnpackBf16x2(ds[j], &s0, &s1);
+      UnpackBf16x2(dw[j], &w0, &w1);
+      UnpackBf16x2(dh[j], &h0, &h1);
+      const __hip_bfloat16 n0 = __float2bfloat16(__bfloat162float(s0) * rstd_post * (1.0f + __bfloat162float(w0)));
+      const __hip_bfloat16 n1 = __float2bfloat16(__bfloat162float(s1) * rstd_post * (1.0f + __bfloat162float(w1)));
+      const __hip_bfloat16 o0 = __float2bfloat16(__bfloat162float(h0) + __bfloat162float(n0));
+      const __hip_bfloat16 o1 = __float2bfloat16(__bfloat162float(h1) + __bfloat162float(n1));
+      const float f0 = __bfloat162float(o0), f1 = __bfloat162float(o1);
+      sum_sq_pre += f0 * f0 + f1 * f1;
+      out[j] = PackBf16x2(o0, o1);
+    }
+    hr4[i] = make_uint4(out[0], out[1], out[2], out[3]);
+  }
+  const float rstd_pre = rsqrtf(BlockReduceSum(sum_sq_pre) / static_cast<float>(hidden) + pre_eps);
+
+  for (int kb = hw; kb < kpb; kb += 16) {
+    const int64_t k0 = (int64_t)kb * 64 + k_4 * 4;
+    const uint2 rx = *(const uint2*)(hrow + k0);
+    const uint2 rw = *(const uint2*)(pre_w + k0);
+    __hip_bfloat16 x0, x1, x2, x3, w0, w1, w2, w3;
+    UnpackBf16x2(rx.x, &x0, &x1);
+    UnpackBf16x2(rx.y, &x2, &x3);
+    UnpackBf16x2(rw.x, &w0, &w1);
+    UnpackBf16x2(rw.y, &w2, &w3);
+    const __hip_bfloat16 y0 = __float2bfloat16(__bfloat162float(x0) * rstd_pre * (1.0f + __bfloat162float(w0)));
+    const __hip_bfloat16 y1 = __float2bfloat16(__bfloat162float(x1) * rstd_pre * (1.0f + __bfloat162float(w1)));
+    const __hip_bfloat16 y2 = __float2bfloat16(__bfloat162float(x2) * rstd_pre * (1.0f + __bfloat162float(w2)));
+    const __hip_bfloat16 y3 = __float2bfloat16(__bfloat162float(x3) * rstd_pre * (1.0f + __bfloat162float(w3)));
+    W4a8QuantHalfWave<G>(__bfloat162float(y0), __bfloat162float(y1), __bfloat162float(y2),
+                         __bfloat162float(y3), m, kb, k_4, KT, M_pad, groups_total, A8, SA);
+  }
+}
+
+__global__ __launch_bounds__(64) void GlimmerQkNormRopeKvWriteKernel(
+    __hip_bfloat16* __restrict__ q, __hip_bfloat16* __restrict__ k,
+    const __hip_bfloat16* __restrict__ v, const int32_t* __restrict__ pos_ids,
+    __hip_bfloat16* __restrict__ kv_cache, int heads_q, int heads_kv, float eps, int use_rope,
+    float theta, int block_size, int64_t kv_block_stride, int64_t kv_head_stride) {
+  constexpr int kD = 128;
+  constexpr int kHalf = 64;
+  const int t = (int)blockIdx.x;
+  const int hy = (int)blockIdx.y;
+  const int d = (int)threadIdx.x;
+  const bool is_q = (hy < heads_q);
+  __hip_bfloat16* row = is_q ? (q + ((int64_t)t * heads_q + hy) * kD)
+                             : (k + ((int64_t)t * heads_kv + (hy - heads_q)) * kD);
+
+  float x0 = __bfloat162float(row[d]);
+  float x1 = __bfloat162float(row[d + kHalf]);
+  float sum_sq = x0 * x0 + x1 * x1;
+  for (int off = 16; off > 0; off >>= 1) sum_sq += __shfl_xor(sum_sq, off, 32);
+  __shared__ float smem[2];
+  if ((d & 31) == 0) smem[d >> 5] = sum_sq;
+  __syncthreads();
+  const float total = smem[0] + smem[1];
+  const float rstd = rsqrtf(total * (1.0f / 128.0f) + eps);
+
+  __hip_bfloat16 b0 = __float2bfloat16(x0 * rstd);
+  __hip_bfloat16 b1 = __float2bfloat16(x1 * rstd);
+  if (use_rope) {
+    const float pos = static_cast<float>(pos_ids[t]);
+    const float inv_freq = exp2f(-(2.0f * d) / 128.0f * log2f(theta));
+    float s, c;
+    sincosf(pos * inv_freq, &s, &c);
+    const float fx0 = __bfloat162float(b0);
+    const float fx1 = __bfloat162float(b1);
+    b0 = __float2bfloat16(fx0 * c - fx1 * s);
+    b1 = __float2bfloat16(fx1 * c + fx0 * s);
+  }
+  if (is_q) {
+    row[d] = b0;
+    row[d + kHalf] = b1;
+  } else {
+    const int kh = hy - heads_q;
+    row[d] = b0;
+    row[d + kHalf] = b1;
+    const int slot = pos_ids[t];
+    if (slot >= 0) {
+      const __hip_bfloat16* vrow = v + ((int64_t)t * heads_kv + kh) * kD;
+      const int64_t base = (int64_t)(slot / block_size) * kv_block_stride +
+                           (int64_t)kh * kv_head_stride +
+                           (int64_t)(slot % block_size) * 2 * kD;
+      kv_cache[base + d] = b0;
+      kv_cache[base + d + kHalf] = b1;
+      kv_cache[base + kD + d] = vrow[d];
+      kv_cache[base + kD + d + kHalf] = vrow[d + kHalf];
+    }
+  }
+}
+
+template <int G>
+__global__ __launch_bounds__(kThreads) void SiluMulW4a8Kernel(
+    const __hip_bfloat16* __restrict__ gate_up, signed char* __restrict__ A8,
+    float* __restrict__ SA, int64_t intermediate, int64_t in_row_stride, int M_pad) {
+  const int k_4 = threadIdx.x & 15;
+  const int kb = (int)blockIdx.x * 16 + (threadIdx.x >> 4);
+  const int kpb = (int)(intermediate / 64);
+  if (kb >= kpb) return;
+
+  const int m = (int)blockIdx.y;
+  const int KT = (int)(intermediate >> 4);
+  const int groups_total = (int)(intermediate / G);
+  const int64_t k0 = (int64_t)kb * 64 + k_4 * 4;
+  const __hip_bfloat16* gr = gate_up + (size_t)m * in_row_stride;
+  const uint2 rg = *(const uint2*)(gr + k0);
+  const uint2 ru = *(const uint2*)(gr + intermediate + k0);
+  __hip_bfloat16 g0, g1, g2, g3, u0, u1, u2, u3;
+  UnpackBf16x2(rg.x, &g0, &g1);
+  UnpackBf16x2(rg.y, &g2, &g3);
+  UnpackBf16x2(ru.x, &u0, &u1);
+  UnpackBf16x2(ru.y, &u2, &u3);
+  const float fg0 = __bfloat162float(g0), fg1 = __bfloat162float(g1);
+  const float fg2 = __bfloat162float(g2), fg3 = __bfloat162float(g3);
+  const __hip_bfloat16 y0 = __float2bfloat16((fg0 * Sigmoid(fg0)) * __bfloat162float(u0));
+  const __hip_bfloat16 y1 = __float2bfloat16((fg1 * Sigmoid(fg1)) * __bfloat162float(u1));
+  const __hip_bfloat16 y2 = __float2bfloat16((fg2 * Sigmoid(fg2)) * __bfloat162float(u2));
+  const __hip_bfloat16 y3 = __float2bfloat16((fg3 * Sigmoid(fg3)) * __bfloat162float(u3));
+  W4a8QuantHalfWave<G>(__bfloat162float(y0), __bfloat162float(y1), __bfloat162float(y2),
+                       __bfloat162float(y3), m, kb, k_4, KT, M_pad, groups_total, A8, SA);
+}
+
+template <int G>
+__global__ __launch_bounds__(kThreads) void AttnGateMulW4a8Kernel(
+    const __hip_bfloat16* __restrict__ attn_out, const __hip_bfloat16* __restrict__ gate,
+    signed char* __restrict__ A8, float* __restrict__ SA, int64_t K, int M_pad) {
+  const int k_4 = threadIdx.x & 15;
+  const int kb = (int)blockIdx.x * 16 + (threadIdx.x >> 4);
+  const int kpb = (int)(K / 64);
+  if (kb >= kpb) return;
+
+  const int m = (int)blockIdx.y;
+  const int KT = (int)(K >> 4);
+  const int groups_total = (int)(K / G);
+  const int64_t k0 = (int64_t)kb * 64 + k_4 * 4;
+  const uint2 ra = *(const uint2*)(attn_out + (size_t)m * K + k0);
+  const uint2 rg = *(const uint2*)(gate + (size_t)m * K + k0);
+  __hip_bfloat16 a0, a1, a2, a3, g0, g1, g2, g3;
+  UnpackBf16x2(ra.x, &a0, &a1);
+  UnpackBf16x2(ra.y, &a2, &a3);
+  UnpackBf16x2(rg.x, &g0, &g1);
+  UnpackBf16x2(rg.y, &g2, &g3);
+  const __hip_bfloat16 y0 = __float2bfloat16(__bfloat162float(a0) * Sigmoid(__bfloat162float(g0)));
+  const __hip_bfloat16 y1 = __float2bfloat16(__bfloat162float(a1) * Sigmoid(__bfloat162float(g1)));
+  const __hip_bfloat16 y2 = __float2bfloat16(__bfloat162float(a2) * Sigmoid(__bfloat162float(g2)));
+  const __hip_bfloat16 y3 = __float2bfloat16(__bfloat162float(a3) * Sigmoid(__bfloat162float(g3)));
+  W4a8QuantHalfWave<G>(__bfloat162float(y0), __bfloat162float(y1), __bfloat162float(y2),
+                       __bfloat162float(y3), m, kb, k_4, KT, M_pad, groups_total, A8, SA);
+}
+
 }  // namespace
 
 extern "C" {
@@ -2643,6 +2947,118 @@ void r4dx_vision_pos_embed_bf16(int64_t table, int64_t indices, int64_t weights,
                      0, (hipStream_t)stream, (const __hip_bfloat16*)table, (const int32_t*)indices,
                      (const float*)weights, (const __hip_bfloat16*)x, (float*)out_f32,
                      (__hip_bfloat16*)out_bf16, hidden, taps, table_rows);
+  R4DX_HIP_CHECK(hipGetLastError());
+}
+
+void r4dx_rmsnorm_w4a8_bf16(int64_t x, int64_t weight, int64_t out_bf16, int64_t a8, int64_t sa,
+                            int64_t rows, int64_t hidden, float eps, int group, int64_t stream) {
+  if (rows <= 0 || hidden <= 0) return;
+  if (rows > 1024 || hidden % 64 != 0 || (group != 32 && group != 64)) {
+    throw std::runtime_error("r4dx_rmsnorm_w4a8_bf16: invalid rows/hidden/group");
+  }
+  const int M_pad = (int)(((rows + 15) / 16) * 16);
+  CountLaunches(1);
+  if (group == 32) {
+    hipLaunchKernelGGL(RmsNormW4a8Kernel<32>, dim3((unsigned)rows), dim3(kThreads), 0,
+                       (hipStream_t)stream, (const __hip_bfloat16*)x,
+                       (const __hip_bfloat16*)weight, (__hip_bfloat16*)out_bf16, (signed char*)a8,
+                       (float*)sa, hidden, eps, M_pad);
+  } else {
+    hipLaunchKernelGGL(RmsNormW4a8Kernel<64>, dim3((unsigned)rows), dim3(kThreads), 0,
+                       (hipStream_t)stream, (const __hip_bfloat16*)x,
+                       (const __hip_bfloat16*)weight, (__hip_bfloat16*)out_bf16, (signed char*)a8,
+                       (float*)sa, hidden, eps, M_pad);
+  }
+  R4DX_HIP_CHECK(hipGetLastError());
+}
+
+void r4dx_silu_mul_w4a8_bf16(int64_t gate_up, int64_t a8, int64_t sa, int64_t rows,
+                             int64_t intermediate, int64_t in_row_stride, int group,
+                             int64_t stream) {
+  if (rows <= 0 || intermediate <= 0) return;
+  if (rows > 1024 || intermediate % 64 != 0 || (group != 32 && group != 64)) {
+    throw std::runtime_error("r4dx_silu_mul_w4a8_bf16: invalid rows/intermediate/group");
+  }
+  const int M_pad = (int)(((rows + 15) / 16) * 16);
+  const int kpb = (int)(intermediate / 64);
+  const dim3 grid((unsigned)((kpb + 15) / 16), (unsigned)rows);
+  CountLaunches(1);
+  if (group == 32) {
+    hipLaunchKernelGGL(SiluMulW4a8Kernel<32>, grid, dim3(kThreads), 0, (hipStream_t)stream,
+                       (const __hip_bfloat16*)gate_up, (signed char*)a8, (float*)sa, intermediate,
+                       in_row_stride, M_pad);
+  } else {
+    hipLaunchKernelGGL(SiluMulW4a8Kernel<64>, grid, dim3(kThreads), 0, (hipStream_t)stream,
+                       (const __hip_bfloat16*)gate_up, (signed char*)a8, (float*)sa, intermediate,
+                       in_row_stride, M_pad);
+  }
+  R4DX_HIP_CHECK(hipGetLastError());
+}
+
+void r4dx_attn_gate_mul_w4a8_bf16(int64_t attn_out, int64_t gate, int64_t a8, int64_t sa,
+                                  int64_t rows, int64_t K, int group, int64_t stream) {
+  if (rows <= 0 || K <= 0) return;
+  if (rows > 1024 || K % 64 != 0 || (group != 32 && group != 64)) {
+    throw std::runtime_error("r4dx_attn_gate_mul_w4a8_bf16: invalid rows/K/group");
+  }
+  const int M_pad = (int)(((rows + 15) / 16) * 16);
+  const int kpb = (int)(K / 64);
+  const dim3 grid((unsigned)((kpb + 15) / 16), (unsigned)rows);
+  CountLaunches(1);
+  if (group == 32) {
+    hipLaunchKernelGGL(AttnGateMulW4a8Kernel<32>, grid, dim3(kThreads), 0, (hipStream_t)stream,
+                       (const __hip_bfloat16*)attn_out, (const __hip_bfloat16*)gate,
+                       (signed char*)a8, (float*)sa, K, M_pad);
+  } else {
+    hipLaunchKernelGGL(AttnGateMulW4a8Kernel<64>, grid, dim3(kThreads), 0, (hipStream_t)stream,
+                       (const __hip_bfloat16*)attn_out, (const __hip_bfloat16*)gate,
+                       (signed char*)a8, (float*)sa, K, M_pad);
+  }
+  R4DX_HIP_CHECK(hipGetLastError());
+}
+
+void r4dx_post_norm_res_pre_norm_w4a8_bf16(int64_t sub, int64_t post_w, int64_t h, int64_t pre_w,
+                                           int64_t a8, int64_t sa, int64_t rows, int64_t hidden,
+                                           float post_eps, float pre_eps, int group,
+                                           int64_t stream) {
+  if (rows <= 0 || hidden <= 0) return;
+  if (rows > 1024 || hidden % 64 != 0 || (group != 32 && group != 64)) {
+    throw std::runtime_error("r4dx_post_norm_res_pre_norm_w4a8_bf16: invalid rows/hidden/group");
+  }
+  const int M_pad = (int)(((rows + 15) / 16) * 16);
+  CountLaunches(1);
+  if (group == 32) {
+    hipLaunchKernelGGL(PostNormResPreNormW4a8Kernel<32>, dim3((unsigned)rows), dim3(kThreads), 0,
+                       (hipStream_t)stream, (const __hip_bfloat16*)sub,
+                       (const __hip_bfloat16*)post_w, (__hip_bfloat16*)h,
+                       (const __hip_bfloat16*)pre_w, (signed char*)a8, (float*)sa, hidden,
+                       post_eps, pre_eps, M_pad);
+  } else {
+    hipLaunchKernelGGL(PostNormResPreNormW4a8Kernel<64>, dim3((unsigned)rows), dim3(kThreads), 0,
+                       (hipStream_t)stream, (const __hip_bfloat16*)sub,
+                       (const __hip_bfloat16*)post_w, (__hip_bfloat16*)h,
+                       (const __hip_bfloat16*)pre_w, (signed char*)a8, (float*)sa, hidden,
+                       post_eps, pre_eps, M_pad);
+  }
+  R4DX_HIP_CHECK(hipGetLastError());
+}
+
+void r4dx_glimmer_qk_norm_rope_kv_write_bf16(int64_t q, int64_t k, int64_t v, int64_t pos_ids,
+                                             int64_t kv_cache, int rows, int heads_q, int heads_kv,
+                                             int head_dim, float eps, int use_rope, float theta,
+                                             int block_size, int64_t kv_block_stride,
+                                             int64_t kv_head_stride, int64_t stream) {
+  if (rows <= 0) return;
+  if (head_dim != 128 || block_size <= 0 || heads_q <= 0 || heads_kv <= 0) {
+    throw std::runtime_error("r4dx_glimmer_qk_norm_rope_kv_write_bf16: invalid geometry");
+  }
+  CountLaunches(1);
+  hipLaunchKernelGGL(GlimmerQkNormRopeKvWriteKernel,
+                     dim3((unsigned)rows, (unsigned)(heads_q + heads_kv)), dim3(64), 0,
+                     (hipStream_t)stream, (__hip_bfloat16*)q, (__hip_bfloat16*)k,
+                     (const __hip_bfloat16*)v, (const int32_t*)pos_ids, (__hip_bfloat16*)kv_cache,
+                     heads_q, heads_kv, eps, use_rope, theta, block_size, kv_block_stride,
+                     kv_head_stride);
   R4DX_HIP_CHECK(hipGetLastError());
 }
 

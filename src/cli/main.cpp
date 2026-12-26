@@ -792,8 +792,11 @@ int RunMain(int argc, char** argv) {
             messages.push_back({{"role", "user"}, {"content", content}});
         }
 
-        const std::string rendered = tmpl.render(messages, /*add_generation_prompt=*/true,
-                                                 r4dx::ChatJson::array(), extra_context);
+        std::string rendered = tmpl.render(messages, /*add_generation_prompt=*/true,
+                                           r4dx::ChatJson::array(), extra_context);
+        if (container_arch == r4dx::model::Arch::kGlimmer && !args.thinking) {
+            rendered += " to=user<|message|>";
+        }
         const std::vector<r4dx::TokenId> raw_tokens = tok.encode(rendered, /*parse_special=*/true);
         std::vector<int32_t> full_tokens(raw_tokens.begin(), raw_tokens.end());
 

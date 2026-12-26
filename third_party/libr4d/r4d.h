@@ -392,6 +392,27 @@ int  r4d_gemm_w4a16_nt_m64_has_group(int group);
 void r4d_gemm_w4a16_nt_m64_g(int group, int64_t a, int64_t wq, int64_t wsz, int64_t c, int M, int K,
                              int N, int WV, int SK, int MB, int NPW, int NT, int64_t stream);
 
+// 4-bit-weight x dynamic int8-activation GEMMs (r4d_gemm_w4a8_nt_m64.hip): read the exact same
+// packed Wq + Wsz as r4d_gemm_w4a16_nt_m64 (R4D_GEMM_W4_TWOS=1, group 32 or 64) through
+// v_wmma_i32_16x16x16_iu8. M_pad = ((M + 15) / 16) * 16.
+//   r4d_w4a8_quant_act_bf16: bf16 X [M, K] -> coalesced fragment A8_frag [mtile][kt][lane][8]
+//     (M_pad * K bytes) + split-plane float SA [2, K / group, M_pad] (plane 0: (maxabs/127)*0.0625,
+//     plane 1: sum(X)).
+//   r4d_gemm_w4a8_nt_m64[_g]: bf16 C [M, N], K divisible by SK * max(group, 64), N multiple of 16,
+//     NPW in {1, 2, 4}.
+//   r4d_gemm_w4a8_nt_m256_g: wide-M pipelined kernel (RG in {1, 2, 4}, SKW in {1, 2, 4}, MT=4,
+//     NPW=2), N multiple of 32, K divisible by SKW * max(group, 64).
+void r4d_w4a8_quant_act_bf16(int group, int64_t x_bf16, int64_t a8, int64_t sa, int M, int K,
+                             int64_t stream);
+int  r4d_gemm_w4a8_nt_m64_has_group(int group);
+void r4d_gemm_w4a8_nt_m64(int64_t a8, int64_t sa, int64_t wq, int64_t wsz, int64_t c, int M,
+                          int K, int N, int WV, int SK, int MB, int NPW, int NT, int64_t stream);
+void r4d_gemm_w4a8_nt_m64_g(int group, int64_t a8, int64_t sa, int64_t wq, int64_t wsz, int64_t c,
+                            int M, int K, int N, int WV, int SK, int MB, int NPW, int NT,
+                            int64_t stream);
+void r4d_gemm_w4a8_nt_m256_g(int group, int64_t a8, int64_t sa, int64_t wq, int64_t wsz,
+                             int64_t c, int M, int K, int N, int RG, int SKW, int64_t stream);
+
 // Skinny GEMM with a TRELLIS-coded weight: EXL3 / QTIP tiles of 16 k x 16 n, each a tail-biting
 // ring of 256*KB bits whose 16-bit states hash to f16 values (the "mul1" codebook), f16 A, 16x16x16
 // WMMA, one kernel for M = 1..64, KB = 4 or 5 bits per weight. `w` is the tiles' uint32 ring words

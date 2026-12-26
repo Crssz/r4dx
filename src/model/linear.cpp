@@ -1178,10 +1178,90 @@ bool W8WidePrefillArmed() {
   if (force != 0) return force > 0;
   return g_w8_wide_prefill;
 }
+// Opt-in W4A8 path (R4DX_W4A8=1, R4DX_W4A8_MIN_M=<int>, default 8): runs w4a16 weights through
+// r4d_w4a8_quant_act_bf16 + r4d_gemm_w4a8_nt_m64_g (iu8 WMMA).
+bool W4a8Enabled() {
+  static const bool enabled = [] {
+    const char* e = std::getenv("R4DX_W4A8");
+    return e != nullptr && std::string(e) == "1";
+  }();
+  return enabled;
+}
+int W4a8MinM() {
+  static const int min_m = [] {
+    const char* e = std::getenv("R4DX_W4A8_MIN_M");
+    if (e == nullptr || *e == '\0') return 8;
+    const int v = std::atoi(e);
+    return v < 1 ? 1 : v;
+  }();
+  return min_m;
+}
 }  // namespace
 
 void EnableW8WidePrefill() { g_w8_wide_prefill = true; }
 bool W8WidePrefillEnabled() { return W8WidePrefillArmed(); }
+
+bool W4a8UseFor(const QuantLinear& w, int64_t M) {
+  if (w.layout != Layout::kW4a16 || !W4a8Enabled()) return false;
+  if (M < W4a8MinM() || M > 1024) return false;
+  return r4d_gemm_w4a8_nt_m64_has_group(EffectiveW4a16Group(w.w4a16_group)) != 0;
+}
+
+namespace {
+// R9700-tuned W4A8 m64 geometries (tool_w4a8_gemm_bench --group 64 --shapes glimmer).
+LinearTuning PickW4a8Tuning(int64_t N, int64_t K, int64_t M, int group,
+                            const LinearTuning& fallback) {
+  if (group != 64) return fallback;
+  const auto fits = [&](const LinearTuning& t) {
+    return (K % (static_cast<int64_t>(t.SK) * 64) == 0) &&
+           (N % (static_cast<int64_t>(16) * t.WV * t.NPW) == 0);
+  };
+  LinearTuning best = fallback;
+  bool found = false;
+  if (K == 6656 && N == 4096) {
+    best = M <= 16 ? LinearTuning{1, 8, 1, 2, 1} : LinearTuning{1, 2, 1, 1, 1};
+    found = true;
+  } else if (K == 6656 && (N == 256 || N == 1024)) {
+    if (M <= 32) {
+      best = LinearTuning{1, 8, 1, 1, 1};
+      found = true;
+    }
+  } else if (K == 4096 && N == 6656) {
+    best = M <= 16 ? LinearTuning{1, 8, 1, 1, 1} : LinearTuning{1, 8, 2, 1, 1};
+    found = true;
+  } else if (K == 6656 && (N == 39936 || N == 19968)) {
+    best = M <= 16 ? LinearTuning{1, 8, 1, 2, 1} : LinearTuning{1, 8, 2, 1, 1};
+    found = true;
+  } else if (K == 19968 && N == 6656) {
+    best = M <= 16 ? LinearTuning{4, 2, 1, 1, 1} : LinearTuning{1, 2, 2, 1, 1};
+    found = true;
+  }
+  return (found && fits(best)) ? best : fallback;
+}
+
+void PickW4a8M256(int64_t N, int64_t K, int M, int group, int* rg_out, int* skw_out) {
+  int rg = M >= 192 ? 4 : (M >= 96 ? 2 : 1);
+  int skw = (K % (2 * std::max(group, 64)) == 0) ? 2 : 1;
+  if (group == 64 && M >= 128) {
+    if (K == 6656 && N == 39936) {
+      rg = 4;
+      skw = 2;
+    } else if (K == 19968 && N == 6656) {
+      rg = 2;
+      skw = 2;
+    } else if (K == 6656 && N == 4096) {
+      rg = 4;
+      skw = 4;
+    } else if (K == 4096 && N == 6656) {
+      rg = 2;
+      skw = 4;
+    }
+  }
+  while (skw > 1 && K % (skw * std::max(group, 64)) != 0) skw /= 2;
+  *rg_out = rg;
+  *skw_out = skw;
+}
+}  // namespace
 
 void ApplyLinearW4a4Pair(hipStream_t stream, core::Arena& arena, const QuantLinear& w0,
                          const QuantLinear& w1, const uint16_t* x, uint16_t* y0, uint16_t* y1,
@@ -1260,6 +1340,15 @@ static void ApplyLinearUnrotated(hipStream_t stream, core::Arena& arena, const Q
   // one's.
   const bool trellis_pre = (pre != nullptr) && (pre->transform_id != nullptr);
   const bool pre_i8 = trellis_pre && pre->a8 != nullptr;   // R4DX_PREFILL_INT8_FUSEDQ: a producer's int8 operand
+  const bool w4a8_pre = (pre != nullptr) && (pre->w4a8_group > 0) && (pre->a8 != nullptr) &&
+                        (pre->sa != nullptr);
+  if (w4a8_pre) {
+    if (w.layout != Layout::kW4a16 || pre->w4a8_group != EffectiveW4a16Group(w.w4a16_group) ||
+        M < 1 || M > 1024) {
+      throw std::runtime_error(
+          "r4dx::model::ApplyLinear: PreQuantizedActivation.w4a8_group does not match w.layout/group/M");
+    }
+  }
   if (trellis_pre && (w.layout != Layout::kTrellis || pre->transform_id != w.trellis_suh.data())) {
     throw std::runtime_error(
         "r4dx::model::ApplyLinear: PreQuantizedActivation.transform_id is not this linear's "
@@ -1567,22 +1656,64 @@ static void ApplyLinearUnrotated(hipStream_t stream, core::Arena& arena, const Q
     return;
   }
 
+  if (w4a8_pre) {
+    const int g = pre->w4a8_group;
+    const int mi = static_cast<int>(M);
+    if (mi >= 64 && N % 32 == 0) {
+      int rg = 1, skw = 1;
+      PickW4a8M256(N, K, mi, g, &rg, &skw);
+      core::r4d::GemmW4a8NtM256G(g, pre->a8, pre->sa, w.wq.data(), w.w4a16_wsz.data(), y, mi,
+                                  static_cast<int>(K), static_cast<int>(N), rg, skw, s);
+    } else {
+      const LinearTuning base = PickTuning(w.layout, N, K, std::min<int64_t>(mi, kMaxChunkM), g);
+      const LinearTuning t = PickW4a8Tuning(N, K, mi, g, base);
+      core::r4d::GemmW4a8NtM64G(g, pre->a8, pre->sa, w.wq.data(), w.w4a16_wsz.data(), y, mi,
+                                 static_cast<int>(K), static_cast<int>(N), t.WV, t.SK, t.MB, t.NPW,
+                                 t.NT, s);
+    }
+    return;
+  }
+
   // Per-chunk activation-quant scratch, sized for the largest chunk (<=64 rows) and reused across
   // every chunk this call makes -- one arena bump, not one per chunk. Skipped entirely when a
   // pre-quantized buffer for this layout was provided (nothing to compute).
   uint16_t* f16_scratch = nullptr;   // w4a16; trellis: its parts, kMaxChunkM * K apart
+  uint8_t* w4a8_a8_scratch = nullptr;
+  float* w4a8_sa_scratch = nullptr;
   float* trellis_ws = nullptr;       // trellis: split-group partials
+  const int w4_group_eff = w.layout == Layout::kW4a16 ? EffectiveW4a16Group(w.w4a16_group) : 0;
+  const bool use_w4a8 = w.layout == Layout::kW4a16 && !have_pre && W4a8Enabled() &&
+                        r4d_gemm_w4a8_nt_m64_has_group(w4_group_eff) != 0;
+  const int w4a8_min_m = use_w4a8 ? W4a8MinM() : 0;
   // ScopedW4a16WideRows: a w4a16 linear takes w4_step rows per launch (64 unless the scope is open).
-  const int64_t w4_step = (w.layout == Layout::kW4a16 && t_w4a16_wide_rows > kMaxChunkM) ? t_w4a16_wide_rows : kMaxChunkM;
+  // R4DX_W4A8=1 allows up to 256-row prefill chunks.
+  const int64_t w4_step =
+      (w.layout == Layout::kW4a16 && t_w4a16_wide_rows > kMaxChunkM)
+          ? t_w4a16_wide_rows
+          : ((use_w4a8 && M > kMaxChunkM) ? int64_t{256} : kMaxChunkM);
   if (!have_pre) {
     switch (w.layout) {
       case Layout::kBf16:
       case Layout::kW8a16:  // docs/w8a16.md 6.1: no arena scratch (A is converted in registers)
       case Layout::kMxfp8:  // returned above
         break;
-      case Layout::kW4a16:
-        f16_scratch = arena.Alloc<uint16_t>(static_cast<size_t>(std::min<int64_t>(M, w4_step) * K));
+      case Layout::kW4a16: {
+        const bool need_w4a8_buf = use_w4a8 && M >= w4a8_min_m;
+        const bool need_f16_buf = !use_w4a8 || M < w4a8_min_m ||
+                                  ((M % w4_step) > 0 && (M % w4_step) < w4a8_min_m);
+        if (need_w4a8_buf) {
+          const int64_t m_chunk_max = std::min<int64_t>(M, w4_step);
+          const int64_t m_pad_max = ((m_chunk_max + 15) / 16) * 16;
+          w4a8_a8_scratch =
+              arena.Alloc<uint8_t>(static_cast<size_t>(m_pad_max * K), /*align_bytes=*/16);
+          w4a8_sa_scratch = arena.Alloc<float>(
+              static_cast<size_t>((K / w4_group_eff) * m_pad_max * 2), /*align_bytes=*/16);
+        }
+        if (need_f16_buf) {
+          f16_scratch = arena.Alloc<uint16_t>(static_cast<size_t>(std::min<int64_t>(M, w4_step) * K));
+        }
         break;
+      }
       case Layout::kTrellis: {
         if (!trellis_pre) {
           f16_scratch = arena.Alloc<uint16_t>(
@@ -1657,6 +1788,25 @@ static void ApplyLinearUnrotated(hipStream_t stream, core::Arena& arena, const Q
                                   static_cast<int>(N), t.WV, t.SK, t.MB, s);
         break;
       case Layout::kW4a16: {
+        if (use_w4a8 && m >= w4a8_min_m) {
+          const int g = w4_group_eff;
+          core::r4d::W4a8QuantActBf16(g, xc, w4a8_a8_scratch, w4a8_sa_scratch, m,
+                                      static_cast<int>(K), s);
+          if (probe != nullptr) probe->MarkInput(s);
+          if (m >= 64 && N % 32 == 0) {
+            int rg = 1, skw = 1;
+            PickW4a8M256(N, K, m, g, &rg, &skw);
+            core::r4d::GemmW4a8NtM256G(g, w4a8_a8_scratch, w4a8_sa_scratch, w.wq.data(),
+                                        w.w4a16_wsz.data(), yc, m, static_cast<int>(K),
+                                        static_cast<int>(N), rg, skw, s);
+          } else {
+            const LinearTuning tw = PickW4a8Tuning(N, K, m, g, t);
+            core::r4d::GemmW4a8NtM64G(g, w4a8_a8_scratch, w4a8_sa_scratch, w.wq.data(),
+                                       w.w4a16_wsz.data(), yc, m, static_cast<int>(K),
+                                       static_cast<int>(N), tw.WV, tw.SK, tw.MB, tw.NPW, tw.NT, s);
+          }
+          break;
+        }
         const uint16_t* a;
         if (have_pre) {
           a = reinterpret_cast<const uint16_t*>(pre->data) + m0 * K;

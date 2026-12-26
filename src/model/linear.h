@@ -105,6 +105,11 @@ bool Tp2TuningForThisThread();
 void EnableW8WidePrefill();
 bool W8WidePrefillEnabled();
 
+// True when ApplyLinear will run `w` through the opt-in W4A8 path (R4DX_W4A8=1,
+// M in [R4DX_W4A8_MIN_M, 1024], layout kW4a16, group 32 or 64) so fused producers can emit
+// A8_frag + split-plane SA directly.
+bool W4a8UseFor(const QuantLinear& w, int64_t M);
+
 // Sets the calling thread's tuning flag for a scope and restores the previous value on exit, also when the scope is left by an
 // exception (docs/pp-tp2-hybrid.md 7, "Tuning scope"). The flag is thread state, but the right value is a property of the
 // MODEL a call runs (a TP rank: true; a pipeline stage or a TP=1 Model: false), so a thread that hosts two Models -- the
@@ -164,8 +169,9 @@ struct PreQuantizedActivation {
   const void* data = nullptr;
   const void* transform_id = nullptr;  // trellis only: the linear's trellis_suh.data()
   int64_t part_stride = 0;             // trellis only: elements between the parts in `data`
-  const void* a8 = nullptr;            // trellis int8 only: the int8 operand (replaces `data`)
-  const void* sa = nullptr;            // trellis int8 only: its scales
+  const void* a8 = nullptr;            // trellis int8 or W4A8: the int8 operand (replaces `data`)
+  const void* sa = nullptr;            // trellis int8 or W4A8: its scales
+  int w4a8_group = 0;                  // W4A8 only: 32 or 64 (0 = not W4A8 pre-quantized)
 };
 
 // x: device bf16 [M, K], row-major, CONTIGUOUS (row stride exactly K -- every r4d_gemm_*_nt_m64

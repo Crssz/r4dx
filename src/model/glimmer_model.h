@@ -22,6 +22,8 @@
 // position (prompt_checkpoint): nothing is copied.
 #pragma once
 
+#include <hip/hip_runtime.h>
+
 #include <cstdint>
 #include <optional>
 #include <random>
@@ -63,7 +65,7 @@ struct GlimmerModelOptions {
   int tp_max_inflight_units = 0;
   // DFlash2 drafter (meta-models/Muse-Glimmer-1.5-30B-INT4-assistant converted with `r4dx-convert --dflash-hf`).
   // Non-empty: load it, capture the target residual at its `target_layers` and inject every committed row.
-  // `dflash_draft_k` in [1, 7] (the verify window is k + 1 <= 8 rows).
+  // `dflash_draft_k` in [1, 15] (the verify window is k + 1 <= 16 rows).
   std::string dflash_container;
   int64_t dflash_draft_k = 0;
   // TP only: the process's one host copy of the selector codebooks (DflashDraft::LoadHostCodebooks), shared by the ranks.
@@ -173,7 +175,10 @@ class GlimmerModel {
   void MergeVerifyPairs(int64_t rows, std::vector<int32_t>* out);
   void ReadVerifyLogitsRow(int64_t row, std::vector<float>* full);  // the full (TP: gathered) fp32 row of the last window
   void RunLayer(int64_t i, uint16_t* h, int64_t T, int64_t start_pos, SpanAccumulator* prof,
-                GlimmerLayerDebug* dbg = nullptr, const int32_t* seqused_rows = nullptr);
+                GlimmerLayerDebug* dbg = nullptr, const int32_t* seqused_rows = nullptr,
+                const PreQuantizedActivation* pre_attn_in = nullptr,
+                PreQuantizedActivation* pre_attn_next_out = nullptr,
+                int64_t num_layers_total = 0);
   void UploadPositions(int64_t start_pos, int64_t T,
                        bool upload_seqused_rows = false);  // positions + optional seqused rows + scalar seqused_k
   void MaskPaddingLogits(float* logits_local, int64_t rows, int64_t row_stride);
@@ -210,6 +215,8 @@ class GlimmerModel {
 
   core::DeviceBuffer<uint16_t> zeros_hidden_;    // bf16 [hidden] zeros: the weightless norms' (1 + w), w = 0
   core::DeviceBuffer<uint16_t> zeros_head_dim_;  // bf16 [head_dim] zeros: the QK norm's (1 + w), w = 0
+  core::DeviceBuffer<uint8_t> next_a8_dev_;      // cross-layer fused input_norm_w4a8 staging
+  core::DeviceBuffer<float> next_sa_dev_;        // cross-layer fused input_norm_w4a8 scales
 
   core::PinnedBuffer<int32_t> ids_host_, positions_host_, seqused_rows_host_, seqused_k_host_;
   core::DeviceBuffer<int32_t> ids_dev_, positions_dev_;
@@ -229,13 +236,44 @@ class GlimmerModel {
   std::vector<int64_t> feature_layers_;            // layer-INPUT indices captured (the residual entering layer L)
   core::DeviceBuffer<uint16_t> features_dev_;      // [rows, n_layers * hidden] bf16, rows of the last chunk
   int64_t feature_rows_ = 0;
-  core::DeviceBuffer<float> verify_logits_dev_;    // [8, vocab_local_] fp32
-  core::DeviceBuffer<int32_t> verify_argmax_dev_;  // [8] (TP=1)
-  core::DeviceBuffer<int32_t> verify_pair_dev_;    // [8, 2] {local idx, value bits} (TP)
-  core::DeviceBuffer<int32_t> verify_sum_ids_dev_;   // [8, 64]
-  core::DeviceBuffer<float> verify_sum_vals_dev_;    // [8, 64]
-  core::DeviceBuffer<float> verify_sum_lse_dev_;     // [8]
+  core::DeviceBuffer<float> verify_logits_dev_;    // [k+1 <= 16, vocab_local_] fp32
+  core::DeviceBuffer<int32_t> verify_argmax_dev_;  // [k+1 <= 16] (TP=1)
+  core::DeviceBuffer<int32_t> verify_pair_dev_;    // [k+1 <= 16, 2] {local idx, value bits} (TP)
+  core::DeviceBuffer<int32_t> verify_sum_ids_dev_;   // [k+1 <= 16, 64]
+  core::DeviceBuffer<float> verify_sum_vals_dev_;    // [k+1 <= 16, 64]
+  core::DeviceBuffer<float> verify_sum_lse_dev_;     // [k+1 <= 16]
   std::vector<kernels::RowSummary> round_summaries_;
+
+  struct VerifyGraphHandle {
+    hipGraphExec_t exec = nullptr;
+    VerifyGraphHandle() = default;
+    ~VerifyGraphHandle() { Destroy(); }
+    VerifyGraphHandle(const VerifyGraphHandle&) = delete;
+    VerifyGraphHandle& operator=(const VerifyGraphHandle&) = delete;
+    VerifyGraphHandle(VerifyGraphHandle&& o) noexcept : exec(o.exec) { o.exec = nullptr; }
+    VerifyGraphHandle& operator=(VerifyGraphHandle&& o) noexcept {
+      if (this != &o) {
+        Destroy();
+        exec = o.exec;
+        o.exec = nullptr;
+      }
+      return *this;
+    }
+    void Destroy() noexcept {
+      if (exec != nullptr) {
+        static_cast<void>(hipGraphExecDestroy(exec));
+        exec = nullptr;
+      }
+    }
+  };
+  VerifyGraphHandle verify_graph_;
+  const void* verify_graph_arena_base_ = nullptr;
+  int64_t verify_graph_T_ = 0;
+  int verify_graph_splits_ = -1;
+  bool verify_graph_inv_t_ = false;
+  bool verify_graph_skip_softcap_ = false;
+  bool verify_graph_capture_ = false;
+  int64_t verify_graph_rounds_seen_ = 0;
 };
 
 }  // namespace r4dx::model

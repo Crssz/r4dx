@@ -695,6 +695,28 @@ void r4dx_vision_pos_embed_bf16(int64_t table, int64_t indices, int64_t weights,
 // which this project does not instrument (out of scope: vendored third_party code). Used by
 // Model::DecodeStepProfiled (model.cpp) to report "r4dx-owned kernel launches per token" before/
 // after the R3/P2 fusion pass -- see docs/mtp.md and docs/status.md for the measured before/after.
+// ---- Fused W4A8 producers (A8_frag [mtile][kt][lane][8] + split-plane SA [2, K/G, M_pad]) ----
+// Bit-identical to running the standalone bf16 producer followed by r4d_w4a8_quant_act_bf16
+// (each output is rounded through bf16 before maxabs/sum/int8 quantization). G must be 32 or 64;
+// K/hidden/intermediate must be positive multiples of 64; rows in 1..1024.
+//   r4dx_rmsnorm_w4a8_bf16: centered (1 + weight) RMSNorm; out_bf16 may be 0 to skip bf16 store.
+void r4dx_rmsnorm_w4a8_bf16(int64_t x, int64_t weight, int64_t out_bf16, int64_t a8, int64_t sa,
+                            int64_t rows, int64_t hidden, float eps, int group, int64_t stream);
+void r4dx_silu_mul_w4a8_bf16(int64_t gate_up, int64_t a8, int64_t sa, int64_t rows,
+                             int64_t intermediate, int64_t in_row_stride, int group,
+                             int64_t stream);
+void r4dx_attn_gate_mul_w4a8_bf16(int64_t attn_out, int64_t gate, int64_t a8, int64_t sa,
+                                  int64_t rows, int64_t K, int group, int64_t stream);
+void r4dx_post_norm_res_pre_norm_w4a8_bf16(int64_t sub, int64_t post_w, int64_t h, int64_t pre_w,
+                                           int64_t a8, int64_t sa, int64_t rows, int64_t hidden,
+                                           float post_eps, float pre_eps, int group,
+                                           int64_t stream);
+void r4dx_glimmer_qk_norm_rope_kv_write_bf16(int64_t q, int64_t k, int64_t v, int64_t pos_ids,
+                                             int64_t kv_cache, int rows, int heads_q, int heads_kv,
+                                             int head_dim, float eps, int use_rope, float theta,
+                                             int block_size, int64_t kv_block_stride,
+                                             int64_t kv_head_stride, int64_t stream);
+
 void r4dx_kernel_launch_counter_reset();
 int64_t r4dx_kernel_launch_counter_get();
 // For r4dx_kernels' OTHER hipcc translation units (rotate_residual.hip, whose entry points are

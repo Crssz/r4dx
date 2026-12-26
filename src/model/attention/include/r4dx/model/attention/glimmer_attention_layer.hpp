@@ -108,7 +108,8 @@ class GlimmerAttnLayer {
   void Forward(core::Arena& arena, const uint16_t* x_normed, uint16_t* o_out, const GlimmerAttnLayerWeights& w,
                GemmaKvCache& kv, int T, int start_pos, const int32_t* positions, const int32_t* seqused_k,
                hipStream_t stream, SpanAccumulator* prof = nullptr, core::TpComm* comm = nullptr,
-               const int32_t* seqused_rows = nullptr) const {
+               const int32_t* seqused_rows = nullptr,
+               const PreQuantizedActivation* x_pre = nullptr) const {
     const int H = cfg_.heads, Hk = cfg_.kv_heads, D = cfg_.head_dim;
     if (T < 1) throw std::invalid_argument("GlimmerAttnLayer::Forward: T must be >= 1");
     if (kv.KvHeads() != Hk || kv.HeadDim() != D || kv.IsRing()) {
@@ -126,24 +127,33 @@ class GlimmerAttnLayer {
     uint16_t* k = arena.Alloc<uint16_t>(static_cast<size_t>(T) * Hk * D, 16);
     uint16_t* v = arena.Alloc<uint16_t>(static_cast<size_t>(T) * Hk * D, 16);
     uint16_t* g = arena.Alloc<uint16_t>(static_cast<size_t>(T) * H * D, 16);
-    ProfiledCall(prof, stream, "gemm:attn.q_proj", [&] { ApplyLinear(stream, arena, *w.q, x_normed, q, T); });
-    ProfiledCall(prof, stream, "gemm:attn.k_proj", [&] { ApplyLinear(stream, arena, *w.k, x_normed, k, T); });
-    ProfiledCall(prof, stream, "gemm:attn.v_proj", [&] { ApplyLinear(stream, arena, *w.v, x_normed, v, T); });
-    ProfiledCall(prof, stream, "gemm:attn.gate_proj", [&] { ApplyLinear(stream, arena, *w.gate, x_normed, g, T); });
-    // Weightless QK RMSNorm, in place (r4dx_rmsnorm_bf16's x==out path, the (1 + w) with w = 0 is x * rstd).
-    ProfiledCall(prof, stream, "attn.qk_norm", [&] {
-      r4dx_rmsnorm_bf16(P(q), P(w.zeros_head_dim), P(q), static_cast<int64_t>(T) * H, D, eps, s);
-      r4dx_rmsnorm_bf16(P(k), P(w.zeros_head_dim), P(k), static_cast<int64_t>(T) * Hk, D, eps, s);
-    });
-    if (cfg_.use_rope) {
-      ProfiledCall(prof, stream, "attn.rope", [&] {
-        r4dx_rope_neox_bf16(P(q), P(k), P(positions), T, H, Hk, D, cfg_.rope_theta, s);
+    ProfiledCall(prof, stream, "gemm:attn.q_proj", [&] { ApplyLinear(stream, arena, *w.q, x_normed, q, T, x_pre); });
+    ProfiledCall(prof, stream, "gemm:attn.k_proj", [&] { ApplyLinear(stream, arena, *w.k, x_normed, k, T, x_pre); });
+    ProfiledCall(prof, stream, "gemm:attn.v_proj", [&] { ApplyLinear(stream, arena, *w.v, x_normed, v, T, x_pre); });
+    ProfiledCall(prof, stream, "gemm:attn.gate_proj", [&] { ApplyLinear(stream, arena, *w.gate, x_normed, g, T, x_pre); });
+    if (D == 128) {
+      ProfiledCall(prof, stream, "attn.qk_norm_rope_kv", [&] {
+        r4dx_glimmer_qk_norm_rope_kv_write_bf16(P(q), P(k), P(v), P(positions), P(kv.Data()), T, H,
+                                                Hk, D, eps, cfg_.use_rope ? 1 : 0, cfg_.rope_theta,
+                                                GemmaKvCache::kBlockSize, kv.KvBlockStride(),
+                                                kv.KvHeadStride(), s);
+      });
+    } else {
+      // Weightless QK RMSNorm, in place (r4dx_rmsnorm_bf16's x==out path, the (1 + w) with w = 0 is x * rstd).
+      ProfiledCall(prof, stream, "attn.qk_norm", [&] {
+        r4dx_rmsnorm_bf16(P(q), P(w.zeros_head_dim), P(q), static_cast<int64_t>(T) * H, D, eps, s);
+        r4dx_rmsnorm_bf16(P(k), P(w.zeros_head_dim), P(k), static_cast<int64_t>(T) * Hk, D, eps, s);
+      });
+      if (cfg_.use_rope) {
+        ProfiledCall(prof, stream, "attn.rope", [&] {
+          r4dx_rope_neox_bf16(P(q), P(k), P(positions), T, H, Hk, D, cfg_.rope_theta, s);
+        });
+      }
+      ProfiledCall(prof, stream, "attn.kv_write", [&] {
+        r4dx_model_kv_write_paged_bf16_hnd(P(k), P(v), P(positions), P(kv.Data()), T, Hk, D,
+                                           GemmaKvCache::kBlockSize, kv.KvBlockStride(), kv.KvHeadStride(), s);
       });
     }
-    ProfiledCall(prof, stream, "attn.kv_write", [&] {
-      r4dx_model_kv_write_paged_bf16_hnd(P(k), P(v), P(positions), P(kv.Data()), T, Hk, D,
-                                         GemmaKvCache::kBlockSize, kv.KvBlockStride(), kv.KvHeadStride(), s);
-    });
 
     uint16_t* attn_out = arena.Alloc<uint16_t>(static_cast<size_t>(T) * H * D, 16);
     const int ctx = start_pos + T;
@@ -281,10 +291,27 @@ class GlimmerAttnLayer {
       });
     }
     // The sigmoid output gate: o = attn_out * sigmoid(gate_proj(x_normed)), then o_proj.
-    ProfiledCall(prof, stream, "attn.gate_mul", [&] {
-      r4dx_model_attn_gate_mul_bf16(P(attn_out), P(g), P(attn_out), static_cast<int64_t>(T) * H * D, s);
-    });
-    ProfiledCall(prof, stream, "gemm:attn.o_proj", [&] { ApplyLinear(stream, arena, *w.o, attn_out, o_out, T); });
+    const int64_t hd = static_cast<int64_t>(H) * D;
+    if (W4a8UseFor(*w.o, T) && hd % 64 == 0) {
+      const int g_o = EffectiveW4a16Group(w.o->w4a16_group);
+      const int64_t m_pad = ((static_cast<int64_t>(T) + 15) / 16) * 16;
+      uint8_t* a8 = arena.Alloc<uint8_t>(static_cast<size_t>(m_pad * hd), 16);
+      float* sa = arena.Alloc<float>(static_cast<size_t>((hd / g_o) * m_pad * 2), 16);
+      ProfiledCall(prof, stream, "attn.gate_mul_w4a8", [&] {
+        r4dx_attn_gate_mul_w4a8_bf16(P(attn_out), P(g), P(a8), P(sa), T, hd, g_o, s);
+      });
+      PreQuantizedActivation pre_o;
+      pre_o.a8 = a8;
+      pre_o.sa = sa;
+      pre_o.w4a8_group = g_o;
+      ProfiledCall(prof, stream, "gemm:attn.o_proj",
+                   [&] { ApplyLinear(stream, arena, *w.o, attn_out, o_out, T, &pre_o); });
+    } else {
+      ProfiledCall(prof, stream, "attn.gate_mul", [&] {
+        r4dx_model_attn_gate_mul_bf16(P(attn_out), P(g), P(attn_out), static_cast<int64_t>(T) * hd, s);
+      });
+      ProfiledCall(prof, stream, "gemm:attn.o_proj", [&] { ApplyLinear(stream, arena, *w.o, attn_out, o_out, T); });
+    }
     if (comm != nullptr) {
       ProfiledCall(prof, stream, "tp.allreduce", [&] { comm->AllReduceSumBf16Rows(o_out, T, cfg_.hidden, stream); });
     }

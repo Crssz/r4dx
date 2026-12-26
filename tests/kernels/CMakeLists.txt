@@ -514,6 +514,23 @@ if(MSVC)
   set_source_files_properties(tool_w8a16_gemm_bench.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
 endif()
 
+add_executable(test_w4a8_gemm test_w4a8_gemm.cpp)
+target_link_libraries(test_w4a8_gemm PRIVATE r4dx_core r4dx_kernels r4dx_model_attention r4d_core)
+target_include_directories(test_w4a8_gemm PRIVATE "${CMAKE_SOURCE_DIR}/src/convert/include")
+if(MSVC)
+  set_source_files_properties(test_w4a8_gemm.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+endif()
+add_test(NAME test_w4a8_gemm COMMAND test_w4a8_gemm)
+set_tests_properties(test_w4a8_gemm PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=1")
+
+add_executable(tool_w4a8_gemm_bench tool_w4a8_gemm_bench.cpp)
+target_link_libraries(tool_w4a8_gemm_bench PRIVATE r4dx_core r4dx_kernels r4dx_model_kernels r4d_core)
+target_include_directories(tool_w4a8_gemm_bench PRIVATE "${CMAKE_SOURCE_DIR}/src/convert/include"
+                                                         "${CMAKE_SOURCE_DIR}/src/model")
+if(MSVC)
+  set_source_files_properties(tool_w4a8_gemm_bench.cpp PROPERTIES COMPILE_OPTIONS "/EHc-")
+endif()
+
 # ---- Inkling2 (docs/inkling2-plan.md 4.1, 5) ------------------------------------------------------------------------
 # test_mxfp8_ref_cpu: pure CPU, tests/kernels/mxfp8_ref.hpp (the kernel-exact reference of r4dx_gemm_mxfp8_nt) against the
 # fixed on-disk codec r4dx_convert/mxfp8_format.hpp. test_inkling2_ref_cpu: pure CPU, r4dx/kernels/inkling2_ref.hpp against

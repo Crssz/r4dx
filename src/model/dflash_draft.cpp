@@ -14,6 +14,7 @@
 #include "linear.h"
 #include "r4dx/core/dtype.hpp"
 #include "r4dx/core/error.hpp"
+#include "r4dx/core/r4d.hpp"
 #include "r4dx/core/tp_comm.hpp"
 #include "r4dx/kernels/embedding.hpp"
 #include "r4dx/kernels/gemma_kernels.h"  // r4dx_embedding_gather_scaled_bf16 (a non-unit embed_scale)
@@ -507,9 +508,29 @@ void DflashDraft::ForwardLayer(core::Stream& stream, core::Arena& arena, int64_t
                              static_cast<int>(hidden), /*side=*/0, static_cast<int>(cfg_.conv_kernel_size),
                              static_cast<int>(cfg_.conv_group_size), block_pow2, s);
 
-  ApplyLinear(stream, arena, lw.q_proj, conv_.data(), q_.data(), B);
-  ApplyLinear(stream, arena, lw.k_proj, conv_.data(), k_.data(), B);
-  ApplyLinear(stream, arena, lw.v_proj, conv_.data(), v_.data(), B);
+  const int g_qkv = EffectiveW4a16Group(lw.q_proj.w4a16_group);
+  const bool share_qkv_w4a8 =
+      hidden % 64 == 0 && W4a8UseFor(lw.q_proj, B) && W4a8UseFor(lw.k_proj, B) &&
+      W4a8UseFor(lw.v_proj, B) && EffectiveW4a16Group(lw.k_proj.w4a16_group) == g_qkv &&
+      EffectiveW4a16Group(lw.v_proj.w4a16_group) == g_qkv;
+  if (share_qkv_w4a8) {
+    const int64_t m_pad = ((B + 15) / 16) * 16;
+    uint8_t* a8 = arena.Alloc<uint8_t>(static_cast<size_t>(m_pad * hidden), 16);
+    float* sa = arena.Alloc<float>(static_cast<size_t>((hidden / g_qkv) * m_pad * 2), 16);
+    core::r4d::W4a8QuantActBf16(g_qkv, conv_.data(), a8, sa, static_cast<int>(B),
+                                static_cast<int>(hidden), stream.get());
+    PreQuantizedActivation pre_qkv;
+    pre_qkv.a8 = a8;
+    pre_qkv.sa = sa;
+    pre_qkv.w4a8_group = g_qkv;
+    ApplyLinear(stream, arena, lw.q_proj, conv_.data(), q_.data(), B, &pre_qkv);
+    ApplyLinear(stream, arena, lw.k_proj, conv_.data(), k_.data(), B, &pre_qkv);
+    ApplyLinear(stream, arena, lw.v_proj, conv_.data(), v_.data(), B, &pre_qkv);
+  } else {
+    ApplyLinear(stream, arena, lw.q_proj, conv_.data(), q_.data(), B);
+    ApplyLinear(stream, arena, lw.k_proj, conv_.data(), k_.data(), B);
+    ApplyLinear(stream, arena, lw.v_proj, conv_.data(), v_.data(), B);
+  }
   r4dx_rmsnorm_plain_bf16(reinterpret_cast<int64_t>(q_.data()),
                           reinterpret_cast<int64_t>(lw.q_norm.data()),
                           reinterpret_cast<int64_t>(q_.data()), B * heads_q, head_dim, eps, 0, s);
@@ -593,8 +614,26 @@ void DflashDraft::ForwardLayer(core::Stream& stream, core::Arena& arena, int64_t
                              static_cast<int>(hidden), /*side=*/0, static_cast<int>(cfg_.conv_kernel_size),
                              static_cast<int>(cfg_.conv_group_size), block_pow2, s);
 
-  ApplyLinear(stream, arena, lw.gate_proj, conv_.data(), gate_tmp_.data(), B);
-  ApplyLinear(stream, arena, lw.up_proj, conv_.data(), up_tmp_.data(), B);
+  const int g_gu = EffectiveW4a16Group(lw.gate_proj.w4a16_group);
+  const bool share_gu_w4a8 =
+      hidden % 64 == 0 && W4a8UseFor(lw.gate_proj, B) && W4a8UseFor(lw.up_proj, B) &&
+      EffectiveW4a16Group(lw.up_proj.w4a16_group) == g_gu;
+  if (share_gu_w4a8) {
+    const int64_t m_pad = ((B + 15) / 16) * 16;
+    uint8_t* a8 = arena.Alloc<uint8_t>(static_cast<size_t>(m_pad * hidden), 16);
+    float* sa = arena.Alloc<float>(static_cast<size_t>((hidden / g_gu) * m_pad * 2), 16);
+    core::r4d::W4a8QuantActBf16(g_gu, conv_.data(), a8, sa, static_cast<int>(B),
+                                static_cast<int>(hidden), stream.get());
+    PreQuantizedActivation pre_gu;
+    pre_gu.a8 = a8;
+    pre_gu.sa = sa;
+    pre_gu.w4a8_group = g_gu;
+    ApplyLinear(stream, arena, lw.gate_proj, conv_.data(), gate_tmp_.data(), B, &pre_gu);
+    ApplyLinear(stream, arena, lw.up_proj, conv_.data(), up_tmp_.data(), B, &pre_gu);
+  } else {
+    ApplyLinear(stream, arena, lw.gate_proj, conv_.data(), gate_tmp_.data(), B);
+    ApplyLinear(stream, arena, lw.up_proj, conv_.data(), up_tmp_.data(), B);
+  }
   r4dx_silu_mul_split_bf16(reinterpret_cast<int64_t>(gate_tmp_.data()),
                            reinterpret_cast<int64_t>(up_tmp_.data()),
                            reinterpret_cast<int64_t>(act_.data()), B, ffn, s);

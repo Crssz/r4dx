@@ -387,3 +387,6 @@ if(TARGET r4dx-convert)
 endif()
 add_test(NAME test_nemochonk_gguf COMMAND test_nemochonk_gguf)
 set_tests_properties(test_nemochonk_gguf PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(tool_repack_w8_to_w4 tool_repack_w8_to_w4.cpp)
+target_link_libraries(tool_repack_w8_to_w4 PRIVATE r4dx_convert)

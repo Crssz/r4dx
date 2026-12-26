@@ -246,8 +246,9 @@ LinearTuning FallbackTuning(Layout layout, int64_t N, int64_t K, int64_t M, int 
     throw std::runtime_error("r4dx::model::PickTuning: N=" + std::to_string(N) +
                               " is not a multiple of 16");
   }
-  const int sk = K % 256 == 0 ? 4 : K % 128 == 0 ? 2 : 1;
-  if (layout == Layout::kW4a16 && K % (sk * std::max(w4a16_group, 64)) != 0) {
+  const int step = (layout == Layout::kW4a16) ? std::max(w4a16_group, 64) : 64;
+  const int sk = K % (4 * step) == 0 ? 4 : K % (2 * step) == 0 ? 2 : 1;
+  if (layout == Layout::kW4a16 && K % (sk * step) != 0) {
     throw std::runtime_error("r4dx::model::PickTuning: K=" + std::to_string(K) +
                               " does not split into SK=" + std::to_string(sk) +
                               " whole groups at w4a16 group " + std::to_string(w4a16_group));
@@ -1220,6 +1221,7 @@ LinearTuning PickW4a8Tuning(int64_t N, int64_t K, int64_t M, int group,
   LinearTuning best = fallback;
   bool found = false;
   if (group == 128) {
+    // TP=1 glimmer shapes (measured with tool_w4a8_gemm_bench --group 128 --shapes glimmer).
     if (K == 6656 && N == 4096) {
       best = M <= 16 ? LinearTuning{1, 4, 1, 1, 0}
            : M <= 32 ? LinearTuning{1, 2, 1, 1, 1}
@@ -1245,6 +1247,32 @@ LinearTuning PickW4a8Tuning(int64_t N, int64_t K, int64_t M, int group,
            : M <= 32 ? LinearTuning{1, 1, 1, 1, 1}
            : M <= 64 ? LinearTuning{1, 1, 1, 2, 0}
                      : LinearTuning{1, 1, 2, 1, 0};
+      found = true;
+    // TP=2 glimmer shapes (measured with tool_w4a8_gemm_bench --group 128 --shapes glimmer_tp2).
+    } else if (K == 6656 && N == 2048) {
+      best = M <= 16 ? LinearTuning{2, 4, 1, 1, 0}
+           : M <= 32 ? LinearTuning{2, 4, 1, 1, 1}
+                     : LinearTuning{1, 4, 2, 1, 1};
+      found = true;
+    } else if (K == 6656 && N == 128) {
+      best = M <= 32 ? LinearTuning{2, 4, 1, 1, 1}
+           : M <= 64 ? LinearTuning{1, 4, 1, 1, 1}
+                     : LinearTuning{4, 4, 1, 1, 1};
+      found = true;
+    } else if (K == 2048 && N == 6656) {
+      best = M <= 16 ? LinearTuning{1, 4, 1, 1, 0}
+           : M <= 32 ? LinearTuning{1, 2, 1, 1, 1}
+                     : LinearTuning{4, 1, 2, 1, 1};
+      found = true;
+    } else if (K == 6656 && N == 19968) {
+      best = M <= 16 ? LinearTuning{2, 4, 1, 1, 1}
+           : M <= 32 ? LinearTuning{1, 4, 2, 1, 1}
+                     : LinearTuning{2, 4, 4, 2, 1};
+      found = true;
+    } else if (K == 9984 && N == 6656) {
+      best = M <= 16 ? LinearTuning{1, 2, 1, 1, 1}
+           : M <= 32 ? LinearTuning{2, 1, 1, 1, 1}
+                     : LinearTuning{2, 1, 2, 1, 0};
       found = true;
     }
     return (found && fits(best)) ? best : fallback;
@@ -1273,13 +1301,13 @@ LinearTuning PickW4a8Tuning(int64_t N, int64_t K, int64_t M, int group,
 bool PickW4a8M256(int64_t N, int64_t K, int M, int group, int* rg_out, int* skw_out) {
   if (M < 64 || N % 32 != 0) return false;
   if (group == 128 && M >= 128) {
-    // On G=128, m64 beats m256 on glimmer.k/v (89.3 TF/s).
+    // TP=1 glimmer shapes (measured with tool_w4a8_gemm_bench --group 128 --shapes glimmer).
     if (K == 19968 && N == 6656) {
       *rg_out = 2;
       *skw_out = 2;
       return true;
     }
-    if (K == 6656 && N == 256) return false;
+    if (K == 6656 && (N == 256 || N == 128)) return false;
     if (K == 6656 && N == 39936) {
       *rg_out = 4;
       *skw_out = 1;
@@ -1287,6 +1315,27 @@ bool PickW4a8M256(int64_t N, int64_t K, int M, int group, int* rg_out, int* skw_
     }
     if ((K == 6656 && N == 4096) || (K == 4096 && N == 6656)) {
       *rg_out = 2;
+      *skw_out = 1;
+      return true;
+    }
+    // TP=2 glimmer shapes (measured with tool_w4a8_gemm_bench --group 128 --shapes glimmer_tp2).
+    if (K == 6656 && N == 2048) {
+      *rg_out = 1;
+      *skw_out = 4;
+      return true;
+    }
+    if (K == 2048 && N == 6656) {
+      *rg_out = M >= 192 ? 2 : 1;
+      *skw_out = 1;
+      return true;
+    }
+    if (K == 6656 && N == 19968) {
+      *rg_out = M >= 192 ? 4 : 2;
+      *skw_out = 1;
+      return true;
+    }
+    if (K == 9984 && N == 6656) {
+      *rg_out = M >= 192 ? 2 : 1;
       *skw_out = 1;
       return true;
     }

@@ -92,6 +92,7 @@ class TpComm {
   virtual void CheckHealthy() = 0;
   virtual void Abort(uint32_t code, const std::string& why) noexcept = 0;
   virtual bool Aborted() const noexcept = 0;
+  virtual bool SupportsGraphCapture() const noexcept { return false; }
   virtual size_t MaxAllReduceBytes() const = 0;  // 8 MiB
   virtual void SelfTest() = 0;                   // docs/tp.md 6.3.9; throws on failure
   virtual TpCommStats Stats() const = 0;

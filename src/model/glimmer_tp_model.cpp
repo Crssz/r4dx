@@ -138,11 +138,10 @@ std::unique_ptr<GlimmerTpModel> GlimmerTpModel::Load(const ModelOptions& opts, c
   }
   // The Glimmer option mapping (MTP / --vision on refused; DFlash2 allowed) -- the same one TP=1 runs.
   GlimmerModelOptions g = MakeGlimmerModelOptions(opts);
-  // DFlash: the drafter is replicated per rank (its top-k merged across the vocab shards, docs/tp.md 8.2); the verify
-  // window is unsplit, so k + 1 <= 8 rows (tp_submit.h kMaxUnsplitDraftK).
-  if (!g.dflash_container.empty() && g.dflash_draft_k > tp::kMaxUnsplitDraftK) {
-    throw std::invalid_argument("GlimmerTpModel::Load: dflash_draft_k must be at most " +
-                                std::to_string(tp::kMaxUnsplitDraftK) + " under tensor parallelism, got " +
+  // DFlash: the drafter is replicated per rank (its top-k merged across the vocab shards, docs/tp.md 8.2);
+  // Glimmer's verify window runs up to k + 1 <= 16 rows under TP=2 (~20 ms).
+  if (!g.dflash_container.empty() && g.dflash_draft_k > 15) {
+    throw std::invalid_argument("GlimmerTpModel::Load: dflash_draft_k must be at most 15 under tensor parallelism, got " +
                                 std::to_string(g.dflash_draft_k));
   }
   // One host copy of the selector codebooks (2 x vocab x rank bf16) for both ranks.

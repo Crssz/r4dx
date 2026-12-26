@@ -345,6 +345,7 @@ void GlimmerModel::Reset() {
   ckpt_pos_ = -1;
   submit_.Reset();
   feature_rows_ = 0;
+  if (comm_ != nullptr) verify_graph_.Destroy();
   if (dflash_.has_value()) dflash_->Reset();
 }
 
@@ -517,7 +518,13 @@ void GlimmerModel::RunLayer(int64_t i, uint16_t* h, int64_t T, int64_t start_pos
     ProfiledCall(prof, s_raw, "gemm:mlp.down", [&] { ApplyLinear(s_raw, arena_, lw.mlp.down, act, sub, T); });
   }
   if (comm_ != nullptr) {
-    ProfiledCall(prof, s_raw, "tp.allreduce", [&] { comm_->AllReduceSumBf16Rows(sub, T, hidden, s_raw); });
+    ProfiledCall(prof, s_raw, "tp.allreduce", [&] {
+      if (T >= 64 && (hidden % 16) == 0 && attention::GlimmerTpFp8ArEnabled()) {
+        comm_->AllReduceSumBf16RowsFp8(sub, T, hidden, s_raw);
+      } else {
+        comm_->AllReduceSumBf16Rows(sub, T, hidden, s_raw);
+      }
+    });
   }
   bool fused_next = false;
   if (pre_attn_next_out != nullptr && dbg == nullptr && i + 1 < num_layers_total && hidden % 64 == 0) {
@@ -625,7 +632,8 @@ std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids,
     return e == nullptr || *e == '\0' || std::string(e) != "0";
   }();
   const bool use_verify_graph =
-      kGlimmerGraphOn && verify != nullptr && T > 8 && comm_ == nullptr && prof == nullptr &&
+      kGlimmerGraphOn && verify != nullptr && T > 8 &&
+      (comm_ == nullptr || comm_->SupportsGraphCapture()) && prof == nullptr &&
       !want_logits && greedy_out == nullptr && summary_out == nullptr && arena_.used_bytes() == 0;
 
   if (use_verify_graph) {
@@ -662,12 +670,22 @@ std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids,
       }
       MaskPaddingLogits(verify_logits_dev_.data(), T, vocab);
       if (inv_t_pos) {
-        r4dx_topk_lse_f32_ws(P(verify_logits_dev_.data()), P(verify_sum_ids_dev_.data()), P(verify_sum_vals_dev_.data()),
-                             P(verify_sum_lse_dev_.data()), static_cast<int>(T), vocab, verify->inv_temperature, s,
-                             P(topk_lse_ws_.data()));
+        for (int64_t off = 0; off < T; off += 8) {
+          const int chunk = static_cast<int>(std::min<int64_t>(8, T - off));
+          r4dx_topk_lse_f32_ws(P(verify_logits_dev_.data() + off * vocab),
+                               P(verify_sum_ids_dev_.data() + off * R4DX_TOPK_LSE_K),
+                               P(verify_sum_vals_dev_.data() + off * R4DX_TOPK_LSE_K),
+                               P(verify_sum_lse_dev_.data() + off), chunk, vocab, verify->inv_temperature, s,
+                               P(topk_lse_ws_.data()));
+        }
       } else {
         for (int64_t t = 0; t < T; ++t) {
-          r4dx_argmax_f32(P(verify_logits_dev_.data() + t * vocab), P(verify_argmax_dev_.data() + t), vocab, s);
+          if (comm_ != nullptr) {
+            r4dx_argmax_val_f32(P(verify_logits_dev_.data() + t * vocab), P(verify_pair_dev_.data() + 2 * t),
+                                P(verify_pair_dev_.data() + 2 * t + 1), vocab, s);
+          } else {
+            r4dx_argmax_f32(P(verify_logits_dev_.data() + t * vocab), P(verify_argmax_dev_.data() + t), vocab, s);
+          }
         }
       }
     };
@@ -742,6 +760,7 @@ std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids,
       verify_sum_vals_dev_.CopyToHost(vals.data(), vals.size());
       verify_sum_lse_dev_.CopyToHost(lse.data(), lse.size());
       verify->summaries->resize(static_cast<size_t>(T));
+      const int32_t offset = comm_ != nullptr ? static_cast<int32_t>(vocab_offset_) : 0;
       for (int64_t t = 0; t < T; ++t) {
         kernels::RowSummary& r = (*verify->summaries)[static_cast<size_t>(t)];
         r.k = R4DX_TOPK_LSE_K;
@@ -749,13 +768,34 @@ std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids,
         r.inv_temperature = verify->inv_temperature;
         r.lse = lse[static_cast<size_t>(t)];
         for (int j = 0; j < R4DX_TOPK_LSE_K; ++j) {
-          r.ids[j] = ids[static_cast<size_t>(t * R4DX_TOPK_LSE_K + j)];
+          r.ids[j] = ids[static_cast<size_t>(t * R4DX_TOPK_LSE_K + j)] + offset;
           r.vals[j] = vals[static_cast<size_t>(t * R4DX_TOPK_LSE_K + j)];
+        }
+      }
+      if (comm_ != nullptr) {
+        static_assert(std::is_trivially_copyable_v<kernels::RowSummary>,
+                      "row summaries cross the host exchange as raw bytes");
+        const int world = comm_->World();
+        constexpr int64_t kW = 16;
+        std::array<kernels::RowSummary, 2 * kW> all{};
+        comm_->HostAllGather(verify->summaries->data(), static_cast<size_t>(T) * sizeof(kernels::RowSummary),
+                             all.data());
+        std::array<kernels::RowSummary, 2> per_rank{};
+        for (int64_t t = 0; t < T; ++t) {
+          for (int w = 0; w < world; ++w) {
+            per_rank[static_cast<size_t>(w)] = all[static_cast<size_t>(w * T + t)];
+          }
+          (*verify->summaries)[static_cast<size_t>(t)] =
+              tp::MergeRowSummaries(per_rank.data(), world, container_.Config().vocab_size);
         }
       }
     } else {
       verify->argmax->resize(static_cast<size_t>(T));
-      verify_argmax_dev_.CopyToHost(verify->argmax->data(), static_cast<size_t>(T));
+      if (comm_ != nullptr) {
+        MergeVerifyPairs(T, verify->argmax);
+      } else {
+        verify_argmax_dev_.CopyToHost(verify->argmax->data(), static_cast<size_t>(T));
+      }
     }
     feature_rows_ = capture ? T : 0;
     started_ = true;
@@ -812,9 +852,14 @@ std::vector<float> GlimmerModel::RunChunk(const std::vector<int32_t>& token_ids,
     }
     MaskPaddingLogits(verify_logits_dev_.data(), T, vocab);
     if (verify->inv_temperature > 0.0f) {
-      r4dx_topk_lse_f32_ws(P(verify_logits_dev_.data()), P(verify_sum_ids_dev_.data()), P(verify_sum_vals_dev_.data()),
-                           P(verify_sum_lse_dev_.data()), static_cast<int>(T), vocab, verify->inv_temperature, s,
-                           P(topk_lse_ws_.data()));
+      for (int64_t off = 0; off < T; off += 8) {
+        const int chunk = static_cast<int>(std::min<int64_t>(8, T - off));
+        r4dx_topk_lse_f32_ws(P(verify_logits_dev_.data() + off * vocab),
+                             P(verify_sum_ids_dev_.data() + off * R4DX_TOPK_LSE_K),
+                             P(verify_sum_vals_dev_.data() + off * R4DX_TOPK_LSE_K),
+                             P(verify_sum_lse_dev_.data() + off), chunk, vocab, verify->inv_temperature, s,
+                             P(topk_lse_ws_.data()));
+      }
     } else {
       for (int64_t t = 0; t < T; ++t) {
         if (comm_ != nullptr) {

@@ -85,6 +85,14 @@ struct GlimmerAttnLayerWeights {
   const uint16_t* zeros_head_dim = nullptr;  // bf16 [head_dim] zeros: the weightless QK norm's (1 + w) with w = 0
 };
 
+inline bool GlimmerTpFp8ArEnabled() {
+  static const bool kOn = [] {
+    const char* e = std::getenv("R4DX_TP_FP8_AR");
+    return e != nullptr && std::string(e) == "1";
+  }();
+  return kOn;
+}
+
 class GlimmerAttnLayer {
  public:
   explicit GlimmerAttnLayer(const GlimmerAttnConfig& cfg) : cfg_(cfg) {
@@ -313,7 +321,13 @@ class GlimmerAttnLayer {
       ProfiledCall(prof, stream, "gemm:attn.o_proj", [&] { ApplyLinear(stream, arena, *w.o, attn_out, o_out, T); });
     }
     if (comm != nullptr) {
-      ProfiledCall(prof, stream, "tp.allreduce", [&] { comm->AllReduceSumBf16Rows(o_out, T, cfg_.hidden, stream); });
+      ProfiledCall(prof, stream, "tp.allreduce", [&] {
+        if (T >= 64 && (cfg_.hidden % 16) == 0 && GlimmerTpFp8ArEnabled()) {
+          comm->AllReduceSumBf16RowsFp8(o_out, T, cfg_.hidden, stream);
+        } else {
+          comm->AllReduceSumBf16Rows(o_out, T, cfg_.hidden, stream);
+        }
+      });
     }
   }
 

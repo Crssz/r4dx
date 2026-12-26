@@ -95,13 +95,16 @@ double TimeMs(hipStream_t stream, hipEvent_t ev0, hipEvent_t ev1, int warmup, in
 
 int main(int argc, char** argv) {
   int G = 64;
+  std::string shape_set = "glimmer";
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--group") == 0 && i + 1 < argc) {
       G = std::atoi(argv[++i]);
+    } else if (std::strcmp(argv[i], "--shapes") == 0 && i + 1 < argc) {
+      shape_set = argv[++i];
     }
   }
-  if (G != 32 && G != 64 && G != 128) {
-    std::fprintf(stderr, "Usage: %s [--group 32|64|128]\n", argv[0]);
+  if ((G != 32 && G != 64 && G != 128) || (shape_set != "glimmer" && shape_set != "glimmer_tp2")) {
+    std::fprintf(stderr, "Usage: %s [--group 32|64|128] [--shapes glimmer|glimmer_tp2]\n", argv[0]);
     return 1;
   }
 
@@ -111,19 +114,30 @@ int main(int argc, char** argv) {
   R4DX_HIP_CHECK(hipEventCreate(&ev0));
   R4DX_HIP_CHECK(hipEventCreate(&ev1));
 
-  const std::vector<Shape> shapes = {
-      {"glimmer.q", 4096, 6656},
-      {"glimmer.k/v", 256, 6656},
-      {"glimmer.qkv", 4608, 6656},
-      {"glimmer.o", 6656, 4096},
-      {"glimmer.gate_up", 39936, 6656},
-      {"glimmer.down", 6656, 19968},
-  };
-  const std::vector<int> ms = {1, 8, 16, 32, 64, 256};
+  const std::vector<Shape> shapes =
+      (shape_set == "glimmer_tp2")
+          ? std::vector<Shape>{
+                {"glimmer_tp2.q", 2048, 6656},
+                {"glimmer_tp2.k/v", 128, 6656},
+                {"glimmer_tp2.o", 6656, 2048},
+                {"glimmer_tp2.gate_up", 19968, 6656},
+                {"glimmer_tp2.down", 6656, 9984},
+            }
+          : std::vector<Shape>{
+                {"glimmer.q", 4096, 6656},
+                {"glimmer.k/v", 256, 6656},
+                {"glimmer.qkv", 4608, 6656},
+                {"glimmer.o", 6656, 4096},
+                {"glimmer.gate_up", 39936, 6656},
+                {"glimmer.down", 6656, 19968},
+            };
+  const std::vector<int> ms = (shape_set == "glimmer_tp2")
+                                  ? std::vector<int>{1, 8, 16, 32, 64, 128, 256}
+                                  : std::vector<int>{1, 8, 16, 32, 64, 256};
 
   constexpr size_t kMinPoolBytes = 96ull * 1024 * 1024;  // >64 MiB L2 to bust cache
 
-  std::printf("W4A8 vs W4A16 benchmark on Glimmer shapes (G=%d, pooled >= %zu MiB)\n", G,
+  std::printf("W4A8 vs W4A16 benchmark on %s shapes (G=%d, pooled >= %zu MiB)\n", shape_set.c_str(), G,
               kMinPoolBytes / (1024 * 1024));
   std::printf("%-16s %4s | %8s %7s %7s %-20s | %8s %8s %7s %-20s | %6s %6s\n", "shape", "M",
               "w16_tot", "GB/s", "TF/s", "w16_geo", "w8_kern", "w8_tot", "TF/s", "w8_geo", "k_spd",

@@ -147,6 +147,7 @@ class HostMailboxComm final : public TpEndpoint {
   int Device() const override { return device_; }
   double WallClockKhz() const override { return khz_; }
   uint32_t SeqBase() const override { return base_; }
+  bool SupportsGraphCapture() const noexcept override { return p2p_active_ && fault_at_ <= 0; }
 
   // docs/tp.md 6.3.4. Never blocks the host.
   void AllReduceSumBf16(uint16_t* buf, int64_t n, hipStream_t stream) override {
